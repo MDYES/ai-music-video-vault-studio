@@ -1,0 +1,852 @@
+"""Dynamic music-driven montage engine with Alchemist Auto-Director, constraints & A/B/C takes."""
+from __future__ import annotations
+
+import copy
+import math
+import random
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from audio_analyzer import get_section_at, sample_curve_at
+from still_motion import choose_cinematic_still_motion
+
+
+@dataclass
+class EditSettings:
+    mode: str = "alchemist_auto"
+    fps: float = 24.0
+    # Algorithmic constraints & exploration
+    music_adherence: int = 78           # 0..100: how tightly cut boundaries lock to beats/energy/phrases
+    story_order_lock: int = 55          # 0..100: 100 = strictly follow scene_order
+    strobe_bpm_exploration: int = 35    # 0..100: willingness to split drops into fast rhythmic strobe bursts
+    pacing_min_sec: float = 0.25        # hard lower floor for cuts (can be <= 0.25 in strobe)
+    pacing_max_sec: float = 10.0        # upper ceiling for calm/cinematic holds
+    stills_ratio_target: int = 0        # 0 = video-only default; 100 = stills equal weight with video
+    still_subtlety: float = 1.0         # 0.5..1.5 multiplier for Ken Burns amplitude
+    repetition_cooldown: int = 4        # min slots before reusing the same asset
+    unique_clips_only: bool = False
+    color_flow_mode: str = "smooth"     # neutral | smooth | drop_contrast | psychedelic_contrast
+    camera_grammar: bool = True
+    build_up_riser: bool = True
+    artifact_guard_sec: float = 0.35
+    cross_dissolve_calm: int = 35       # 0..100 probability/duration factor for dissolves on calm cuts
+    beat_anticipation_ms: int = -33     # -80..0ms shift before beat for perceptual tightness
+    allow_subtle_retime: bool = True    # 0.85x..1.15x micro-retime when clip is slightly short
+    enable_v2_runner_ups: bool = True
+    enable_v3_flashes: bool = False
+    seed: int = 42
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "alchemist_auto": {
+        "label": "✨ Alchemist Auto-Director (Adaptief)",
+        "description": "Past zich slim aan het muzieknummer aan: strak ritmisch op beat-tracks, ademend cinematisch op projecties.",
+        "overrides": {
+            "mode": "alchemist_auto",
+            "music_adherence": 82,
+            "story_order_lock": 55,
+            "strobe_bpm_exploration": 40,
+            "pacing_min_sec": 0.28,
+            "pacing_max_sec": 9.5,
+            "stills_ratio_target": 0,
+            "still_subtlety": 0.95,
+            "cross_dissolve_calm": 40,
+            "color_flow_mode": "smooth",
+            "build_up_riser": True,
+            "enable_v3_flashes": False,
+        },
+    },
+    "cinematic_projection": {
+        "label": "🌌 Lange Cinematische Projectie",
+        "description": "Ademende lange shots, vloeiende cross-dissolves en elegante Anamorphic Breathe still-bewegingen.",
+        "overrides": {
+            "mode": "cinematic_projection",
+            "music_adherence": 55,
+            "story_order_lock": 65,
+            "strobe_bpm_exploration": 0,
+            "pacing_min_sec": 3.5,
+            "pacing_max_sec": 14.0,
+            "stills_ratio_target": 0,
+            "still_subtlety": 0.85,
+            "cross_dissolve_calm": 80,
+            "color_flow_mode": "smooth",
+            "build_up_riser": False,
+            "beat_anticipation_ms": 0,
+            "enable_v3_flashes": False,
+        },
+    },
+    "narrative_arc": {
+        "label": "🎬 Narrative Cinema Arc",
+        "description": "Volgt primair jouw Storyboard-volgorde en scènes, terwijl het kniptempo meebeweegt met de muziekboog.",
+        "overrides": {
+            "mode": "narrative_arc",
+            "music_adherence": 76,
+            "story_order_lock": 85,
+            "strobe_bpm_exploration": 20,
+            "pacing_min_sec": 0.75,
+            "pacing_max_sec": 8.0,
+            "stills_ratio_target": 0,
+            "still_subtlety": 0.95,
+            "cross_dissolve_calm": 35,
+            "color_flow_mode": "drop_contrast",
+            "build_up_riser": True,
+            "enable_v3_flashes": False,
+        },
+    },
+    "beat_locked": {
+        "label": "⚡ Strak Beat-Locked Ritme",
+        "description": "Hard cuts op maten en beats, build-up accelerators richting drops en punchy camera-flow.",
+        "overrides": {
+            "mode": "beat_locked",
+            "music_adherence": 94,
+            "story_order_lock": 30,
+            "strobe_bpm_exploration": 48,
+            "pacing_min_sec": 0.25,
+            "pacing_max_sec": 4.5,
+            "stills_ratio_target": 0,
+            "still_subtlety": 1.05,
+            "cross_dissolve_calm": 0,
+            "color_flow_mode": "drop_contrast",
+            "build_up_riser": True,
+            "beat_anticipation_ms": -35,
+            "enable_v3_flashes": False,
+        },
+    },
+    "psychedelic_strobe": {
+        "label": "🔮 Psychedelische Strobe & BPM Exploration",
+        "description": "Maximale dynamiek: hypnotische kleuromslagen, 1/2- en 1/4-beat strobe clusters op pieken en V3 flashes.",
+        "overrides": {
+            "mode": "psychedelic_strobe",
+            "music_adherence": 96,
+            "story_order_lock": 15,
+            "strobe_bpm_exploration": 88,
+            "pacing_min_sec": 0.16,
+            "pacing_max_sec": 5.0,
+            "stills_ratio_target": 0,
+            "still_subtlety": 1.15,
+            "cross_dissolve_calm": 20,
+            "color_flow_mode": "psychedelic_contrast",
+            "build_up_riser": True,
+            "beat_anticipation_ms": -38,
+            "enable_v3_flashes": True,
+        },
+    },
+}
+
+
+def settings_from_preset(preset_key: str, fps: float = 24.0, seed: int = 42) -> EditSettings:
+    p = PRESETS.get(preset_key, PRESETS["alchemist_auto"])
+    s = EditSettings(fps=fps, seed=seed)
+    for k, v in p["overrides"].items():
+        setattr(s, k, v)
+    return s
+
+
+def _quantize_time(t: float, fps: float) -> float:
+    return round(round(t * fps) / fps, 6)
+
+
+def _hex_to_rgb_norm(hex_col: str) -> tuple[float, float, float]:
+    if not hex_col or not hex_col.startswith("#") or len(hex_col) != 7:
+        return (0.5, 0.5, 0.5)
+    try:
+        r = int(hex_col[1:3], 16) / 255.0
+        g = int(hex_col[3:5], 16) / 255.0
+        b = int(hex_col[5:7], 16) / 255.0
+        return (r, g, b)
+    except ValueError:
+        return (0.5, 0.5, 0.5)
+
+
+def _color_distance(c1: str, c2: str) -> float:
+    r1, g1, b1 = _hex_to_rgb_norm(c1)
+    r2, g2, b2 = _hex_to_rgb_norm(c2)
+    return math.sqrt(((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) / 3.0)
+
+
+def _get_effective_energy(asset: dict[str, Any]) -> float:
+    manual = asset.get("motion_energy")
+    auto_e = asset.get("auto_motion_energy")
+    if manual is not None and auto_e is not None:
+        return 0.45 * float(manual) + 0.55 * float(auto_e)
+    if auto_e is not None:
+        return float(auto_e)
+    if manual is not None:
+        return float(manual)
+    return 5.0
+
+
+def _build_cut_grid(track: dict[str, Any], settings: EditSettings) -> list[dict[str, Any]]:
+    """Build frame-exact contiguous timeline slots synced to track beats, phrases & sections."""
+    duration = max(1.0, float(track.get("duration_sec") or 10.0))
+    fps = float(settings.fps or 24.0)
+    bpm = max(40.0, float(track.get("bpm") or 120.0))
+    beat_sec = 60.0 / bpm
+    beats = sorted(float(b) for b in (track.get("beats") or []))
+    phrases = sorted(float(p) for p in (track.get("phrases") or []))
+    energy_curve = track.get("energy_curve") or []
+    perc_curve = track.get("percussive_curve") or energy_curve
+    harm_curve = track.get("harmonic_curve") or energy_curve
+    sections = track.get("sections") or []
+    is_beat_driven = bool(track.get("is_beat_driven", True))
+
+    # Effective mode resolves alchemist_auto based on music character
+    eff_mode = settings.mode
+    if eff_mode == "alchemist_auto":
+        eff_mode = "beat_locked" if is_beat_driven else "cinematic_projection"
+
+    adherence = max(0.0, min(1.0, settings.music_adherence / 100.0))
+    strobe_lvl = max(0.0, min(1.0, settings.strobe_bpm_exploration / 100.0))
+    min_cut = max(0.12, float(settings.pacing_min_sec))
+    max_cut = max(min_cut + 0.25, float(settings.pacing_max_sec))
+    anticipation = (settings.beat_anticipation_ms / 1000.0) * adherence
+
+    # Helper to snap any candidate cut time toward nearest beat or phrase
+    def snap_time(raw_t: float, prefer_phrases: bool) -> float:
+        if raw_t >= duration - 0.15:
+            return duration
+        anchors = phrases if (prefer_phrases and phrases) else (beats if beats else phrases)
+        if not anchors or adherence < 0.15:
+            return raw_t
+        nearest = min(anchors, key=lambda a: abs(a - raw_t))
+        # Blend between raw_t and nearest anchor + micro-anticipation
+        target_anchor = max(0.0, nearest + (0.0 if prefer_phrases else anticipation))
+        if abs(nearest - raw_t) <= max(0.75, beat_sec * 1.15):
+            return raw_t * (1.0 - adherence) + target_anchor * adherence
+        return raw_t
+
+    raw_boundaries: list[tuple[float, bool]] = [(0.0, False)]  # (time, is_strobe_burst)
+    cur_t = 0.0
+
+    while cur_t < duration - 1e-4:
+        e_val = sample_curve_at(energy_curve, cur_t, 5.0)
+        p_val = sample_curve_at(perc_curve, cur_t, e_val)
+        sec = get_section_at(sections, cur_t) or {}
+        sec_name = (sec.get("name") or "").lower()
+        is_buildup = "build" in sec_name
+        is_drop = ("drop" in sec_name or "climax" in sec_name or "peak" in sec_name)
+
+        # 1. Determine base desired duration for this musical moment
+        if eff_mode == "cinematic_projection" or (not is_beat_driven and adherence < 0.7):
+            # Long breathing holds: 4..14s scaled inversely by energy
+            base_dur = max_cut - (e_val / 10.0) * (max_cut - max(min_cut, 3.0))
+            prefer_phrases = True
+        else:
+            # Beat-driven rhythmic scaling: map energy 0..10 to bars -> beats
+            if e_val < 2.8:
+                n_beats = 8.0
+            elif e_val < 5.0:
+                n_beats = 4.0
+            elif e_val < 7.2:
+                n_beats = 2.0
+            else:
+                n_beats = 1.0
+            # Relaxation when music_adherence is low
+            if adherence < 0.5:
+                n_beats *= 1.0 + (0.5 - adherence) * 1.8
+            base_dur = n_beats * beat_sec
+            prefer_phrases = not is_beat_driven
+
+        # 2. Build-up Riser acceleration
+        if settings.build_up_riser and is_buildup and sec.get("end", 0) > sec.get("start", 0):
+            prog = (cur_t - sec["start"]) / max(0.5, sec["end"] - sec["start"])
+            # Progressively tighten duration from 1.2x down to 0.35x toward the drop
+            riser_factor = 1.15 - 0.80 * max(0.0, min(1.0, prog))
+            base_dur *= riser_factor
+
+        # 3. Strobe BPM Exploration burst clusters on high-energy / percussive drops
+        use_strobe = False
+        if strobe_lvl >= 0.30 and (e_val >= 6.8 or p_val >= 7.0 or (is_drop and e_val >= 6.0)):
+            # Probability & intensity scale with strobe_lvl
+            if eff_mode == "psychedelic_strobe" or (strobe_lvl >= 0.45 and p_val >= 6.2):
+                use_strobe = True
+
+        if use_strobe:
+            # Subdivide beat: 1/2 beat or 1/4 beat depending on strobe_lvl, floored by min_cut
+            sub_div = 4.0 if (strobe_lvl >= 0.72 and e_val >= 8.0) else 2.0
+            burst_step = max(min_cut, beat_sec / sub_div)
+            # Emit a rhythmic burst of 2..4 micro-cuts (not forever — keep musical breath!)
+            burst_count = 4 if strobe_lvl >= 0.75 else 2
+            for _ in range(burst_count):
+                if cur_t >= duration - min_cut:
+                    break
+                nxt = min(duration, cur_t + burst_step)
+                if nxt - cur_t >= min_cut * 0.85:
+                    raw_boundaries.append((nxt, True))
+                    cur_t = nxt
+            # After burst, step at least 1 full beat before considering another burst
+            if cur_t < duration - min_cut:
+                release_t = min(duration, snap_time(cur_t + max(min_cut, beat_sec * 2.0), prefer_phrases))
+                if release_t - cur_t >= min_cut * 0.85:
+                    raw_boundaries.append((release_t, False))
+                    cur_t = release_t
+            continue
+
+        # Clamp normal slot duration and snap toward grid
+        target_dur = max(min_cut, min(max_cut, base_dur))
+        cand_t = min(duration, cur_t + target_dur)
+        snapped = snap_time(cand_t, prefer_phrases)
+        # Ensure minimum slot duration
+        if snapped - cur_t < min_cut and snapped < duration:
+            snapped = min(duration, cur_t + min_cut)
+        if duration - snapped < max(0.20, min_cut * 0.65):
+            snapped = duration
+        raw_boundaries.append((snapped, False))
+        cur_t = snapped
+
+    # Quantize to exact frame grid & deduplicate
+    q_bounds: list[tuple[float, bool]] = [(0.0, False)]
+    min_frame_dur = max(1.0 / fps, min_cut * 0.5)
+    for t_val, is_strb in raw_boundaries[1:]:
+        qt = _quantize_time(min(duration, max(0.0, t_val)), fps)
+        if qt - q_bounds[-1][0] >= min_frame_dur:
+            q_bounds.append((qt, is_strb))
+    total_q = _quantize_time(duration, fps)
+    if q_bounds[-1][0] < total_q:
+        if total_q - q_bounds[-1][0] < min_frame_dur and len(q_bounds) > 1:
+            q_bounds[-1] = (total_q, q_bounds[-1][1])
+        else:
+            q_bounds.append((total_q, False))
+
+    slots: list[dict[str, Any]] = []
+    for idx in range(len(q_bounds) - 1):
+        s_t = q_bounds[idx][0]
+        e_t = q_bounds[idx + 1][0]
+        is_strb = q_bounds[idx + 1][1]
+        dur = round(e_t - s_t, 6)
+        if dur <= 0:
+            continue
+        mid_t = 0.5 * (s_t + e_t)
+        e_val = round(sample_curve_at(energy_curve, mid_t, 5.0), 2)
+        p_val = round(sample_curve_at(perc_curve, mid_t, e_val), 2)
+        h_val = round(sample_curve_at(harm_curve, mid_t, e_val), 2)
+        sec = get_section_at(sections, mid_t) or {}
+        sec_name = sec.get("name", "Main")
+        scene_target = sec.get("scene_target", "")
+
+        # Cross-dissolve decision on calm transitions
+        dissolve_prob = max(0.0, min(1.0, settings.cross_dissolve_calm / 100.0))
+        trans_in = "cut"
+        trans_dur = 0.0
+        if idx > 0 and not is_strb and not slots[-1]["is_strobe_burst"]:
+            if dissolve_prob >= 0.5 and e_val <= 5.5 and dur >= 2.0 and slots[-1]["duration_sec"] >= 2.0:
+                trans_in = "dissolve"
+                trans_dur = _quantize_time(min(1.0, 0.35 + 0.55 * dissolve_prob, dur * 0.25, slots[-1]["duration_sec"] * 0.25), fps)
+                if trans_dur < 2.0 / fps:
+                    trans_in = "cut"
+                    trans_dur = 0.0
+
+        slots.append(
+            {
+                "slot_idx": idx,
+                "start_sec": s_t,
+                "end_sec": e_t,
+                "duration_sec": dur,
+                "energy": e_val,
+                "percussive": p_val,
+                "harmonic": h_val,
+                "section_name": sec_name,
+                "scene_target": scene_target,
+                "is_strobe_burst": is_strb,
+                "transition_in": trans_in,
+                "transition_dur": trans_dur,
+            }
+        )
+    return slots
+
+
+def _choose_video_in_point(asset: dict[str, Any], slot_dur: float, settings: EditSettings) -> tuple[float, float]:
+    """Return (in_sec, speed) for a video clip respecting artifact guard & optional subtle retime."""
+    raw_dur = float(asset.get("duration_sec") or 0.0)
+    u_start = float(asset.get("usable_start_sec") or 0.0)
+    u_end = float(asset.get("usable_end_sec") or raw_dur) if raw_dur > 0 else 0.0
+    guard = float(settings.artifact_guard_sec or 0.0)
+
+    safe_start = min(max(0.0, u_start, guard if raw_dur > guard * 2.5 else 0.0), max(0.0, raw_dur - 0.2))
+    safe_end = max(safe_start + 0.2, min(raw_dur, u_end if u_end > safe_start else raw_dur) - (guard if raw_dur > guard * 2.8 else 0.0))
+    usable_len = max(0.2, safe_end - safe_start)
+
+    speed = 1.0
+    needed_source = slot_dur
+    if usable_len < slot_dur:
+        if settings.allow_subtle_retime and usable_len >= slot_dur * 0.72:
+            # Slow down gently within 0.72..1.0x so it fills the slot seamlessly
+            speed = round(max(0.72, min(1.0, usable_len / slot_dur)), 4)
+            needed_source = usable_len
+        elif raw_dur >= slot_dur:
+            safe_start = 0.0
+            safe_end = raw_dur
+            usable_len = raw_dur
+            needed_source = slot_dur
+        else:
+            needed_source = usable_len
+
+    best_in = float(asset.get("best_in_sec") or safe_start)
+    # Center around best_in when possible while staying in [safe_start, safe_end - needed_source]
+    max_in = max(safe_start, safe_end - needed_source)
+    in_sec = max(safe_start, min(max_in, best_in))
+    return round(in_sec, 4), speed
+
+
+def _score_candidate(
+    asset: dict[str, Any],
+    slot: dict[str, Any],
+    slot_idx: int,
+    total_slots: int,
+    settings: EditSettings,
+    prev_asset: dict[str, Any] | None,
+    usage_history: list[str],
+    stills_so_far: int,
+    rank_by_story: dict[str, float],
+    rng: random.Random,
+) -> float:
+    fid = asset["file_id"]
+    slot_dur = slot["duration_sec"]
+    slot_e = slot["energy"]
+    is_still = asset.get("media_type") == "image"
+
+    # 1. Energy match (0..32 pts)
+    clip_e = _get_effective_energy(asset)
+    # Stills gently cap high-energy penalty if slot is short or still motion fits
+    e_diff = abs(clip_e - slot_e)
+    adherence = settings.music_adherence / 100.0
+    energy_score = max(0.0, 32.0 - e_diff * (2.2 + 2.2 * adherence))
+
+    # 2. Duration fitness for videos (+12 pts if fits without heavy trim, penalty if much too short)
+    if not is_still:
+        raw_dur = float(asset.get("duration_sec") or 0.0)
+        if raw_dur >= slot_dur:
+            dur_score = 12.0
+        elif raw_dur >= slot_dur * 0.75:
+            dur_score = 5.0
+        else:
+            dur_score = -22.0
+    else:
+        dur_score = 9.0
+
+    # 3. Storyboard order lock (0..38 pts)
+    story_w = (settings.story_order_lock / 100.0) * 38.0
+    target_prog = slot_idx / max(1, total_slots - 1)
+    clip_prog = rank_by_story.get(fid, 0.5)
+    story_score = max(0.0, 1.0 - abs(target_prog - clip_prog) * 1.8) * story_w
+
+    # 4. Section -> Scene/Mood match (+18 pts)
+    section_score = 0.0
+    target_lbl = (slot.get("scene_target") or "").strip().lower()
+    if target_lbl:
+        hay = f"{asset.get('scene_label', '')} {asset.get('mood', '')} {asset.get('tags', '')}".lower()
+        if target_lbl in hay:
+            section_score = 18.0
+        else:
+            section_score = -6.0
+
+    # 5. Rating quality (+0..12 pts)
+    rating_score = (float(asset.get("rating") or 3) - 1.0) * 3.0
+
+    # 6. Stills vs Video balance (0% = video only, 100% = equal weight / 50% balance)
+    cur_still_pct = (stills_so_far / max(1, slot_idx)) * 100.0 if slot_idx > 0 else 0.0
+    desired_share_pct = max(0.0, min(50.0, float(settings.stills_ratio_target) * 0.5))
+    still_balance_score = 0.0
+    if desired_share_pct <= 0.5 and is_still:
+        still_balance_score = -60.0
+    elif is_still:
+        still_balance_score = 10.0 if cur_still_pct < desired_share_pct else -6.0
+    else:
+        still_balance_score = 6.0 if cur_still_pct >= desired_share_pct else -2.0
+
+    # 7. Camera-Flow & Shot Grammar
+    cam_score = 0.0
+    if settings.camera_grammar and prev_asset is not None:
+        c_prev = (prev_asset.get("camera_move") or "unknown").lower()
+        c_cur = (asset.get("camera_move") or "unknown").lower()
+        opposites = {
+            ("pan_left", "pan_right"), ("pan_right", "pan_left"),
+            ("push_in", "pull_out"), ("pull_out", "push_in"),
+            ("zoom_in", "zoom_out"), ("zoom_out", "zoom_in"),
+        }
+        if (c_prev, c_cur) in opposites:
+            cam_score -= 10.0
+        elif c_cur != "unknown" and c_cur != c_prev:
+            cam_score += 3.0
+
+        # Encourage closer shots on higher energy peaks
+        shot = (asset.get("shot_type") or "unknown").lower()
+        if slot_e >= 7.0 and shot in ("close_up", "extreme_close_up", "insert", "pov"):
+            cam_score += 5.0
+        elif slot_e <= 4.0 and shot in ("establishing", "wide"):
+            cam_score += 5.0
+
+    # 8. Color & Brightness Flow
+    color_score = 0.0
+    if prev_asset is not None and settings.color_flow_mode != "neutral":
+        c_prev = prev_asset.get("dominant_color") or ""
+        c_cur = asset.get("dominant_color") or ""
+        b_prev = prev_asset.get("avg_brightness")
+        b_cur = asset.get("avg_brightness")
+        if c_prev and c_cur:
+            cdist = _color_distance(c_prev, c_cur)
+            if settings.color_flow_mode == "smooth":
+                color_score += (1.0 - cdist) * 8.0
+            elif settings.color_flow_mode == "drop_contrast":
+                if slot_e >= 7.2:
+                    color_score += cdist * 10.0
+                else:
+                    color_score += (1.0 - cdist) * 7.0
+            elif settings.color_flow_mode == "psychedelic_contrast":
+                color_score += cdist * 11.0
+        if b_prev is not None and b_cur is not None and settings.color_flow_mode in ("drop_contrast", "psychedelic_contrast"):
+            if slot_e >= 7.5 and b_cur > b_prev:
+                color_score += 4.0
+
+    # 9. Anti-Repetition Cooldown / Uniqueness
+    rep_penalty = 0.0
+    if settings.unique_clips_only and fid in usage_history:
+        rep_penalty -= 1000.0
+    elif usage_history:
+        recent = usage_history[-max(1, settings.repetition_cooldown) :]
+        if fid == usage_history[-1]:
+            rep_penalty -= 95.0
+        elif fid in recent:
+            dist = len(recent) - recent[::-1].index(fid)
+            rep_penalty -= 45.0 / max(1, dist)
+
+    noise = rng.uniform(-1.2, 1.2)
+    return (
+        energy_score
+        + dur_score
+        + story_score
+        + section_score
+        + rating_score
+        + still_balance_score
+        + cam_score
+        + color_score
+        + rep_penalty
+        + noise
+    )
+
+
+def _generate_markers(track: dict[str, Any], slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    markers: list[dict[str, Any]] = []
+    for sec in track.get("sections") or []:
+        t = float(sec.get("start") or 0.0)
+        name = sec.get("name") or "Section"
+        color = "red" if ("drop" in name.lower() or "climax" in name.lower()) else ("purple" if "build" in name.lower() else "blue")
+        markers.append({"time_sec": t, "label": name, "kind": "section", "color": color})
+
+    # Mark strongest energy peaks from slots
+    if slots:
+        peak_slots = sorted(slots, key=lambda s: s["energy"], reverse=True)[:3]
+        for ps in peak_slots:
+            if ps["energy"] >= 7.0 and not any(abs(m["time_sec"] - ps["start_sec"]) < 1.5 for m in markers):
+                markers.append(
+                    {
+                        "time_sec": ps["start_sec"],
+                        "label": f"Peak ({ps['energy']}/10)",
+                        "kind": "peak",
+                        "color": "pink",
+                    }
+                )
+    markers.sort(key=lambda m: m["time_sec"])
+    return markers
+
+
+def generate_timeline(
+    assets: list[dict[str, Any]],
+    track: dict[str, Any],
+    settings: EditSettings,
+    locked_slots: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Generate a complete multi-track (V1 + V2 Runner-Ups + V3 Flashes + A1 + Markers) montage timeline."""
+    if not assets:
+        raise ValueError("Geen media-clips beschikbaar in je selectie.")
+
+    rng = random.Random(int(settings.seed))
+    slots = _build_cut_grid(track, settings)
+    total_slots = len(slots)
+
+    asset_map = {a["file_id"]: a for a in assets}
+    if int(settings.stills_ratio_target) <= 0:
+        video_only = [a for a in assets if a.get("media_type") != "image"]
+        pool = video_only if video_only else list(assets)
+    else:
+        pool = list(assets)
+
+    # Precompute story rank (0..1) sorted by (chapter_order, scene_order, created_at, filename)
+    ordered_assets = sorted(
+        pool,
+        key=lambda a: (
+            a.get("chapter_order") if a.get("chapter_order") is not None else 999999,
+            a.get("scene_order") if a.get("scene_order") is not None else 999,
+            a.get("created_at") or "",
+            a.get("filename") or "",
+        ),
+    )
+    n_assets = len(ordered_assets)
+    rank_by_story = {
+        a["file_id"]: (i / max(1, n_assets - 1)) for i, a in enumerate(ordered_assets)
+    }
+
+    locked = locked_slots or {}
+    strict_story = settings.story_order_lock >= 95
+    last_story_idx = -1
+
+    usage_history: list[str] = []
+    prev_asset: dict[str, Any] | None = None
+    prev_still_profile: str | None = None
+    stills_count = 0
+    v3_flashes: list[dict[str, Any]] = []
+    populated_slots: list[dict[str, Any]] = []
+
+    for idx, slot in enumerate(slots):
+        # Handle manually locked slot preservation
+        if idx in locked and locked[idx].get("v1_file_id") in asset_map:
+            lk = copy.deepcopy(locked[idx])
+            v1_asset = asset_map[lk["v1_file_id"]]
+            slot_out = dict(slot)
+            slot_out.update(
+                {
+                    "locked": True,
+                    "v1_file_id": v1_asset["file_id"],
+                    "v1_filename": v1_asset["filename"],
+                    "v1_media_type": v1_asset["media_type"],
+                    "v1_in_sec": lk.get("v1_in_sec", 0.0),
+                    "v1_speed": lk.get("v1_speed", 1.0),
+                    "v1_still_motion": lk.get("v1_still_motion", "drift_push_in"),
+                    "v1_still_subtlety": lk.get("v1_still_subtlety", settings.still_subtlety),
+                    "v1_energy": _get_effective_energy(v1_asset),
+                    "v1_color": v1_asset.get("dominant_color") or "#5b21b6",
+                    "v2_file_id": lk.get("v2_file_id"),
+                    "v2_filename": lk.get("v2_filename"),
+                    "v2_media_type": lk.get("v2_media_type"),
+                    "v2_in_sec": lk.get("v2_in_sec", 0.0),
+                    "v2_speed": lk.get("v2_speed", 1.0),
+                    "v2_still_motion": lk.get("v2_still_motion", "drift_pull_out"),
+                }
+            )
+            populated_slots.append(slot_out)
+            usage_history.append(v1_asset["file_id"])
+            prev_asset = v1_asset
+            if v1_asset.get("media_type") == "image":
+                stills_count += 1
+                prev_still_profile = slot_out["v1_still_motion"]
+            continue
+
+        # Strict sequential story enforcement if story_order_lock >= 95
+        if strict_story:
+            cand_idx = min(
+                n_assets - 1,
+                max(last_story_idx, int(round((idx / max(1, total_slots - 1)) * (n_assets - 1)))),
+            )
+            # When slots > assets, advance smoothly without going backwards
+            if total_slots >= n_assets:
+                cand_idx = min(n_assets - 1, int(math.floor((idx * n_assets) / total_slots)))
+                cand_idx = max(last_story_idx, cand_idx)
+            v1_asset = ordered_assets[cand_idx]
+            last_story_idx = cand_idx
+            # Runner-up is next best scored clip excluding v1
+            others = [a for a in pool if a["file_id"] != v1_asset["file_id"]]
+            if others:
+                others_scored = sorted(
+                    others,
+                    key=lambda a: _score_candidate(
+                        a, slot, idx, total_slots, settings, prev_asset, usage_history, stills_count, rank_by_story, rng
+                    ),
+                    reverse=True,
+                )
+                v2_asset = others_scored[0]
+            else:
+                v2_asset = None
+        else:
+            scored = sorted(
+                pool,
+                key=lambda a: _score_candidate(
+                    a, slot, idx, total_slots, settings, prev_asset, usage_history, stills_count, rank_by_story, rng
+                ),
+                reverse=True,
+            )
+            v1_asset = scored[0]
+            v2_asset = next((a for a in scored[1:] if a["file_id"] != v1_asset["file_id"]), None)
+
+        # Configure V1 timing & still motion
+        if v1_asset.get("media_type") == "image":
+            v1_in, v1_speed = 0.0, 1.0
+            v1_still_motion = choose_cinematic_still_motion(
+                slot_energy=slot["energy"],
+                slot_duration=slot["duration_sec"],
+                mode=settings.mode,
+                prev_profile=prev_still_profile,
+                asset_preset=v1_asset.get("still_motion_preset") or "auto",
+                rng=rng,
+            )
+            prev_still_profile = v1_still_motion
+            stills_count += 1
+        else:
+            v1_in, v1_speed = _choose_video_in_point(v1_asset, slot["duration_sec"], settings)
+            v1_still_motion = "static_breath"
+
+        # Configure V2 runner-up
+        if v2_asset and settings.enable_v2_runner_ups:
+            if v2_asset.get("media_type") == "image":
+                v2_in, v2_speed = 0.0, 1.0
+                v2_still_motion = choose_cinematic_still_motion(
+                    slot_energy=slot["energy"],
+                    slot_duration=slot["duration_sec"],
+                    mode=settings.mode,
+                    prev_profile=v1_still_motion,
+                    asset_preset=v2_asset.get("still_motion_preset") or "auto",
+                    rng=rng,
+                )
+            else:
+                v2_in, v2_speed = _choose_video_in_point(v2_asset, slot["duration_sec"], settings)
+                v2_still_motion = "static_breath"
+        else:
+            v2_asset = None
+            v2_in, v2_speed, v2_still_motion = 0.0, 1.0, "static_breath"
+
+        # Optional V3 drop flash accent (2-3 frames of contrasting high-impact still/clip)
+        if (
+            settings.enable_v3_flashes
+            and idx > 0
+            and slot["energy"] >= 7.5
+            and slot["duration_sec"] >= 0.4
+            and not slot["is_strobe_burst"]
+        ):
+            flash_cand = v2_asset or v1_asset
+            flash_dur = _quantize_time(3.0 / settings.fps, settings.fps)
+            v3_flashes.append(
+                {
+                    "slot_idx": idx,
+                    "start_sec": slot["start_sec"],
+                    "duration_sec": flash_dur,
+                    "file_id": flash_cand["file_id"],
+                    "filename": flash_cand["filename"],
+                    "media_type": flash_cand["media_type"],
+                    "in_sec": 0.0 if flash_cand["media_type"] == "image" else v2_in,
+                }
+            )
+
+        slot_out = dict(slot)
+        slot_out.update(
+            {
+                "locked": False,
+                "v1_file_id": v1_asset["file_id"],
+                "v1_filename": v1_asset["filename"],
+                "v1_media_type": v1_asset["media_type"],
+                "v1_in_sec": v1_in,
+                "v1_speed": v1_speed,
+                "v1_still_motion": v1_still_motion,
+                "v1_still_subtlety": settings.still_subtlety,
+                "v1_energy": round(_get_effective_energy(v1_asset), 2),
+                "v1_color": v1_asset.get("dominant_color") or "#6d28d9",
+                "v1_scene_order": v1_asset.get("scene_order", 999),
+                "v2_file_id": v2_asset["file_id"] if v2_asset else None,
+                "v2_filename": v2_asset["filename"] if v2_asset else None,
+                "v2_media_type": v2_asset["media_type"] if v2_asset else None,
+                "v2_in_sec": v2_in,
+                "v2_speed": v2_speed,
+                "v2_still_motion": v2_still_motion,
+            }
+        )
+        populated_slots.append(slot_out)
+        usage_history.append(v1_asset["file_id"])
+        prev_asset = v1_asset
+
+    markers = _generate_markers(track, populated_slots)
+    n_cuts = len(populated_slots)
+    avg_dur = round(sum(s["duration_sec"] for s in populated_slots) / max(1, n_cuts), 2)
+    strobe_cuts = sum(1 for s in populated_slots if s["is_strobe_burst"])
+    dissolves = sum(1 for s in populated_slots if s["transition_in"] == "dissolve")
+    stills_pct = round((stills_count / max(1, n_cuts)) * 100.0, 1)
+
+    return {
+        "track_id": track.get("track_id", ""),
+        "track_filename": track.get("filename", ""),
+        "duration_sec": round(sum(s["duration_sec"] for s in populated_slots), 4),
+        "fps": settings.fps,
+        "mode": settings.mode,
+        "settings": settings.to_dict(),
+        "slots": populated_slots,
+        "v3_flashes": v3_flashes,
+        "markers": markers,
+        "summary": {
+            "total_cuts": n_cuts,
+            "avg_cut_sec": avg_dur,
+            "stills_pct": stills_pct,
+            "strobe_cuts": strobe_cuts,
+            "dissolves": dissolves,
+            "unique_assets_used": len(set(s["v1_file_id"] for s in populated_slots)),
+        },
+    }
+
+
+def generate_abc_takes(
+    assets: list[dict[str, Any]],
+    track: dict[str, Any],
+    base_settings: EditSettings,
+    locked_slots: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Generate 3 curated creative takes (A: Current, B: Alt Rhythm/Seed, C: Bold Contrast)."""
+    s_a = copy.deepcopy(base_settings)
+
+    s_b = copy.deepcopy(base_settings)
+    s_b.seed = int(base_settings.seed) + 17
+    s_b.strobe_bpm_exploration = min(100, base_settings.strobe_bpm_exploration + 18)
+
+    s_c = copy.deepcopy(base_settings)
+    s_c.seed = int(base_settings.seed) + 73
+    s_c.color_flow_mode = "psychedelic_contrast" if base_settings.color_flow_mode == "smooth" else "smooth"
+    s_c.story_order_lock = max(0, base_settings.story_order_lock - 25)
+
+    return {
+        "A": generate_timeline(assets, track, s_a, locked_slots=locked_slots),
+        "B": generate_timeline(assets, track, s_b, locked_slots=locked_slots),
+        "C": generate_timeline(assets, track, s_c, locked_slots=locked_slots),
+    }
+
+
+def swap_slot_with_v2(timeline: dict[str, Any], slot_idx: int) -> dict[str, Any]:
+    """Swap V1 and V2 clips inside a specific timeline slot and lock it."""
+    tl = copy.deepcopy(timeline)
+    for s in tl["slots"]:
+        if s["slot_idx"] == slot_idx and s.get("v2_file_id"):
+            for suffix in ("file_id", "filename", "media_type", "in_sec", "speed", "still_motion"):
+                s[f"v1_{suffix}"], s[f"v2_{suffix}"] = s[f"v2_{suffix}"], s[f"v1_{suffix}"]
+            s["locked"] = True
+            break
+    return tl
+
+
+def override_slot_clip(
+    timeline: dict[str, Any],
+    slot_idx: int,
+    asset: dict[str, Any],
+    still_motion: str | None = None,
+) -> dict[str, Any]:
+    """Manually replace V1 clip in a slot and lock it."""
+    tl = copy.deepcopy(timeline)
+    settings = EditSettings(**tl["settings"])
+    for s in tl["slots"]:
+        if s["slot_idx"] == slot_idx:
+            # Push old V1 to V2 for easy undo
+            for suffix in ("file_id", "filename", "media_type", "in_sec", "speed", "still_motion"):
+                s[f"v2_{suffix}"] = s[f"v1_{suffix}"]
+            s["v1_file_id"] = asset["file_id"]
+            s["v1_filename"] = asset["filename"]
+            s["v1_media_type"] = asset["media_type"]
+            s["v1_energy"] = round(_get_effective_energy(asset), 2)
+            s["v1_color"] = asset.get("dominant_color") or "#6d28d9"
+            if asset["media_type"] == "image":
+                s["v1_in_sec"] = 0.0
+                s["v1_speed"] = 1.0
+                s["v1_still_motion"] = still_motion or s.get("v1_still_motion") or "drift_push_in"
+            else:
+                v_in, v_spd = _choose_video_in_point(asset, s["duration_sec"], settings)
+                s["v1_in_sec"] = v_in
+                s["v1_speed"] = v_spd
+                s["v1_still_motion"] = "static_breath"
+            s["locked"] = True
+            break
+    return tl

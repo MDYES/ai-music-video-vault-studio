@@ -1,0 +1,1987 @@
+"""AI Video Vault — Alchemist Montage Studio (Storyboard + Dynamic Music Edit + DaVinci Resolve 4K)."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+try:
+    import plotly.graph_objects as go
+except ImportError:
+    go = None  # type: ignore[assignment]
+import streamlit as st
+
+import config
+import db
+from audio_analyzer import analyze_music_track
+from edit_engine import (
+    PRESETS,
+    EditSettings,
+    generate_abc_takes,
+    generate_timeline,
+    override_slot_clip,
+    settings_from_preset,
+    swap_slot_with_v2,
+)
+from drag_sorter import render_drag_board, render_scene_clip_sorter
+from exporters import (
+    EXPORT_FORMATS,
+    export_fcpxml,
+    is_resolve_available,
+    push_to_resolve,
+)
+from ingest import run_ingest
+from preview_renderer import (
+    render_storyboard_preview,
+    render_timeline_preview,
+    select_assets_for_preview,
+)
+from still_motion import STILL_MOTION_PROFILES
+from ui_theme import (
+    inject_theme,
+    render_banner,
+    render_category_header,
+    render_chapter_header,
+    render_chapter_strip,
+    render_scene_chip,
+    style_psychedelic_figure,
+)
+from video_analyzer import analyze_media_asset, get_or_create_thumbnail_b64
+
+st.set_page_config(
+    page_title="AI Video Vault — Alchemist Montage Studio",
+    page_icon="🌀",
+    layout="wide",
+)
+inject_theme(st)
+config.ensure_dirs()
+
+STUDIO_PAGES: list[tuple[str, str]] = [
+    ("vault", "🎞️ Alle Media (Vault)"),
+    ("scene_studio", "🎭 Scène-Studio & Sorter"),
+    ("music", "🎵 Muziek & Dynamiek"),
+    ("director", "🌀 Alchemist Regisseur"),
+    ("export", "🎬 DaVinci & YouTube 4K"),
+]
+VALID_PAGE_KEYS = {k for k, _ in STUDIO_PAGES}
+
+
+def _safe_slug(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or "montage").strip())
+    return cleaned.strip("_") or "montage"
+
+
+def _hex_badge(hex_col: str) -> str:
+    col = hex_col if (hex_col and hex_col.startswith("#") and len(hex_col) == 7) else "#5b21b6"
+    return f"<span class='color-dot' style='background:{col};' title='{col}'></span>"
+
+
+def _collect_persistable_settings() -> dict[str, Any]:
+    return {
+        "active_page": st.session_state.get("active_page", "vault"),
+        "active_preset": st.session_state.get("active_preset", "alchemist_auto"),
+        "settings_dict": copy.deepcopy(st.session_state.get("settings_dict") or settings_from_preset("alchemist_auto").to_dict()),
+        "active_track_id": st.session_state.get("active_track_id"),
+        "project_name": st.session_state.get("project_name", "AI_Music_Video_01"),
+        "export_format_key": st.session_state.get("export_format_key", "yt_4k_24"),
+        "cols_per_row": int(st.session_state.get("cols_per_row", 3)),
+        "sort_option": st.session_state.get("sort_option", db.SORT_OPTIONS[0]),
+        "active_scene_name": st.session_state.get("active_scene_name", ""),
+        "preview_stills_pct": int(st.session_state.get("preview_stills_pct", 0)),
+        "board_tile_size": st.session_state.get("board_tile_size", "normal"),
+    }
+
+
+def _persist_now(conn) -> str:
+    payload = _collect_persistable_settings()
+    stamp = db.save_studio_settings(conn, payload)
+    st.session_state["persisted_settings_snapshot"] = copy.deepcopy(payload)
+    st.session_state["last_saved_at"] = stamp
+    return stamp
+
+
+def _has_unsaved_settings() -> bool:
+    cur = _collect_persistable_settings()
+    snap = st.session_state.get("persisted_settings_snapshot")
+    if snap is None:
+        return False
+    return json.dumps(cur, sort_keys=True) != json.dumps(snap, sort_keys=True)
+
+
+def _init_session_state(conn=None) -> None:
+    defaults: dict[str, Any] = {
+        "active_page": "vault",
+        "active_track_id": None,
+        "active_preset": "alchemist_auto",
+        "settings_dict": settings_from_preset("alchemist_auto").to_dict(),
+        "takes": {},
+        "active_take_key": "A",
+        "locked_slots": {},
+        "preview_video_path": None,
+        "storyboard_preview_path": None,
+        "scene_preview_path": None,
+        "master_mp4_path": None,
+        "last_fcpxml_path": None,
+        "project_name": "AI_Music_Video_01",
+        "export_format_key": "yt_4k_24",
+        "cols_per_row": 3,
+        "sort_option": db.SORT_OPTIONS[0],
+        "active_scene_name": "",
+        "preview_stills_pct": 0,
+        "board_tile_size": "normal",
+        "_last_drag_event_id": "",
+        "last_saved_at": "",
+        "_hydrated": False,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+    if conn is not None and not st.session_state.get("_hydrated"):
+        saved = db.load_studio_settings(conn)
+        if saved:
+            for k in (
+                "active_page",
+                "active_track_id",
+                "active_preset",
+                "project_name",
+                "export_format_key",
+                "cols_per_row",
+                "sort_option",
+                "active_scene_name",
+                "preview_stills_pct",
+                "board_tile_size",
+                "last_saved_at",
+            ):
+                if k in saved and saved[k] is not None:
+                    st.session_state[k] = saved[k]
+            if st.session_state.get("active_page") not in VALID_PAGE_KEYS:
+                st.session_state["active_page"] = "vault"
+            if st.session_state.get("board_tile_size") not in ("compact", "normal", "large"):
+                st.session_state["board_tile_size"] = "normal"
+            if isinstance(saved.get("settings_dict"), dict):
+                merged = settings_from_preset(st.session_state.get("active_preset", "alchemist_auto")).to_dict()
+                merged.update(saved["settings_dict"])
+                st.session_state["settings_dict"] = merged
+        st.session_state["persisted_settings_snapshot"] = _collect_persistable_settings()
+        st.session_state["_hydrated"] = True
+
+
+def _plot_music_dynamics(track: dict[str, Any]) -> Any:
+    if go is None:
+        return None
+    fig = go.Figure()
+    e_curve = track.get("energy_curve") or []
+    p_curve = track.get("percussive_curve") or []
+    h_curve = track.get("harmonic_curve") or []
+
+    # Shaded section bands
+    sec_colors = [
+        "rgba(124, 58, 237, 0.14)",
+        "rgba(6, 182, 212, 0.12)",
+        "rgba(236, 72, 153, 0.15)",
+        "rgba(16, 185, 129, 0.12)",
+    ]
+    for idx, sec in enumerate(track.get("sections") or []):
+        s_t, e_t = float(sec.get("start", 0)), float(sec.get("end", 0))
+        fig.add_vrect(
+            x0=s_t,
+            x1=e_t,
+            fillcolor=sec_colors[idx % len(sec_colors)],
+            line_width=0,
+            annotation_text=sec.get("name", ""),
+            annotation_position="top left",
+            annotation_font=dict(size=10, color="#e9d5ff"),
+        )
+
+    if e_curve:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["t"] for p in e_curve],
+                y=[p["v"] for p in e_curve],
+                name="Totale Energie",
+                line=dict(color="#c084fc", width=2.8),
+                fill="tozeroy",
+                fillcolor="rgba(192, 132, 252, 0.12)",
+            )
+        )
+    if p_curve:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["t"] for p in p_curve],
+                y=[p["v"] for p in p_curve],
+                name="Percussie / Beats",
+                line=dict(color="#22d3ee", width=1.6),
+            )
+        )
+    if h_curve:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["t"] for p in h_curve],
+                y=[p["v"] for p in h_curve],
+                name="Harmonisch / Sfeer",
+                line=dict(color="#f472b6", width=1.6, dash="dot"),
+            )
+        )
+
+    # Downbeat ticks along bottom
+    downbeats = track.get("downbeats") or []
+    if downbeats:
+        fig.add_trace(
+            go.Scatter(
+                x=downbeats,
+                y=[0.35] * len(downbeats),
+                mode="markers",
+                name="Maten (Downbeats)",
+                marker=dict(symbol="line-ns", size=11, line=dict(width=1.5, color="#22d3ee")),
+            )
+        )
+
+    fig.update_xaxes(title_text="Tijd (sec)")
+    fig.update_yaxes(title_text="Dynamiek (0–10)", range=[0, 10.8])
+    return style_psychedelic_figure(fig, title=f"Muziekdynamiek — {track.get('filename', '')}", height=330)
+
+
+def _plot_nle_timeline(timeline: dict[str, Any], track: dict[str, Any]) -> Any:
+    if go is None:
+        return None
+    fig = go.Figure()
+    e_curve = track.get("energy_curve") or []
+    if e_curve:
+        fig.add_trace(
+            go.Scatter(
+                x=[p["t"] for p in e_curve],
+                y=[2.8 + (p["v"] / 10.0) * 1.8 for p in e_curve],
+                name="Muziek Energie",
+                line=dict(color="#22d3ee", width=2.2),
+                fill="tozeroy",
+                fillcolor="rgba(34, 211, 238, 0.10)",
+            )
+        )
+
+    slots = timeline.get("slots") or []
+    for s in slots:
+        s_t = float(s["start_sec"])
+        e_t = float(s["end_sec"])
+        col = s.get("v1_color") or "#7c3aed"
+        is_still = s.get("v1_media_type") == "image"
+        border_col = "#f472b6" if s.get("is_strobe_burst") else ("#22d3ee" if is_still else "#e9d5ff")
+        label = f"#{s['slot_idx']+1} {s.get('v1_filename','')}<br>{s['duration_sec']:.2f}s | E:{s['energy']}/10 | {s.get('section_name','')}"
+        if is_still:
+            label += f"<br>Still: {s.get('v1_still_motion')}"
+
+        fig.add_shape(
+            type="rect",
+            x0=s_t,
+            x1=e_t,
+            y0=1.45,
+            y1=2.35,
+            fillcolor=col,
+            opacity=0.88,
+            line=dict(color=border_col, width=1.6 if s.get("is_strobe_burst") or s.get("locked") else 0.8),
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[(s_t + e_t) * 0.5],
+                y=[1.9],
+                mode="text",
+                text=[f"{'📷' if is_still else '🎞️'}{s['slot_idx']+1}" if (e_t - s_t) >= 0.7 else ""],
+                textfont=dict(color="#ffffff", size=10),
+                hovertext=label,
+                hoverinfo="text",
+                showlegend=False,
+            )
+        )
+
+        if s.get("v2_filename"):
+            fig.add_shape(
+                type="rect",
+                x0=s_t,
+                x1=e_t,
+                y0=0.55,
+                y1=1.25,
+                fillcolor="rgba(109, 40, 217, 0.35)",
+                line=dict(color="rgba(167, 139, 250, 0.45)", width=0.7, dash="dot"),
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=[(s_t + e_t) * 0.5],
+                    y=[0.9],
+                    mode="markers",
+                    marker=dict(size=6, opacity=0.01),
+                    hovertext=f"V2 Runner-Up: {s['v2_filename']}",
+                    hoverinfo="text",
+                    showlegend=False,
+                )
+            )
+
+    flashes = timeline.get("v3_flashes") or []
+    if flashes:
+        fig.add_trace(
+            go.Scatter(
+                x=[float(vf["start_sec"]) for vf in flashes],
+                y=[2.52] * len(flashes),
+                mode="markers",
+                name="V3 Beat Flashes",
+                marker=dict(symbol="diamond", size=9, color="#ec4899"),
+                hovertext=[f"V3 Flash: {vf.get('filename','')}" for vf in flashes],
+                hoverinfo="text",
+            )
+        )
+
+    fig.update_yaxes(
+        tickvals=[0.9, 1.9, 2.52, 3.7],
+        ticktext=["V2 Runner-Up", "V1 Montage", "V3 Flashes", "Muziek"],
+        range=[0.2, 4.9],
+    )
+    fig.update_xaxes(title_text="Tijdlijn (sec)")
+    return style_psychedelic_figure(fig, title="Alchemist Multi-Track Tijdlijn", height=320)
+
+
+def _sync_local_music_files(conn) -> list[dict[str, Any]]:
+    """Return analyzed music tracks safely."""
+    return db.list_music_tracks(conn)
+
+
+def _discover_music_files() -> list[Path]:
+    config.AUDIO_STEMS_DIR.mkdir(parents=True, exist_ok=True)
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for folder in (config.AUDIO_STEMS_DIR, config.LEGACY_MUSIC_DIR):
+        if folder.exists():
+            for p in sorted(folder.iterdir()):
+                if p.is_file() and p.suffix.lower() in config.SUPPORTED_AUDIO_EXTS:
+                    rp = p.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        files.append(p)
+    return files
+
+
+def _render_ingest_btn() -> None:
+    if st.button("📥 Ingest Downloads & 00_inbox", use_container_width=True, help="Verwerk nieuwe AI-video's/stills uit Downloads + 00_inbox en werk catalog.db direct bij."):
+        with st.spinner("Downloads & 00_inbox verwerken..."):
+            res = run_ingest(notify_mac=False)
+        if res["errors"]:
+            st.warning(f"Waarschuwing: {res['errors'][0]}")
+        st.success(
+            f"Ingest klaar: {res['ingested']} nieuw, {res['duplicates']} duplicaten, "
+            f"{res['audio_moved']} audio naar 04_audio_stems."
+        )
+        if res["ingested"] > 0 or res["duplicates"] > 0:
+            st.rerun()
+
+
+def _render_scanner_controls(conn, all_assets: list[dict[str, Any]], key_prefix: str = "sb") -> None:
+    if st.button("✨ Scan Clips (Motion & Kleur)", key=f"{key_prefix}_scan_btn", use_container_width=True, help="Analyseer beweging, kleur en beste in-points van alle nog ongescande clips."):
+        targets = [a for a in all_assets if not a.get("analyzed_at")] or all_assets
+        prog = st.progress(0.0, text="Analyseren...")
+        done = 0
+        for idx, item in enumerate(targets):
+            full_p = config.VAULT_DIR / item["rel_path"]
+            res = analyze_media_asset(full_p, item.get("media_type") or "video")
+            if "error" not in res:
+                db.update_asset_analysis(conn, item["file_id"], res)
+                done += 1
+            prog.progress((idx + 1) / max(1, len(targets)), text=f"{idx + 1}/{len(targets)}: {item['filename']}")
+        db.sync_json_and_sidecar(conn)
+        st.success(f"{done} clips geanalyseerd!")
+        st.rerun()
+
+    with st.expander("ℹ️ Wat doet de Motion & Kleur Scanner?", expanded=False):
+        st.markdown(
+            """
+De **Motion & Kleur Scanner** bekijkt elke video en foto één keer (zonder bestanden te wijzigen) en berekent:
+- **⚡ Bewegingsenergie (`Auto E`, 1–10):** meet hoeveel beeldverandering/actie er tussen frames zit — hiermee zet *Alchemist* drukke clips op drops en rustige clips op intro's.
+- **🎯 Beste In-Point (`best_in_sec`):** slaat eventuele haperende AI-startframes over en kiest automatisch het mooiste beginmoment.
+- **🎨 Dominante Kleur & Helderheid:** berekent de hoofdkleur (`#hex`, zichtbaar als gekleurd bolletje) en lichtsterkte (luma) zodat scènes vloeiend of juist contrastrijk kunnen aansluiten.
+- **🖼️ Foto-stills:** analyseert randscherpte en kleurtint als basisscore voor Ken Burns-beweging.
+"""
+        )
+
+
+def _render_sidebar(
+    conn,
+    active_page: str,
+    all_assets: list[dict[str, Any]],
+    scenes: list[dict[str, Any]],
+    tracks: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str, int]:
+    page_label = dict(STUDIO_PAGES).get(active_page, active_page)
+    sort_option = st.session_state.get("sort_option", db.SORT_OPTIONS[0])
+    if sort_option not in db.SORT_OPTIONS:
+        sort_option = db.SORT_OPTIONS[0]
+    cols_per_row = int(st.session_state.get("cols_per_row", 3))
+    filtered = db.sort_assets(all_assets, sort_option)
+
+    with st.sidebar:
+        st.markdown(
+            "<div style='padding:8px 0 6px 0;'>"
+            "<span style='font-size:1.38rem;font-weight:700;background:linear-gradient(90deg,#f5d0fe,#67e8f9);"
+            "-webkit-background-clip:text;-webkit-text-fill-color:transparent;'>🌀 AI Video Vault</span><br>"
+            "<span style='font-size:0.80rem;color:#d4cef2;'>Alchemist Montage & Storyboard Studio</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f"<span class='pill-badge'>Actief tabblad: {page_label}</span>",
+            unsafe_allow_html=True,
+        )
+
+        n_vids = sum(1 for a in all_assets if a.get("media_type") == "video")
+        n_imgs = sum(1 for a in all_assets if a.get("media_type") == "image")
+        n_ana = sum(1 for a in all_assets if a.get("analyzed_at"))
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Video's", n_vids)
+        c2.metric("Stills", n_imgs)
+        c3.metric("Gescand", f"{n_ana}/{len(all_assets)}")
+
+        dirty = _has_unsaved_settings()
+        saved_at = st.session_state.get("last_saved_at") or ""
+        if dirty:
+            st.markdown(
+                "<span class='pill-badge' style='background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fef3c7;'>"
+                "● Niet-opgeslagen wijzigingen</span>",
+                unsafe_allow_html=True,
+            )
+        else:
+            lbl_time = f" ({saved_at})" if saved_at else ""
+            st.markdown(
+                f"<span class='pill-badge pill-cyan'>✅ Instellingen opgeslagen{lbl_time}</span>",
+                unsafe_allow_html=True,
+            )
+
+        if st.button("💾 Instellingen Opslaan", key="sidebar_save_settings_btn", type="primary" if dirty else "secondary", use_container_width=True):
+            stamp = _persist_now(conn)
+            st.success(f"Instellingen bewaard om {stamp}!")
+
+        st.divider()
+
+        if active_page == "vault":
+            with st.container(border=True):
+                st.markdown(render_category_header("sort", "🔀", "Sorteermachine & Filters", "Alleen actief op Alle Media (Vault)"), unsafe_allow_html=True)
+                sort_option = st.selectbox("Sorteer op", db.SORT_OPTIONS, index=db.SORT_OPTIONS.index(sort_option))
+                st.session_state["sort_option"] = sort_option
+
+                scene_filter_opts = ["Alle", "Niet ingedeeld"] + [s["name"] for s in scenes]
+                scene_filter = st.selectbox("Scène / Hoofdstuk", scene_filter_opts)
+                media_filter = st.selectbox("Mediatype", ["Alles", "video", "image"])
+                min_rating = st.slider("Minimale sterren", 1, 5, 1)
+                shot_filter = st.selectbox(
+                    "Shot-type",
+                    ["Alle", "establishing", "wide", "medium", "close_up", "extreme_close_up", "insert", "pov", "over_shoulder", "unknown"],
+                )
+                only_incomplete = st.checkbox("Alleen zonder volledige beschrijving", value=False)
+                only_storyboarded = st.checkbox("Alleen ingedeelde clips (< 999)", value=False)
+                search_query = st.text_input("Zoek op tekst, @tag, scène of sfeer", "")
+
+                filtered = db.filter_assets(
+                    all_assets,
+                    media_filter=media_filter,
+                    min_rating=min_rating,
+                    shot_filter=shot_filter,
+                    scene_filter=scene_filter,
+                    only_incomplete=only_incomplete,
+                    only_storyboarded=only_storyboarded,
+                    search_query=search_query,
+                )
+                filtered = db.sort_assets(filtered, sort_option)
+
+            st.subheader("Beeldweergave & Media")
+            col_choices = [2, 3, 4]
+            if cols_per_row not in col_choices:
+                cols_per_row = 3
+            cols_per_row = st.radio("Kolommen naast elkaar", col_choices, index=col_choices.index(cols_per_row), horizontal=True)
+            st.session_state["cols_per_row"] = cols_per_row
+
+            _render_ingest_btn()
+            _render_scanner_controls(conn, all_assets, key_prefix="vault_sb")
+            if st.button("Exporteer selectie voor AI Agent", type="primary", use_container_width=True):
+                db.export_agent_manifest(filtered, sort_option, scenes=scenes)
+                st.success(f"{len(filtered)} clips + {len(scenes)} scènes geëxporteerd naar _catalog/agent_selection.json")
+
+        elif active_page == "scene_studio":
+            with st.container(border=True):
+                st.markdown(render_category_header("sort", "🧩", "Scène-Studio Sorter", "Stelt het visuele sleep-bord in"), unsafe_allow_html=True)
+                tile_opts = ["compact", "normal", "large"]
+                cur_ts = st.session_state.get("board_tile_size", "normal")
+                if cur_ts not in tile_opts:
+                    cur_ts = "normal"
+                sel_ts = st.radio(
+                    "Tegelgrootte Visueel Bord",
+                    tile_opts,
+                    index=tile_opts.index(cur_ts),
+                    format_func=lambda k: {"compact": "Klein", "normal": "Normaal", "large": "Groot"}[k],
+                    horizontal=True,
+                )
+                st.session_state["board_tile_size"] = sel_ts
+
+                col_choices = [2, 3, 4]
+                if cols_per_row not in col_choices:
+                    cols_per_row = 3
+                cols_per_row = st.radio("Kolommen detailkaarten", col_choices, index=col_choices.index(cols_per_row), horizontal=True)
+                st.session_state["cols_per_row"] = cols_per_row
+
+            if scenes:
+                st.caption("Huidige scène-volgorde (1, 2, 3...):")
+                cnts: dict[str, int] = {}
+                for a in all_assets:
+                    lbl = (a.get("scene_label") or "").strip()
+                    cnts[lbl] = cnts.get(lbl, 0) + 1
+                for idx, sc in enumerate(scenes, start=1):
+                    st.caption(f"**{idx}.** {sc['name']} ({cnts.get(sc['name'], 0)} clips)")
+
+            st.divider()
+            _render_ingest_btn()
+            _render_scanner_controls(conn, all_assets, key_prefix="sc_sb")
+
+        elif active_page == "music":
+            with st.container(border=True):
+                st.markdown(render_category_header("music", "🎵", "Muziek & Scanner", "Actief op Muziek & Dynamiek"), unsafe_allow_html=True)
+                if tracks:
+                    active_id = st.session_state.get("active_track_id") or tracks[0]["track_id"]
+                    cur_trk = next((t for t in tracks if t["track_id"] == active_id), tracks[0])
+                    st.markdown(
+                        f"**{cur_trk['filename']}**  \n"
+                        f"{cur_trk['bpm']:.1f} BPM • {cur_trk['duration_sec']:.1f}s"
+                    )
+                else:
+                    st.caption("Nog geen muziektrack geselecteerd.")
+            _render_scanner_controls(conn, all_assets, key_prefix="mus_sb")
+
+        elif active_page == "director":
+            with st.container(border=True):
+                st.markdown(render_category_header("music", "🌀", "Regisseur Focus", "Actief op Alchemist Regisseur"), unsafe_allow_html=True)
+                pr_key = st.session_state.get("active_preset", "alchemist_auto")
+                st.markdown(f"**Preset:** {PRESETS.get(pr_key, PRESETS['alchemist_auto'])['label']}")
+                s_pct = int((st.session_state.get("settings_dict") or {}).get("stills_ratio_target", 0))
+                st.markdown(f"**Stills-Mix:** {'Alleen video clips (0%)' if s_pct <= 0 else f'{s_pct}% gemixt'}")
+                if tracks:
+                    active_id = st.session_state.get("active_track_id") or tracks[0]["track_id"]
+                    cur_trk = next((t for t in tracks if t["track_id"] == active_id), tracks[0])
+                    st.caption(f"🎵 Track: {cur_trk['filename']} ({cur_trk['bpm']:.1f} BPM)")
+            _render_scanner_controls(conn, all_assets, key_prefix="dir_sb")
+
+        elif active_page == "export":
+            with st.container(border=True):
+                st.markdown(render_category_header("export", "🎬", "Export Overzicht", "Actief op DaVinci & YouTube 4K"), unsafe_allow_html=True)
+                st.markdown(f"**Project:** `{st.session_state.get('project_name', 'AI_Music_Video_01')}`")
+                fmt_k = st.session_state.get("export_format_key", "yt_4k_24")
+                st.markdown(f"**Formaat:** {EXPORT_FORMATS.get(fmt_k, EXPORT_FORMATS['yt_4k_24'])['label']}")
+                takes = st.session_state.get("takes") or {}
+                st.markdown(f"**Actieve Take:** Take {st.session_state.get('active_take_key', 'A')}" if takes else "**Nog geen take gegenereerd**")
+
+    return filtered, sort_option, cols_per_row
+
+
+def _render_scene_toggle_widget(
+    conn,
+    item: dict[str, Any],
+    scenes: list[dict[str, Any]],
+    key_prefix: str,
+) -> None:
+    """Reactive per-media 'Add scene' schuifje: choose existing scene or create & attach a new one."""
+    fid = item["file_id"]
+    cur_scene = (item.get("scene_label") or "").strip()
+    cur_color = item.get("scene_color") or "#8b5cf6"
+
+    c_chip, c_tog = st.columns([1.4, 1.0])
+    c_chip.markdown(render_scene_chip(cur_scene, cur_color), unsafe_allow_html=True)
+    show_picker = c_tog.toggle("Add scene", value=False, key=f"{key_prefix}_tg_{fid}")
+
+    if show_picker:
+        scene_names = [s["name"] for s in scenes]
+        sentinel_none = "— Geen scène —"
+        sentinel_new = "➕ Nieuwe scène toevoegen..."
+        options = [sentinel_none] + scene_names + [sentinel_new]
+        cur_idx = options.index(cur_scene) if cur_scene in scene_names else 0
+
+        choice = st.selectbox(
+            "Scène kiezen",
+            options,
+            index=cur_idx,
+            key=f"{key_prefix}_sel_{fid}",
+            label_visibility="collapsed",
+        )
+        if choice == sentinel_new:
+            n_col1, n_col2 = st.columns([2.2, 1.1])
+            new_name = n_col1.text_input(
+                "Naam nieuwe scène",
+                placeholder="bijv. Scène 2 - Neon Stad",
+                key=f"{key_prefix}_new_{fid}",
+                label_visibility="collapsed",
+            )
+            if n_col2.button("Toevoegen", key=f"{key_prefix}_add_{fid}", type="primary", use_container_width=True):
+                if new_name.strip():
+                    db.assign_asset_scene(conn, fid, new_name.strip())
+                    st.rerun()
+        else:
+            target = "" if choice == sentinel_none else choice
+            if target != cur_scene:
+                db.assign_asset_scene(conn, fid, target)
+                st.rerun()
+
+
+def _render_scene_manager(conn, all_assets: list[dict[str, Any]], scenes: list[dict[str, Any]]) -> None:
+    """High-level scene chapter overview strip + one-click link to visual drag-and-drop board."""
+    counts_by_name: dict[str, int] = {}
+    for a in all_assets:
+        lbl = (a.get("scene_label") or "").strip()
+        counts_by_name[lbl] = counts_by_name.get(lbl, 0) + 1
+
+    c_strip, c_btn = st.columns([4.2, 1.4])
+    c_strip.markdown(render_chapter_strip(scenes, counts_by_name), unsafe_allow_html=True)
+    if c_btn.button("🔀 Scènes & Clips Slepen →", key="goto_scene_studio_btn", use_container_width=True, help="Open het visuele sleep-bord om scènes en clips in volgorde 1, 2, 3... te slepen."):
+        st.session_state["active_page"] = "scene_studio"
+        st.rerun()
+
+
+def _render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], key_prefix: str = "grid") -> None:
+    with st.container(border=True):
+        full_path = config.VAULT_DIR / item["rel_path"]
+        raw_nr = int(item.get("scene_order") if item.get("scene_order") is not None else 999)
+        scene_nr = max(1, min(999, raw_nr))
+        badge = f"#{scene_nr} " if scene_nr < 999 else ""
+        dot = _hex_badge(item.get("dominant_color") or "")
+        auto_e = item.get("auto_motion_energy")
+        auto_badge = f"<span class='pill-badge pill-cyan'>⚡ {auto_e:.1f}</span>" if auto_e is not None else ""
+        is_still = item.get("media_type") == "image"
+        media_badge = (
+            "<span class='pill-badge pill-still media-marker-still'>📷 STILL / FOTO</span>"
+            if is_still
+            else "<span class='pill-badge pill-video media-marker-video'>🎬 VIDEO</span>"
+        )
+
+        st.markdown(f"<div class='card-title' title='{item['filename']}'>{dot} {badge}{item['filename']}</div>", unsafe_allow_html=True)
+        st.markdown(
+            f"<div class='card-meta'>{media_badge} {(item.get('platform') or 'vault').upper()} • {item.get('resolution') or ''} • "
+            f"{round(item.get('duration_sec') or 0, 1)}s • {'★' * max(1, min(5, int(item.get('rating') or 3)))} {auto_badge}</div>",
+            unsafe_allow_html=True,
+        )
+
+        if full_path.exists():
+            if item["media_type"] == "video":
+                st.video(str(full_path))
+            else:
+                st.image(str(full_path))
+        else:
+            st.warning("Bestand niet gevonden op schijf.")
+
+        # Category Zone 1: Scene linking (Violet)
+        st.markdown("<div class='card-zone-label card-zone-sort'>🟣 SCÈNE KOPPELING</div>", unsafe_allow_html=True)
+        _render_scene_toggle_widget(conn, item, scenes, key_prefix=key_prefix)
+
+        with st.form(key=f"form_{key_prefix}_{item['file_id']}"):
+            # Category Zone 2: Text & AI Prompt (Cyan)
+            st.markdown("<div class='card-zone-label card-zone-text'>🟦 TEKST & PROMPT</div>", unsafe_allow_html=True)
+            prompt = st.text_area(
+                "Beschrijving / Prompt",
+                value=item.get("prompt") or "",
+                height=82,
+                placeholder="Plak hier je Gemini-prompt of scènebeschrijving...",
+            )
+
+            # Category Zone 3: Ordering & Camera metadata (Amber)
+            st.markdown("<div class='card-zone-label card-zone-meta'>🟠 VOLGORDE & CAMERA</div>", unsafe_allow_html=True)
+            r1c1, r1c2 = st.columns([1, 2])
+            scene_order = r1c1.number_input("Volgorde # (binnen scène)", min_value=1, max_value=999, value=scene_nr, step=1)
+            shot_options = ["unknown", "establishing", "wide", "medium", "close_up", "extreme_close_up", "insert", "pov", "over_shoulder"]
+            cur_shot = item.get("shot_type") if item.get("shot_type") in shot_options else "unknown"
+            shot_type = r1c2.selectbox("Shot-type", shot_options, index=shot_options.index(cur_shot))
+
+            cam_options = ["unknown", "tracking_shot", "tracking", "push_in", "pull_out", "pan_left", "pan_right", "tilt", "zoom_in", "zoom_out", "handheld", "static", "closeup", "fpv", "drone"]
+            cur_cam = item.get("camera_move") if item.get("camera_move") in cam_options else "unknown"
+            cam_move = st.selectbox("Camerabeweging", cam_options, index=cam_options.index(cur_cam))
+
+            still_preset_val = item.get("still_motion_preset") or "auto"
+            if item["media_type"] == "image":
+                still_keys = ["auto"] + list(STILL_MOTION_PROFILES.keys())
+                cur_sp = still_preset_val if still_preset_val in still_keys else "auto"
+                still_preset_val = st.selectbox(
+                    "Cinematische Still-Beweging",
+                    still_keys,
+                    index=still_keys.index(cur_sp),
+                    format_func=lambda k: "✨ Auto (Regisseur kiest)" if k == "auto" else STILL_MOTION_PROFILES[k]["label"],
+                )
+
+            with st.expander("Meer details (Sterren, Energie, Sfeer, Tags)"):
+                e1, e2 = st.columns(2)
+                cur_rat = max(1, min(5, int(item.get("rating") or 3)))
+                cur_eng = max(1, min(10, int(item.get("motion_energy") or 5)))
+                rating = e1.slider("Sterren", 1, 5, cur_rat)
+                energy = e2.slider("Energie (1-10)", 1, 10, cur_eng)
+                mood = st.text_input("Sfeer / Licht", value=item.get("mood") or "", placeholder="bijv. mistig_regen_70s")
+                tags = st.text_input("Tags / Personages", value=item.get("tags") or "")
+
+            b1, b2 = st.columns([3, 1])
+            save_clicked = b1.form_submit_button("Opslaan", type="primary", use_container_width=True)
+            delete_clicked = b2.form_submit_button("Wis", use_container_width=True)
+
+            if save_clicked:
+                conn.execute(
+                    """
+                    UPDATE media_assets
+                    SET prompt = ?, scene_order = ?, shot_type = ?, camera_move = ?,
+                        rating = ?, motion_energy = ?, mood = ?, tags = ?, still_motion_preset = ?
+                    WHERE file_id = ?
+                    """,
+                    (prompt, scene_order, shot_type, cam_move, rating, energy, mood, tags, still_preset_val, item["file_id"]),
+                )
+                conn.commit()
+                db.sync_json_and_sidecar(conn, item["file_id"], prompt, item["rel_path"])
+                st.rerun()
+
+            if delete_clicked:
+                if full_path.exists():
+                    full_path.unlink()
+                sidecar = full_path.with_suffix(".txt")
+                if sidecar.exists():
+                    sidecar.unlink()
+                conn.execute("DELETE FROM media_assets WHERE file_id = ?", (item["file_id"],))
+                conn.commit()
+                db.sync_json_and_sidecar(conn)
+                st.rerun()
+
+
+def _render_tab_storyboard(
+    conn,
+    filtered: list[dict[str, Any]],
+    all_assets: list[dict[str, Any]],
+    scenes: list[dict[str, Any]],
+    sort_option: str,
+    cols_per_row: int,
+) -> None:
+    total_dur = sum((c.get("duration_sec") or 0.0) for c in filtered if c.get("media_type") == "video")
+    st.markdown(
+        f"**{len(filtered)}** van **{len(all_assets)}** items getoond  •  "
+        f"Totale videoduur selectie: **{round(total_dur, 1)}s**  •  "
+        f"Sortering: *{sort_option}*"
+    )
+
+    _render_scene_manager(conn, all_assets, scenes)
+
+    view_mode = st.radio(
+        "Weergavemodus",
+        ["🎞️ Storyboard Raster", "⚡ Snelle Sorteer-Reel & Preview"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+
+    if view_mode == "⚡ Snelle Sorteer-Reel & Preview":
+        with st.container(border=True):
+            st.markdown(
+                render_category_header(
+                    "preview",
+                    "🎬",
+                    "Snelle Preview & Stills-Mix",
+                    "Uitgangspunt = alléén videoclips (0%). Schuif om foto-stills in te mengen (100% = gelijkwaardig aan films).",
+                ),
+                unsafe_allow_html=True,
+            )
+            p_c1, p_c2 = st.columns([1.4, 2.6])
+            clip_preview_sec = p_c1.slider("Preview-duur per clip (sec)", 0.8, 4.0, 1.8, 0.2)
+            stills_pct = p_c2.slider(
+                "📷 Stills / Foto's inmengen in Preview (0% = Alleen video's → 100% = Gelijkwaardig aan video's)",
+                0,
+                100,
+                int(st.session_state.get("preview_stills_pct", 0)),
+                key="sb_preview_stills_pct",
+            )
+            st.session_state["preview_stills_pct"] = stills_pct
+
+            preview_pool = select_assets_for_preview(filtered, stills_pct)
+            n_pv = sum(1 for a in preview_pool if a.get("media_type") != "image")
+            n_pi = sum(1 for a in preview_pool if a.get("media_type") == "image")
+            b_r1, b_r2, b_r3 = st.columns([1.6, 1.8, 2.2])
+            b_r1.caption(f"Preview-pool: **🎬 {n_pv} video's + 📷 {n_pi} stills**")
+            if b_r2.button("🔢 Her-nummer Selectie (1, 2, 3...)", use_container_width=True):
+                db.update_asset_order_batch(conn, [a["file_id"] for a in filtered])
+                st.toast("Volgorde netjes genummerd: 1, 2, 3...")
+                st.rerun()
+            if b_r3.button("▶ Preview Storyboard Volgorde", type="primary", use_container_width=True):
+                if not preview_pool:
+                    st.warning("Geen video's in selectie (zet 'Stills inmengen' > 0% om foto's te previewen).")
+                else:
+                    out_p = config.CACHE_DIR / "storyboard_preview.mp4"
+                    pbar = st.progress(0.0, text="Storyboard preview renderen...")
+                    render_storyboard_preview(
+                        preview_pool[:24],
+                        out_p,
+                        clip_sec=clip_preview_sec,
+                        progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+                    )
+                    st.session_state["storyboard_preview_path"] = str(out_p)
+                    st.rerun()
+
+        if st.session_state.get("storyboard_preview_path") and Path(st.session_state["storyboard_preview_path"]).exists():
+            st.video(st.session_state["storyboard_preview_path"])
+
+        st.caption("Gebruik ↑ / ↓ om direct de clip-volgorde te schuiven, pas het nummer (1, 2, 3...) aan of sleep alles overzichtelijk in Scène-Studio.")
+        for idx, item in enumerate(filtered):
+            with st.container(border=True):
+                r1, r2, r3, r4, r5, r6 = st.columns([0.8, 2.4, 1.3, 1.7, 0.55, 0.55])
+                raw_nr = int(item.get("scene_order") if item.get("scene_order") is not None else 999)
+                scene_nr = max(1, min(999, raw_nr))
+                r1.markdown(f"**#{scene_nr}**  \n{'📷 Still' if item['media_type']=='image' else '🎞️ Video'}")
+                dot = _hex_badge(item.get("dominant_color") or "")
+                auto_e = item.get("auto_motion_energy")
+                e_txt = f"Auto E:{auto_e:.1f}" if auto_e is not None else f"E:{item.get('motion_energy',5)}"
+                r2.markdown(
+                    f"{dot} **{item['filename']}**  \n"
+                    f"<span style='font-size:0.78rem;color:#d4cef2;'>{e_txt} • ★{item.get('rating',3)}</span>",
+                    unsafe_allow_html=True,
+                )
+                new_ord = r3.number_input("Nr.", 1, 999, scene_nr, step=1, key=f"reel_ord_{item['file_id']}", label_visibility="collapsed")
+                if new_ord != scene_nr:
+                    conn.execute("UPDATE media_assets SET scene_order = ? WHERE file_id = ?", (int(new_ord), item["file_id"]))
+                    conn.commit()
+                    db.sync_json_and_sidecar(conn)
+                    st.rerun()
+
+                if item["media_type"] == "image":
+                    keys = ["auto"] + list(STILL_MOTION_PROFILES.keys())
+                    cur_p = item.get("still_motion_preset") or "auto"
+                    if cur_p not in keys:
+                        cur_p = "auto"
+                    sel_p = r4.selectbox(
+                        "Still Beweging",
+                        keys,
+                        index=keys.index(cur_p),
+                        format_func=lambda k: "✨ Auto" if k == "auto" else STILL_MOTION_PROFILES[k]["label"],
+                        key=f"reel_still_{item['file_id']}",
+                        label_visibility="collapsed",
+                    )
+                    if sel_p != cur_p:
+                        conn.execute("UPDATE media_assets SET still_motion_preset = ? WHERE file_id = ?", (sel_p, item["file_id"]))
+                        conn.commit()
+                else:
+                    r4.caption(f"{item.get('camera_move','unknown')} • {round(item.get('duration_sec') or 0, 1)}s")
+
+                if r5.button("↑", key=f"up_{item['file_id']}", disabled=(idx == 0)):
+                    ordered = [x["file_id"] for x in filtered]
+                    ordered[idx - 1], ordered[idx] = ordered[idx], ordered[idx - 1]
+                    db.update_asset_order_batch(conn, ordered)
+                    st.rerun()
+                if r6.button("↓", key=f"dn_{item['file_id']}", disabled=(idx == len(filtered) - 1)):
+                    ordered = [x["file_id"] for x in filtered]
+                    ordered[idx + 1], ordered[idx] = ordered[idx], ordered[idx + 1]
+                    db.update_asset_order_batch(conn, ordered)
+                    st.rerun()
+
+                _render_scene_toggle_widget(conn, item, scenes, key_prefix="reel")
+        return
+
+    # --- STORYBOARD GRID: Chapter-grouped when sorted by Scène-volgorde (default), flat otherwise ---
+    if sort_option == db.SORT_OPTIONS[0] and scenes:
+        grouped: dict[str, list[dict[str, Any]]] = {s["name"]: [] for s in scenes}
+        unassigned: list[dict[str, Any]] = []
+        for item in filtered:
+            lbl = (item.get("scene_label") or "").strip()
+            if lbl in grouped:
+                grouped[lbl].append(item)
+            else:
+                unassigned.append(item)
+
+        for ch_idx, sc in enumerate(scenes, start=1):
+            items_in_sc = grouped.get(sc["name"], [])
+            if not items_in_sc:
+                continue
+            ch_dur = sum(float(x.get("duration_sec") or 0.0) for x in items_in_sc if x.get("media_type") == "video")
+            st.markdown(
+                render_chapter_header(ch_idx, sc["name"], sc.get("color") or "#8b5cf6", len(items_in_sc), ch_dur),
+                unsafe_allow_html=True,
+            )
+            cols = st.columns(cols_per_row)
+            for idx, item in enumerate(items_in_sc):
+                with cols[idx % cols_per_row]:
+                    _render_grid_card(conn, item, scenes)
+
+        if unassigned:
+            u_dur = sum(float(x.get("duration_sec") or 0.0) for x in unassigned if x.get("media_type") == "video")
+            st.markdown(
+                render_chapter_header(None, "Overig / Nog niet ingedeeld", "#64748b", len(unassigned), u_dur),
+                unsafe_allow_html=True,
+            )
+            cols = st.columns(cols_per_row)
+            for idx, item in enumerate(unassigned):
+                with cols[idx % cols_per_row]:
+                    _render_grid_card(conn, item, scenes)
+    else:
+        cols = st.columns(cols_per_row)
+        for idx, item in enumerate(filtered):
+            with cols[idx % cols_per_row]:
+                _render_grid_card(conn, item, scenes)
+
+
+def _build_board_payload(
+    all_assets: list[dict[str, Any]],
+    scenes: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Build lightweight thumbnail + order payloads for the native drag-and-drop board."""
+    scene_names = {s["name"] for s in scenes}
+    buckets: dict[str, list[dict[str, Any]]] = {s["name"]: [] for s in scenes}
+    buckets[""] = []
+
+    sorted_all = sorted(
+        all_assets,
+        key=lambda a: (
+            0 if a.get("media_type") != "image" else 1,
+            int(a.get("scene_order") if a.get("scene_order") is not None else 999),
+            str(a.get("created_at") or ""),
+            str(a.get("filename") or ""),
+        ),
+    )
+
+    for a in sorted_all:
+        lbl = (a.get("scene_label") or "").strip()
+        target = lbl if lbl in scene_names else ""
+        full_p = config.VAULT_DIR / a["rel_path"]
+        thumb = get_or_create_thumbnail_b64(full_p, a.get("media_type") or "video", a["file_id"])
+        tile = {
+            "file_id": a["file_id"],
+            "filename": a.get("filename") or a["file_id"],
+            "media_type": a.get("media_type") or "video",
+            "duration_sec": float(a.get("duration_sec") or 0.0),
+            "dominant_color": a.get("dominant_color") or "",
+            "prompt": (a.get("prompt") or "")[:140],
+            "thumb": thumb,
+        }
+        buckets[target].append(tile)
+
+    scenes_payload: list[dict[str, Any]] = []
+    for sc in scenes:
+        sc_clips = buckets.get(sc["name"], [])
+        sc_dur = sum(float(c.get("duration_sec") or 0.0) for c in sc_clips if c.get("media_type") == "video")
+        scenes_payload.append(
+            {
+                "scene_id": sc["scene_id"],
+                "name": sc["name"],
+                "color": sc.get("color") or "#8b5cf6",
+                "clip_count": len(sc_clips),
+                "duration_sec": round(sc_dur, 1),
+            }
+        )
+    return scenes_payload, buckets
+
+
+def _render_tab_scene_studio(
+    conn,
+    all_assets: list[dict[str, Any]],
+    scenes: list[dict[str, Any]],
+    cols_per_row: int,
+) -> None:
+    st.markdown(
+        render_banner(
+            "🎭 Scène-Studio — Visueel Sleep-Bord & Per-Scène Overzicht",
+            "Sleep scènes (1, 2, 3...) én individuele clips direct in de gewenste volgorde. Filmclips staan standaard vóór stills.",
+        ),
+        unsafe_allow_html=True,
+    )
+
+    counts_by_name: dict[str, int] = {}
+    dur_by_name: dict[str, float] = {}
+    for a in all_assets:
+        lbl = (a.get("scene_label") or "").strip()
+        counts_by_name[lbl] = counts_by_name.get(lbl, 0) + 1
+        if a.get("media_type") == "video":
+            dur_by_name[lbl] = dur_by_name.get(lbl, 0.0) + float(a.get("duration_sec") or 0.0)
+
+    # --- SECTIE 1 (PAARS - SORTEREN): DIRECT VISUEEL SLEEP-BORD ---
+    with st.container(border=True):
+        st.markdown(
+            render_category_header(
+                "sort",
+                "🔀",
+                "Visueel Overzicht — Sleep Scènes (1, 2, 3...) & Clips in Eén Oogopslag",
+                "Sleep scènes (⋮⋮) en clip-tegels vrijuit (geen herladen tijdens het slepen!) en klik daarna één keer op 💾 Volgorde Opslaan.",
+            ),
+            unsafe_allow_html=True,
+        )
+        scenes_payload, clips_by_scene = _build_board_payload(all_assets, scenes)
+        board_ev = render_drag_board(
+            scenes_payload,
+            clips_by_scene,
+            tile_size=st.session_state.get("board_tile_size", "normal"),
+            key="scene_studio_drag_board",
+        )
+        if board_ev and board_ev.get("event_id") and board_ev.get("event_id") != st.session_state.get("_last_drag_event_id"):
+            st.session_state["_last_drag_event_id"] = board_ev["event_id"]
+            act = board_ev.get("action")
+            if act == "board_reorder":
+                db.apply_board_layout(
+                    conn,
+                    list(board_ev.get("scene_order") or []),
+                    dict(board_ev.get("clips_by_scene") or {}),
+                )
+                st.toast("✅ Scènes en clips direct opgeslagen (1, 2, 3...)!")
+                st.rerun()
+            elif act == "focus_scene":
+                st.session_state["active_scene_name"] = board_ev.get("focus_scene_name") or ""
+                st.rerun()
+
+        with st.expander("➕ Nieuwe Scène Aanmaken", expanded=(len(scenes) == 0)):
+            with st.form("create_scene_form"):
+                ns1, ns2, ns3, ns4 = st.columns([2.2, 0.7, 1.5, 1.4])
+                ns_name = ns1.text_input("Naam nieuwe scène", placeholder="bijv. Scène 2 - Neon Regenwoud")
+                ns_col = ns2.color_picker("Kleur", value=db.SCENE_COLORS[len(scenes) % len(db.SCENE_COLORS)])
+                ns_mood = ns3.text_input("Sfeer-tags", placeholder="mistig, 70s, elektrisch")
+                ns_eng = ns4.slider("Doel-energie", 1, 10, 5)
+                ns_notes = st.text_area(
+                    "AI-beschrijving (optioneel)",
+                    height=68,
+                    placeholder="Beschrijf wat de AI in deze scène moet herkennen en wat de emotionele functie in je video is...",
+                )
+                if st.form_submit_button("➕ Nieuwe Scène Toevoegen", type="primary", use_container_width=True):
+                    if ns_name.strip():
+                        db.create_scene(
+                            conn,
+                            ns_name.strip(),
+                            color=ns_col,
+                            notes=ns_notes.strip(),
+                            mood_tags=ns_mood.strip(),
+                            target_energy=int(ns_eng),
+                        )
+                        st.session_state["active_scene_name"] = ns_name.strip()
+                        st.rerun()
+
+    # --- PROMINENTE SCÈNE-KIEZER VOOR FOCUS ---
+    scene_by_name = {s["name"]: s for s in scenes}
+    unassigned_label = "Niet ingedeeld"
+    focus_options = [s["name"] for s in scenes] + [unassigned_label]
+    cur_focus = st.session_state.get("active_scene_name") or ""
+    if cur_focus not in focus_options:
+        cur_focus = focus_options[0]
+
+    def _fmt_focus(opt: str) -> str:
+        if opt == unassigned_label:
+            u_cnt = sum(
+                1 for a in all_assets
+                if not (a.get("scene_label") or "").strip() or (a.get("scene_label") or "").strip() not in scene_by_name
+            )
+            return f"📦 Niet ingedeeld ({u_cnt} clips)"
+        idx_nr = focus_options.index(opt) + 1
+        cnt = counts_by_name.get(opt, 0)
+        d_sec = round(dur_by_name.get(opt, 0.0), 1)
+        return f"🎭 {idx_nr}. {opt} ({cnt} clips • {d_sec}s)"
+
+    chosen_focus = st.selectbox(
+        "Welke scène wil je hieronder apart bekijken en bewerken?",
+        focus_options,
+        index=focus_options.index(cur_focus),
+        format_func=_fmt_focus,
+        key="scene_studio_focus_select",
+    )
+    st.session_state["active_scene_name"] = chosen_focus
+
+    if chosen_focus == unassigned_label:
+        focused_assets = [
+            a for a in all_assets
+            if not (a.get("scene_label") or "").strip() or (a.get("scene_label") or "").strip() not in scene_by_name
+        ]
+    else:
+        focused_assets = [
+            a for a in all_assets
+            if (a.get("scene_label") or "").strip() == chosen_focus
+        ]
+    focused_assets.sort(
+        key=lambda x: (
+            0 if x.get("media_type") != "image" else 1,
+            int(x.get("scene_order") if x.get("scene_order") is not None else 999),
+            str(x.get("created_at") or ""),
+            str(x.get("filename") or ""),
+        )
+    )
+    foc_dur = sum(float(x.get("duration_sec") or 0.0) for x in focused_assets if x.get("media_type") == "video")
+
+    # --- SECTIE 2 (BLAUW/CYAAN - TEKST & AI): SCÈNE-KAART & AI-BESCHRIJVING ---
+    if chosen_focus in scene_by_name:
+        sc_obj = scene_by_name[chosen_focus]
+        sc_rank = [s["name"] for s in scenes].index(chosen_focus) + 1
+        st.markdown(
+            render_chapter_header(sc_rank, chosen_focus, sc_obj.get("color") or "#8b5cf6", len(focused_assets), foc_dur),
+            unsafe_allow_html=True,
+        )
+        with st.container(border=True):
+            st.markdown(
+                render_category_header(
+                    "text",
+                    "📝",
+                    f"AI Scène-Beschrijving & Mood — {sc_rank}. {chosen_focus}",
+                    "Deze tekst helpt AI-regisseurs en DaVinci Resolve meteen begrijpen wat er in deze scène gebeurt.",
+                ),
+                unsafe_allow_html=True,
+            )
+            if st.session_state.get("scene_detail_saved_msg"):
+                st.success(st.session_state.pop("scene_detail_saved_msg"))
+            elif sc_obj.get("updated_at"):
+                st.caption(f"Laatst opgeslagen: {sc_obj['updated_at'][:19].replace('T', ' ')}")
+
+            with st.form(key=f"scene_detail_form_{sc_obj['scene_id']}"):
+                f1, f2, f3, f4 = st.columns([2.2, 0.7, 1.8, 1.4])
+                ed_name = f1.text_input("Scène-naam", value=sc_obj["name"])
+                ed_col = f2.color_picker("Kleur", value=sc_obj.get("color") or "#8b5cf6")
+                ed_tags = f3.text_input(
+                    "Sfeer / Mood-tags (voor AI)",
+                    value=sc_obj.get("mood_tags") or "",
+                    placeholder="bijv. mistig, neon, 70s_film, mysterieus",
+                )
+                ed_eng = f4.slider(
+                    "Doel-energie (1-10)",
+                    1,
+                    10,
+                    max(1, min(10, int(sc_obj.get("target_energy") or 5))),
+                )
+                ed_notes = st.text_area(
+                    "AI Scène-Beschrijving",
+                    value=sc_obj.get("notes") or "",
+                    height=88,
+                    placeholder="Beschrijf personages, visuele sfeer, camera-stijl en emotionele rol van deze scène...",
+                )
+                if st.form_submit_button("💾 Scène-Beschrijving Opslaan", type="primary", use_container_width=True):
+                    final_name = ed_name.strip() or sc_obj["name"]
+                    db.update_scene_details(
+                        conn,
+                        sc_obj["scene_id"],
+                        name=final_name,
+                        color=ed_col,
+                        notes=ed_notes.strip(),
+                        mood_tags=ed_tags.strip(),
+                        target_energy=int(ed_eng),
+                    )
+                    st.session_state["active_scene_name"] = final_name
+                    st.session_state["scene_detail_saved_msg"] = f"✅ Scène '{final_name}' & AI-beschrijving opgeslagen!"
+                    st.rerun()
+    else:
+        st.markdown(
+            render_chapter_header(None, "Niet ingedeeld (geen scène gekozen)", "#64748b", len(focused_assets), foc_dur),
+            unsafe_allow_html=True,
+        )
+
+    # --- SECTIE 3 (AMBER/GOUD - PREVIEW & STILLS): SCÈNE-PREVIEW MET STILLS-MIX ---
+    with st.container(border=True):
+        st.markdown(
+            render_category_header(
+                "preview",
+                "🎬",
+                "Scène-Preview & Stills-Mix",
+                "Standaard gebruikt een preview alléén je video-clips (0%). Verhoog naar wens om foto-stills in te mengen (100% = gelijkwaardig).",
+            ),
+            unsafe_allow_html=True,
+        )
+        sc_stills_pct = st.slider(
+            "📷 Stills / Foto's inmengen in deze Scène-Preview (0% = Alleen video's → 100% = Gelijkwaardig aan video's)",
+            0,
+            100,
+            int(st.session_state.get("preview_stills_pct", 0)),
+            key="sc_preview_stills_pct",
+        )
+        st.session_state["preview_stills_pct"] = sc_stills_pct
+        sc_preview_pool = select_assets_for_preview(focused_assets, sc_stills_pct)
+        sc_pv_v = sum(1 for a in sc_preview_pool if a.get("media_type") != "image")
+        sc_pv_i = sum(1 for a in sc_preview_pool if a.get("media_type") == "image")
+
+        a1, a2, a3 = st.columns([1.6, 1.5, 2.3])
+        if a1.button(f"▶ Preview Scène ({sc_pv_v}🎥 + {sc_pv_i}📷)", key="btn_preview_this_scene", type="primary", use_container_width=True):
+            if not sc_preview_pool:
+                st.warning("Geen video's in deze scène om te previewen (zet 'Stills inmengen' > 0% om foto's te tonen).")
+            else:
+                out_p = config.CACHE_DIR / "scene_preview.mp4"
+                pbar = st.progress(0.0, text="Scène-preview renderen...")
+                render_storyboard_preview(
+                    sc_preview_pool[:24],
+                    out_p,
+                    clip_sec=1.8,
+                    progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+                )
+                st.session_state["scene_preview_path"] = str(out_p)
+                st.rerun()
+
+        if a2.button("🔢 Her-nummer Clips (1, 2, 3...)", key="btn_renum_this_scene", use_container_width=True):
+            if focused_assets:
+                db.update_asset_order_batch(conn, [a["file_id"] for a in focused_assets])
+                st.toast("Clipnummers binnen deze scène netjes op 1, 2, 3... gezet!")
+                st.rerun()
+
+        if chosen_focus in scene_by_name:
+            other_assets = [a for a in all_assets if (a.get("scene_label") or "").strip() != chosen_focus]
+            if other_assets:
+                add_c1, add_c2 = a3.columns([2.2, 1.0])
+                pick_fid = add_c1.selectbox(
+                    "Voeg bestaande clip toe aan deze scène",
+                    [a["file_id"] for a in other_assets],
+                    format_func=lambda fid: next(
+                        f"{a['filename']} ({a.get('scene_label') or 'geen scène'})"
+                        for a in other_assets if a["file_id"] == fid
+                    ),
+                    key="scstudio_add_clip_sel",
+                    label_visibility="collapsed",
+                )
+                if add_c2.button("➕ Voeg Clip toe", key="scstudio_add_clip_btn", use_container_width=True):
+                    db.assign_asset_scene(conn, pick_fid, chosen_focus)
+                    st.toast(f"Clip toegevoegd aan '{chosen_focus}'!")
+                    st.rerun()
+
+        if st.session_state.get("scene_preview_path") and Path(st.session_state["scene_preview_path"]).exists():
+            st.video(st.session_state["scene_preview_path"])
+
+    # --- SECTIE 4 (PAARS - SORTEREN): CLIPS SLEPEN BINNEN DEZE SCÈNE ---
+    if focused_assets:
+        with st.container(border=True):
+            st.markdown(
+                render_category_header(
+                    "sort",
+                    "🎞️",
+                    f"Clips Sorteren Binnen '{chosen_focus}' (1, 2, 3...)",
+                    "Sleep de miniaturen links/rechts om direct clip 1, 2, 3 binnen deze scène te herschikken.",
+                ),
+                unsafe_allow_html=True,
+            )
+            single_tiles = clips_by_scene.get("" if chosen_focus == unassigned_label else chosen_focus, [])
+            sc_ev = render_scene_clip_sorter(
+                scene_name="" if chosen_focus == unassigned_label else chosen_focus,
+                clips_payload=single_tiles,
+                scene_color=scene_by_name[chosen_focus].get("color", "#8b5cf6") if chosen_focus in scene_by_name else "#64748b",
+                tile_size=st.session_state.get("board_tile_size", "normal"),
+                key="scene_studio_single_sorter",
+            )
+            if sc_ev and sc_ev.get("event_id") and sc_ev.get("event_id") != st.session_state.get("_last_drag_event_id"):
+                st.session_state["_last_drag_event_id"] = sc_ev["event_id"]
+                if sc_ev.get("action") == "scene_clips_reorder":
+                    db.update_asset_order_batch(conn, list(sc_ev.get("file_ids") or []))
+                    st.toast("✅ Clip-volgorde binnen scène opgeslagen (1, 2, 3...)!")
+                    st.rerun()
+
+    # --- SECTIE 5: DETAILKAARTEN VOOR ALLEEN DEZE SCÈNE ---
+    st.markdown(f"**{len(focused_assets)}** clips in **{chosen_focus}** • Totale videoduur: **{round(foc_dur, 1)}s**")
+    if not focused_assets:
+        st.info(
+            f"Nog geen clips in '{chosen_focus}'. Sleep een clip uit het bord hierboven in deze scène of klik op '➕ Voeg Clip toe'."
+        )
+        return
+
+    cols = st.columns(cols_per_row)
+    for idx, item in enumerate(focused_assets):
+        with cols[idx % cols_per_row]:
+            _render_grid_card(conn, item, scenes, key_prefix="scstudio")
+
+
+def _render_tab_music(conn, all_assets: list[dict[str, Any]], tracks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    st.markdown(render_banner("Muziek & Dynamiek Analyzer", "Detecteert automatisch BPM, beats, energiecurve én cinematische sfeer-bogen (Intro / Build-up / Drop / Outro)."), unsafe_allow_html=True)
+
+    with st.container(border=True):
+        st.markdown(
+            render_category_header(
+                "music",
+                "🎵",
+                "Muziektrack Laden & Dynamiek Analyseren",
+                "Upload een nummer of kies een bestand uit 04_audio_stems/.",
+            ),
+            unsafe_allow_html=True,
+        )
+        c_up, c_sel = st.columns([1.2, 1.8])
+        with c_up:
+            uploaded = st.file_uploader("Upload muziektrack (WAV, MP3, FLAC, M4A)", type=["wav", "mp3", "flac", "m4a", "aac", "ogg"])
+            if uploaded is not None:
+                dest = config.MUSIC_DIR / uploaded.name
+                if not dest.exists() or dest.stat().st_size != uploaded.size:
+                    dest.write_bytes(uploaded.getbuffer())
+                    with st.spinner(f"Analyseren van {uploaded.name}..."):
+                        trk = analyze_music_track(dest)
+                        tid = db.save_music_track(conn, trk)
+                        st.session_state["active_track_id"] = tid
+                    st.success(f"{uploaded.name} geanalyseerd!")
+                    st.rerun()
+
+        local_files = _discover_music_files()
+        with c_sel:
+            if local_files:
+                chosen_file = st.selectbox("Of kies een track uit 04_audio_stems/", local_files, format_func=lambda p: p.name)
+                col_a, col_b = st.columns([1.2, 1])
+                if col_a.button("🔍 Analyseer & Activeer Track", type="primary", use_container_width=True):
+                    with st.spinner(f"Muziekdynamiek berekenen voor {chosen_file.name}..."):
+                        trk = analyze_music_track(chosen_file)
+                        tid = db.save_music_track(conn, trk)
+                        st.session_state["active_track_id"] = tid
+                    st.rerun()
+            else:
+                st.info(f"Sleep audiobestanden naar `{config.MUSIC_DIR}` of upload er links een.")
+
+    if not tracks:
+        st.info("Nog geen muziektrack geanalyseerd. Upload een nummer hierboven om te starten.")
+        return None
+
+    track_names = {t["track_id"]: f"{t['filename']} ({t['bpm']:.1f} BPM • {t['duration_sec']:.1f}s)" for t in tracks}
+    cur_id = st.session_state.get("active_track_id")
+    if cur_id not in track_names:
+        cur_id = tracks[0]["track_id"]
+    sel_id = st.selectbox("Actieve Geanalyseerde Track", list(track_names.keys()), index=list(track_names.keys()).index(cur_id), format_func=lambda k: track_names[k])
+    st.session_state["active_track_id"] = sel_id
+    track = next(t for t in tracks if t["track_id"] == sel_id)
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Tempo (BPM)", f"{track['bpm']:.1f}")
+    m2.metric("Ritme-type", "Beat-Driven" if track["is_beat_driven"] else "Cinematisch / Ambient")
+    m3.metric("Duur", f"{track['duration_sec']:.1f}s")
+    m4.metric("Beat Duidelijkheid", f"{int(round(track['beat_clarity'] * 100))}%")
+
+    if Path(track["abs_path"]).exists():
+        st.audio(track["abs_path"])
+
+    fig_music = _plot_music_dynamics(track)
+    if fig_music is not None:
+        st.plotly_chart(fig_music, use_container_width=True)
+    else:
+        st.warning("Grafiek vereist 'plotly'. Start via Open_Video-Vault.command of draai: ~/setup_ai_video_vault_mac.sh --reinstall-pip")
+
+    # Editable sections & scene-label mapping
+    st.markdown(
+        render_category_header(
+            "sort",
+            "🔗",
+            "Sectie-Indeling & Scène-Koppeling",
+            "Koppel muziekdelen (Intro, Build-up, Drop) optioneel direct aan jouw scènes of sferen.",
+        ),
+        unsafe_allow_html=True,
+    )
+    scene_choices = [""] + sorted({
+        val.strip()
+        for a in all_assets
+        for val in (a.get("scene_label") or "", a.get("mood") or "")
+        if val and val.strip()
+    })
+
+    sections = copy.deepcopy(track.get("sections") or [])
+    edited_sections = []
+    dur_max = max(0.5, float(track.get("duration_sec") or 10.0))
+    for idx, sec in enumerate(sections):
+        with st.container(border=True):
+            sc1, sc2, sc3, sc4, sc5 = st.columns([1.8, 1.0, 1.0, 1.0, 2.0])
+            name = sc1.text_input("Sectie", value=sec.get("name", f"Sectie {idx+1}"), key=f"sec_name_{track['track_id']}_{idx}")
+            raw_sv = max(0.0, min(dur_max, float(sec.get("start", 0.0))))
+            raw_ev = max(0.0, min(dur_max, float(sec.get("end", dur_max))))
+            start_v = sc2.number_input("Start (s)", 0.0, dur_max, raw_sv, 0.5, key=f"sec_st_{track['track_id']}_{idx}")
+            end_v = sc3.number_input("Eind (s)", 0.0, dur_max, raw_ev, 0.5, key=f"sec_en_{track['track_id']}_{idx}")
+            sc4.metric("Gem. Energie", f"{sec.get('avg_energy', 5.0)}/10")
+            cur_tgt = sec.get("scene_target") or ""
+            opts = scene_choices if cur_tgt in scene_choices else scene_choices + [cur_tgt]
+            tgt = sc5.selectbox(
+                "Koppel aan Scène / Sfeer",
+                opts,
+                index=opts.index(cur_tgt),
+                format_func=lambda x: "✨ Vrij (Alchemist kiest)" if not x else x,
+                key=f"sec_tgt_{track['track_id']}_{idx}",
+            )
+            edited_sections.append(
+                {
+                    "name": name,
+                    "start": round(start_v, 3),
+                    "end": round(max(start_v + 0.5, end_v), 3),
+                    "avg_energy": sec.get("avg_energy", 5.0),
+                    "scene_target": tgt,
+                }
+            )
+
+    if st.button("💾 Sectie-Indeling Opslaan", use_container_width=False):
+        db.update_track_sections(conn, track["track_id"], edited_sections)
+        st.success("Secties & scène-koppelingen opgeslagen!")
+        st.rerun()
+
+    return track
+
+
+def _ensure_pool_analyzed(conn, pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Analyze any unanalyzed clips in active_pool automatically before Automate Everything runs."""
+    missing = [a for a in pool if not a.get("analyzed_at")]
+    if not missing:
+        return pool
+    pbar = st.progress(0.0, text="Auto-analyse van nieuwe clips...")
+    for idx, item in enumerate(missing):
+        full_p = config.VAULT_DIR / item["rel_path"]
+        res = analyze_media_asset(full_p, item.get("media_type") or "video")
+        if "error" not in res:
+            db.update_asset_analysis(conn, item["file_id"], res)
+        pbar.progress((idx + 1) / max(1, len(missing)), text=f"Scannen {idx + 1}/{len(missing)}: {item['filename']}")
+    pbar.empty()
+    fresh = {a["file_id"]: a for a in db.fetch_assets(conn)}
+    return [fresh.get(a["file_id"], a) for a in pool]
+
+
+def _render_tab_director(
+    conn,
+    filtered: list[dict[str, Any]],
+    all_assets: list[dict[str, Any]],
+    track: dict[str, Any] | None,
+    scenes: list[dict[str, Any]] | None = None,
+) -> None:
+    st.markdown(render_banner("Alchemist Montage-Regisseur", "Laat het algoritme automatisch snijden op beats én emotionele dynamiek, met volledige regie over restricties, stills-mix en strobe-exploratie."), unsafe_allow_html=True)
+
+    if not track:
+        st.warning("Analyseer eerst een muziektrack op de pagina **🎵 Muziek & Dynamiek**.")
+        return
+
+    with st.container(border=True):
+        st.markdown(
+            render_category_header(
+                "sort",
+                "🎞️",
+                "Clip-Bron Voor Montage",
+                "Kies of Alchemist uit je hele Vault monteert of zich richt op één specifieke scène (of je actieve Vault-selectie).",
+            ),
+            unsafe_allow_html=True,
+        )
+        scene_list = scenes or []
+        pool_opts = ["Volledige Vault"]
+        if len(filtered) != len(all_assets):
+            pool_opts.insert(0, f"Vault-selectie ({len(filtered)} clips)")
+        for sc in scene_list:
+            pool_opts.append(f"Scène: {sc['name']}")
+        pool_choice = st.selectbox("Bronselectie voor Alchemist", pool_opts, key="dir_pool_src")
+        if pool_choice.startswith("Vault-selectie"):
+            active_pool = filtered
+        elif pool_choice.startswith("Scène: "):
+            tgt_sc = pool_choice.split("Scène: ", 1)[1].strip()
+            active_pool = [a for a in all_assets if (a.get("scene_label") or "").strip() == tgt_sc]
+        else:
+            active_pool = all_assets
+
+        n_v = sum(1 for a in active_pool if a.get("media_type") != "image")
+        n_i = sum(1 for a in active_pool if a.get("media_type") == "image")
+        st.caption(f"Beschikbaar in gekozen bron: **🎬 {n_v} videoclips • 📷 {n_i} foto-stills**")
+        if not active_pool:
+            st.warning("Geen clips beschikbaar in deze bron. Kies een andere bron of voeg clips toe.")
+            return
+
+    with st.container(border=True):
+        st.markdown(
+            render_category_header(
+                "music",
+                "🌀",
+                "Alchemist Regie, Stills-Mix & Muziek-Adherentie",
+                "Uitgangspunt voor montage = videoclips (0% stills). Verhoog de stills-schuif om foto's met subtiele Ken Burns beweging mee te monteren.",
+            ),
+            unsafe_allow_html=True,
+        )
+        # Preset selector + Hero Action Buttons
+        preset_keys = list(PRESETS.keys())
+        col_p, col_auto, col_abc = st.columns([2.2, 1.5, 1.3])
+        sel_preset = col_p.selectbox(
+            "Regisseur-Stijl (Preset)",
+            preset_keys,
+            index=preset_keys.index(st.session_state.get("active_preset", "alchemist_auto")),
+            format_func=lambda k: PRESETS[k]["label"],
+        )
+        if sel_preset != st.session_state.get("active_preset"):
+            st.session_state["active_preset"] = sel_preset
+            st.session_state["settings_dict"] = settings_from_preset(sel_preset).to_dict()
+
+        st.caption(PRESETS[sel_preset]["description"])
+
+        s_dict = dict(st.session_state["settings_dict"])
+        kp = f"cfg_{sel_preset}"
+
+        with st.expander("🎛️ Alchemist Restricties & Creatieve Exploratie", expanded=True):
+            c1, c2, c3 = st.columns(3)
+            s_dict["music_adherence"] = c1.slider(
+                "Muziek-Adherentie (%)",
+                0, 100, int(s_dict.get("music_adherence", 80)),
+                key=f"{kp}_adherence",
+                help="Hoe strak cuts op beats, drops en energie-omslagen moeten landen.",
+            )
+            s_dict["strobe_bpm_exploration"] = c2.slider(
+                "Strobe & BPM Exploratie (%)",
+                0, 100, int(s_dict.get("strobe_bpm_exploration", 35)),
+                key=f"{kp}_strobe",
+                help="0% = geen strobe; hoger = snellere 1/2 en 1/4-beat ritmische clusters op energiepieken.",
+            )
+            s_dict["story_order_lock"] = c3.slider(
+                "Verhaalvolgorde Vasthouden (%)",
+                0, 100, int(s_dict.get("story_order_lock", 55)),
+                key=f"{kp}_story",
+                help="100% = volg strikt jouw scène-volgorde 1, 2, 3...; lager = vrije montage op energie & sfeer.",
+            )
+
+            c4, c5, c6 = st.columns(3)
+            s_dict["pacing_min_sec"] = c4.slider("Min. Clipduur (sec)", 0.15, 6.0, float(s_dict.get("pacing_min_sec", 0.25)), 0.05, key=f"{kp}_pmin")
+            s_dict["pacing_max_sec"] = c5.slider("Max. Clipduur (sec)", 1.5, 18.0, float(s_dict.get("pacing_max_sec", 9.5)), 0.5, key=f"{kp}_pmax")
+            s_dict["stills_ratio_target"] = c6.slider(
+                "📷 Stills / Foto's inmengen (0% = Alleen video's → 100% = Gelijkwaardig aan video's)",
+                0,
+                100,
+                int(s_dict.get("stills_ratio_target", 0)),
+                key=f"{kp}_stills",
+                help="0% = gebruik alléén videoclips (tenzij er geen video's zijn). 100% = foto-stills en videoclips even zwaar meewegen.",
+            )
+
+            c7, c8, c9 = st.columns(3)
+            s_dict["still_subtlety"] = c7.slider("Cinematische Still-Beweging Kracht", 0.5, 1.5, float(s_dict.get("still_subtlety", 1.0)), 0.05, key=f"{kp}_subtle")
+            s_dict["cross_dissolve_calm"] = c8.slider("Cross-Dissolves op Rustige Delen (%)", 0, 100, int(s_dict.get("cross_dissolve_calm", 40)), key=f"{kp}_dissolve")
+            color_modes = ["smooth", "drop_contrast", "psychedelic_contrast", "neutral"]
+            cur_cm = s_dict.get("color_flow_mode", "smooth")
+            s_dict["color_flow_mode"] = c9.selectbox(
+                "Kleur- & Lichtregie",
+                color_modes,
+                index=color_modes.index(cur_cm if cur_cm in color_modes else "smooth"),
+                key=f"{kp}_cflow",
+                format_func=lambda m: {
+                    "smooth": "Vloeiende Kleurboog",
+                    "drop_contrast": "Donker Couplet → Knallende Drop",
+                    "psychedelic_contrast": "Psychedelisch Kleurcontrast",
+                    "neutral": "Neutraal",
+                }[m],
+            )
+
+            t1, t2, t3, t4, t5, t6 = st.columns(6)
+            s_dict["build_up_riser"] = t1.checkbox("Build-Up Riser", value=bool(s_dict.get("build_up_riser", True)), key=f"{kp}_riser")
+            s_dict["camera_grammar"] = t2.checkbox("Camera-Flow", value=bool(s_dict.get("camera_grammar", True)), key=f"{kp}_cam")
+            s_dict["allow_subtle_retime"] = t3.checkbox("Subtle Retime", value=bool(s_dict.get("allow_subtle_retime", True)), key=f"{kp}_retime")
+            s_dict["enable_v2_runner_ups"] = t4.checkbox("V2 Runner-Ups", value=bool(s_dict.get("enable_v2_runner_ups", True)), key=f"{kp}_v2")
+            s_dict["enable_v3_flashes"] = t5.checkbox("V3 Drop Flashes", value=bool(s_dict.get("enable_v3_flashes", False)), key=f"{kp}_v3")
+            s_dict["unique_clips_only"] = t6.checkbox("Unieke Clips", value=bool(s_dict.get("unique_clips_only", False)), key=f"{kp}_uniq")
+
+            a1, a2, a3, a4 = st.columns(4)
+            s_dict["artifact_guard_sec"] = a1.slider("AI Artifact Guard (s)", 0.0, 1.0, float(s_dict.get("artifact_guard_sec", 0.35)), 0.05, key=f"{kp}_guard")
+            s_dict["beat_anticipation_ms"] = a2.slider("Beat Anticipation (ms)", -80, 0, int(s_dict.get("beat_anticipation_ms", -33)), 5, key=f"{kp}_anti")
+            s_dict["repetition_cooldown"] = a3.slider("Anti-Herhaling (clips)", 1, 15, int(s_dict.get("repetition_cooldown", 4)), key=f"{kp}_cool")
+            s_dict["seed"] = a4.number_input("Creatieve Seed", 1, 99999, int(s_dict.get("seed", 42)), key=f"{kp}_seed")
+
+        st.session_state["settings_dict"] = s_dict
+        settings = EditSettings(**s_dict)
+
+        d_stat, d_btn = st.columns([3.0, 1.3])
+        if _has_unsaved_settings():
+            d_stat.caption("● Niet-opgeslagen regisseur-instellingen — druk rechts of in de zijbalk op 💾 Opslaan.")
+        else:
+            saved_at = st.session_state.get("last_saved_at") or "—"
+            d_stat.caption(f"✅ Regisseur-instellingen veilig opgeslagen ({saved_at})")
+        if d_btn.button("💾 Regisseur-Instellingen Opslaan", key="btn_save_director_cfg", use_container_width=True):
+            ts = _persist_now(conn)
+            st.toast(f"Instellingen opgeslagen ({ts})!")
+            st.rerun()
+
+        run_auto = col_auto.button("✨ Automate Everything (Genereer + Preview)", type="primary", use_container_width=True)
+        run_abc = col_abc.button("🎲 Genereer A / B / C Takes", use_container_width=True)
+
+    assets_by_id = {a["file_id"]: a for a in all_assets}
+
+    if run_auto:
+        active_pool = _ensure_pool_analyzed(conn, active_pool)
+        assets_by_id = {a["file_id"]: a for a in db.fetch_assets(conn)}
+        tl_a = generate_timeline(active_pool, track, settings, locked_slots=st.session_state["locked_slots"])
+        st.session_state["takes"] = {"A": tl_a}
+        st.session_state["active_take_key"] = "A"
+        out_p = config.CACHE_DIR / f"preview_{track['track_id']}_A.mp4"
+        pbar = st.progress(0.0, text="Alchemist bouwt jouw preview...")
+        preview_end = min(float(track["duration_sec"]), 18.0) if float(track["duration_sec"]) > 22.0 else None
+        render_timeline_preview(
+            tl_a,
+            track,
+            assets_by_id,
+            out_p,
+            start_sec=0.0,
+            end_sec=preview_end,
+            progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+        )
+        st.session_state["preview_video_path"] = str(out_p)
+        st.rerun()
+    elif run_abc:
+        active_pool = _ensure_pool_analyzed(conn, active_pool)
+        assets_by_id = {a["file_id"]: a for a in db.fetch_assets(conn)}
+        takes = generate_abc_takes(active_pool, track, settings, locked_slots=st.session_state["locked_slots"])
+        st.session_state["takes"] = takes
+        st.session_state["active_take_key"] = "A"
+        if not st.session_state.get("preview_video_path"):
+            out_p = config.CACHE_DIR / f"preview_{track['track_id']}_A.mp4"
+            pbar = st.progress(0.0, text="Preview Take A bouwen...")
+            preview_end = min(float(track["duration_sec"]), 18.0) if float(track["duration_sec"]) > 22.0 else None
+            render_timeline_preview(
+                takes["A"],
+                track,
+                assets_by_id,
+                out_p,
+                start_sec=0.0,
+                end_sec=preview_end,
+                progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+            )
+            st.session_state["preview_video_path"] = str(out_p)
+        st.success("Take A, B en C gegenereerd!")
+        st.rerun()
+
+    takes = st.session_state.get("takes") or {}
+    saved_projects = db.list_edit_projects(conn)
+    if not takes:
+        if saved_projects:
+            with st.expander("📂 Opgeslagen Project Laden"):
+                p_map = {p["project_id"]: f"{p['name']} ({p['updated_at'][:10]})" for p in saved_projects}
+                sel_pid = st.selectbox("Kies project", list(p_map.keys()), format_func=lambda k: p_map[k])
+                if st.button("Laad Project", type="primary"):
+                    loaded = next(p for p in saved_projects if p["project_id"] == sel_pid)
+                    st.session_state["project_name"] = loaded["name"]
+                    if loaded.get("settings"):
+                        st.session_state["settings_dict"] = loaded["settings"]
+                    st.session_state["takes"] = loaded.get("takes") or ({"A": loaded["timeline"]} if loaded.get("timeline") else {})
+                    st.session_state["active_take_key"] = "A"
+                    if loaded.get("track_id"):
+                        st.session_state["active_track_id"] = loaded["track_id"]
+                    st.rerun()
+        st.info("Klik op **✨ Automate Everything** om direct je eerste muziekgedreven montage te genereren en te bekijken!")
+        return
+
+    # Take switcher
+    take_keys = list(takes.keys())
+    if len(take_keys) > 1:
+        st.session_state["active_take_key"] = st.radio(
+            "Kies Regisseur-Take",
+            take_keys,
+            index=take_keys.index(st.session_state.get("active_take_key", "A")) if st.session_state.get("active_take_key") in take_keys else 0,
+            horizontal=True,
+            format_func=lambda k: f"Take {k} ({takes[k]['summary']['total_cuts']} cuts • gem. {takes[k]['summary']['avg_cut_sec']}s)",
+        )
+    active_key = st.session_state.get("active_take_key", take_keys[0])
+    timeline = takes[active_key]
+    summ = timeline["summary"]
+
+    sm1, sm2, sm3, sm4, sm5 = st.columns(5)
+    sm1.metric("Totaal Cuts", summ["total_cuts"])
+    sm2.metric("Gem. Clipduur", f"{summ['avg_cut_sec']}s")
+    sm3.metric("Stills Aandeel", f"{summ['stills_pct']}%")
+    sm4.metric("Strobe Cuts", summ["strobe_cuts"])
+    sm5.metric("Dissolves", summ["dissolves"])
+
+    fig_nle = _plot_nle_timeline(timeline, track)
+    if fig_nle is not None:
+        st.plotly_chart(fig_nle, use_container_width=True)
+    else:
+        st.warning("Grafiek vereist 'plotly'. Start via Open_Video-Vault.command of draai: ~/setup_ai_video_vault_mac.sh --reinstall-pip")
+
+    # Preview rendering controls
+    pr1, pr2, pr3 = st.columns([2, 1.5, 1.5])
+    sec_names = ["Volledige Tijdlijn"] + [f"{i+1}. {s['name']} ({s['start']:.1f}–{s['end']:.1f}s)" for i, s in enumerate(track.get("sections") or [])]
+    chosen_scope = pr1.selectbox("Preview Bereik", sec_names)
+    if pr2.button("▶ Render Preview van Selectie", type="primary", use_container_width=True):
+        s_t, e_t = 0.0, None
+        if not chosen_scope.startswith("Volledige"):
+            idx = int(chosen_scope.split(".", 1)[0]) - 1
+            sec = track["sections"][idx]
+            s_t, e_t = float(sec["start"]), float(sec["end"])
+        out_p = config.CACHE_DIR / f"preview_{track['track_id']}_{active_key}.mp4"
+        pbar = st.progress(0.0, text="Preview renderen...")
+        render_timeline_preview(
+            timeline,
+            track,
+            assets_by_id,
+            out_p,
+            start_sec=s_t,
+            end_sec=e_t,
+            progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+        )
+        st.session_state["preview_video_path"] = str(out_p)
+        st.rerun()
+
+    # Save & Load montage projects
+    proj_name = pr3.text_input("Projectnaam", value=st.session_state.get("project_name", "AI_Music_Video_01"))
+    st.session_state["project_name"] = proj_name
+    ps1, ps2, ps3 = st.columns([1.4, 1.8, 1.0])
+    if ps1.button("💾 Montage-Project Opslaan in Database", use_container_width=True):
+        pid = _safe_slug(proj_name)
+        db.save_edit_project(
+            conn,
+            {
+                "project_id": pid,
+                "name": proj_name,
+                "track_id": track["track_id"],
+                "fps": settings.fps,
+                "settings": s_dict,
+                "timeline": timeline,
+                "takes": takes,
+            },
+        )
+        st.success(f"Project '{proj_name}' opgeslagen!")
+    if saved_projects:
+        p_map = {p["project_id"]: f"{p['name']} ({p['updated_at'][:10]})" for p in saved_projects}
+        sel_pid = ps2.selectbox("Opgeslagen projecten", list(p_map.keys()), format_func=lambda k: p_map[k], label_visibility="collapsed")
+        if ps3.button("📂 Laden", use_container_width=True):
+            loaded = next(p for p in saved_projects if p["project_id"] == sel_pid)
+            st.session_state["project_name"] = loaded["name"]
+            if loaded.get("settings"):
+                st.session_state["settings_dict"] = loaded["settings"]
+            st.session_state["takes"] = loaded.get("takes") or ({"A": loaded["timeline"]} if loaded.get("timeline") else {})
+            st.session_state["active_take_key"] = "A"
+            if loaded.get("track_id"):
+                st.session_state["active_track_id"] = loaded["track_id"]
+            st.rerun()
+
+    if st.session_state.get("preview_video_path") and Path(st.session_state["preview_video_path"]).exists():
+        st.video(st.session_state["preview_video_path"])
+
+    # Interactive Shot-List Inspector & Swapper
+    with st.expander("🎞️ Shot-List Inspector — Wissel Clips, Pas Still-Beweging aan of Lock Slots", expanded=False):
+        asset_id_list = [a["file_id"] for a in all_assets]
+        asset_label_map = {a["file_id"]: f"{a['filename']} ({'Still' if a['media_type']=='image' else 'Video'})" for a in all_assets}
+        for s in timeline["slots"]:
+            idx = s["slot_idx"]
+            with st.container(border=True):
+                sc1, sc2, sc3, sc4, sc5 = st.columns([1.2, 2.2, 1.8, 1.2, 1.0])
+                sc1.markdown(
+                    f"**#{idx+1}** `{s['start_sec']:.2f}–{s['end_sec']:.2f}s`  \n"
+                    f"<span style='font-size:0.76rem;color:#d4cef2;'>{s['section_name']} • E:{s['energy']}</span>",
+                    unsafe_allow_html=True,
+                )
+                cur_fid = s["v1_file_id"]
+                new_fid = sc2.selectbox(
+                    "V1 Clip",
+                    asset_id_list,
+                    index=asset_id_list.index(cur_fid) if cur_fid in asset_id_list else 0,
+                    format_func=lambda k: asset_label_map.get(k, k),
+                    key=f"slot_pick_{active_key}_{idx}",
+                    label_visibility="collapsed",
+                )
+                if new_fid != cur_fid:
+                    updated = override_slot_clip(timeline, idx, assets_by_id[new_fid])
+                    st.session_state["takes"][active_key] = updated
+                    st.session_state["locked_slots"][idx] = updated["slots"][idx]
+                    st.rerun()
+
+                if s["v1_media_type"] == "image":
+                    pkeys = list(STILL_MOTION_PROFILES.keys())
+                    cur_mp = s.get("v1_still_motion") if s.get("v1_still_motion") in pkeys else "drift_push_in"
+                    new_mp = sc3.selectbox(
+                        "Still Motion",
+                        pkeys,
+                        index=pkeys.index(cur_mp),
+                        format_func=lambda k: STILL_MOTION_PROFILES[k]["label"],
+                        key=f"slot_still_{active_key}_{idx}",
+                        label_visibility="collapsed",
+                    )
+                    if new_mp != cur_mp:
+                        timeline["slots"][idx]["v1_still_motion"] = new_mp
+                        timeline["slots"][idx]["locked"] = True
+                        st.session_state["locked_slots"][idx] = timeline["slots"][idx]
+                        st.rerun()
+                else:
+                    sc3.caption(f"In: {s.get('v1_in_sec',0):.2f}s • Snelheid: {s.get('v1_speed',1.0):.2f}x")
+
+                if s.get("v2_filename"):
+                    if sc4.button(f"⇄ Swap V2 ({s['v2_filename'][:14]})", key=f"swap_{active_key}_{idx}", use_container_width=True):
+                        updated = swap_slot_with_v2(timeline, idx)
+                        st.session_state["takes"][active_key] = updated
+                        st.session_state["locked_slots"][idx] = updated["slots"][idx]
+                        st.rerun()
+                else:
+                    sc4.caption("Geen V2")
+
+                is_lk = bool(s.get("locked"))
+                if sc5.button("🔓 Unlock" if is_lk else "🔒 Lock", key=f"lk_{active_key}_{idx}", use_container_width=True):
+                    if is_lk:
+                        timeline["slots"][idx]["locked"] = False
+                        st.session_state["locked_slots"].pop(idx, None)
+                    else:
+                        timeline["slots"][idx]["locked"] = True
+                        st.session_state["locked_slots"][idx] = timeline["slots"][idx]
+                    st.rerun()
+
+
+def _render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | None) -> None:
+    st.markdown(render_banner("DaVinci Resolve Studio & YouTube 4K Export", "Exporteer je complete multi-track tijdlijn frame-nauwkeurig naar DaVinci Resolve (Pro/Studio & Free) of render een directe 4K/HD master."), unsafe_allow_html=True)
+
+    takes = st.session_state.get("takes") or {}
+    if not takes or not track:
+        st.info("Genereer eerst een montage in het tabblad **🌀 Alchemist Montage-Regisseur**.")
+        return
+
+    active_key = st.session_state.get("active_take_key", "A")
+    timeline = takes[active_key]
+    assets_by_id = {a["file_id"]: a for a in all_assets}
+
+    c1, c2 = st.columns([1.4, 1.2])
+    with c1:
+        with st.container(border=True):
+            st.markdown(
+                render_category_header(
+                    "export",
+                    "🎬",
+                    "DaVinci Resolve & YouTube 4K Export",
+                    "Exporteer FCPXML met scène-notities, Ken Burns keyframes en frame-synchrone audio.",
+                ),
+                unsafe_allow_html=True,
+            )
+            fmt_keys = list(EXPORT_FORMATS.keys())
+            cur_fmt = st.session_state.get("export_format_key", "yt_4k_24")
+            if cur_fmt not in fmt_keys:
+                cur_fmt = fmt_keys[0]
+            sel_fmt = st.selectbox(
+                "Doelformaat & Framerate",
+                fmt_keys,
+                index=fmt_keys.index(cur_fmt),
+                format_func=lambda k: EXPORT_FORMATS[k]["label"],
+                key="export_format_select",
+            )
+            st.session_state["export_format_key"] = sel_fmt
+            fmt_info = EXPORT_FORMATS[sel_fmt]
+            st.caption(
+                "💡 **Waarom 4K UHD (3840×2160) aanbevolen voor YouTube?** "
+                "Zelfs als AI-bronnen 1080p of 720p zijn, dwingt een 4K-master op YouTube de superieure VP9/AV1 codec af met veel hogere bitrate en zonder blokvorming."
+            )
+
+            proj_name = st.text_input("Naam van DaVinci Timeline / Export", value=st.session_state.get("project_name", "AI_Music_Video_01"))
+            st.session_state["project_name"] = proj_name
+            t1, t2 = st.columns(2)
+            inc_v2 = t1.checkbox("V2 Runner-Ups meenemen (uitgeschakeld op spoor 2)", value=True)
+            inc_v3 = t1.checkbox("V3 Beat-Flashes meenemen", value=bool(timeline.get("v3_flashes")))
+            inc_mk = t2.checkbox("Sectie- & Peak-Markers exporteren", value=True)
+            inc_bm = t2.checkbox("Maat-Markers (Downbeats) exporteren", value=False)
+
+            safe_name = _safe_slug(proj_name)
+            xml_out = config.EXPORTS_DIR / f"{safe_name}_{active_key}.fcpxml"
+
+            if st.button("🎬 Exporteer DaVinci Resolve FCPXML (.fcpxml)", type="primary", use_container_width=True):
+                export_fcpxml(
+                    timeline=timeline,
+                    track=track,
+                    assets_by_id=assets_by_id,
+                    output_path=xml_out,
+                    project_name=proj_name,
+                    format_key=sel_fmt,
+                    include_v2=inc_v2,
+                    include_v3=inc_v3,
+                    include_markers=inc_mk,
+                    include_beat_markers=inc_bm,
+                )
+                st.session_state["last_fcpxml_path"] = str(xml_out)
+                st.success(f"FCPXML opgeslagen op: `{xml_out}`")
+
+            if st.session_state.get("last_fcpxml_path") and Path(st.session_state["last_fcpxml_path"]).exists():
+                xml_bytes = Path(st.session_state["last_fcpxml_path"]).read_bytes()
+                st.download_button(
+                    "⬇️ Download .fcpxml Bestand",
+                    data=xml_bytes,
+                    file_name=Path(st.session_state["last_fcpxml_path"]).name,
+                    mime="application/xml",
+                    use_container_width=True,
+                )
+
+            st.divider()
+            b_res, b_mp4 = st.columns(2)
+            if b_res.button("🚀 Open Direct in DaVinci Resolve Studio", use_container_width=True):
+                if not st.session_state.get("last_fcpxml_path"):
+                    export_fcpxml(
+                        timeline=timeline,
+                        track=track,
+                        assets_by_id=assets_by_id,
+                        output_path=xml_out,
+                        project_name=proj_name,
+                        format_key=sel_fmt,
+                        include_v2=inc_v2,
+                        include_v3=inc_v3,
+                        include_markers=inc_mk,
+                        include_beat_markers=inc_bm,
+                    )
+                    st.session_state["last_fcpxml_path"] = str(xml_out)
+                ok, msg = push_to_resolve(
+                    Path(st.session_state["last_fcpxml_path"]),
+                    proj_name,
+                    assets=all_assets,
+                    vault_dir=config.VAULT_DIR,
+                )
+                if ok:
+                    st.success(msg)
+                else:
+                    st.info(msg)
+
+            if b_mp4.button("🎥 Render Directe YouTube Master MP4", use_container_width=True):
+                mp4_out = config.EXPORTS_DIR / f"{safe_name}_{active_key}_{fmt_info['width']}x{fmt_info['height']}.mp4"
+                pbar = st.progress(0.0, text="Master MP4 renderen (kan even duren voor 4K)...")
+                render_timeline_preview(
+                    timeline,
+                    track,
+                    assets_by_id,
+                    mp4_out,
+                    start_sec=0.0,
+                    end_sec=None,
+                    resolution=(fmt_info["width"], fmt_info["height"]),
+                    fps=float(fmt_info["fps"]),
+                    crf=16,
+                    preset="medium",
+                    progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+                )
+                st.session_state["master_mp4_path"] = str(mp4_out)
+                st.success(f"Master MP4 opgeslagen: `{mp4_out}`")
+
+            if st.session_state.get("master_mp4_path") and Path(st.session_state["master_mp4_path"]).exists():
+                st.download_button(
+                    "⬇️ Download Master MP4",
+                    data=Path(st.session_state["master_mp4_path"]).read_bytes(),
+                    file_name=Path(st.session_state["master_mp4_path"]).name,
+                    mime="video/mp4",
+                    use_container_width=True,
+                )
+
+    with c2:
+        with st.container(border=True):
+            resolve_status = "🟢 Verbonden" if is_resolve_available() else "⚪ Klaar voor FCPXML-import"
+            st.markdown(f"### DaVinci Resolve → YouTube Hoogste Kwaliteit\n**Resolve Bridge Status:** {resolve_status}")
+            st.markdown(
+                """
+1. **Importeren in DaVinci Resolve**:
+   - Ga naar **File → Import → Timeline...** (`⇧⌘I`) en kies het `.fcpxml` bestand.
+   - Zorg dat *"Automatically import source clips into media pool"* aangevinkt staat.
+2. **Sporen & Runner-Ups**:
+   - **V1**: Hoofdmontage (incl. Ken Burns keyframes op stills).
+   - **V2**: Runner-up alternatieven (standaard uit). Selecteer een clip op V2 en druk op **`D`** om het alternatief direct te testen!
+   - **V3**: Korte beat-flashes (indien ingeschakeld).
+   - **A1**: Jouw muziektrack frame-synchroon.
+3. **Deliver Tab — Optimale YouTube-instellingen**:
+   - **Format**: `QuickTime` of `MP4`
+   - **Codec**: `H.265` (Main / Hardware) of `Apple ProRes 422 HQ` (YouTube accepteert ProRes direct!)
+   - **Resolution**: `3840 × 2160 Ultra HD`
+   - **Quality / Bitrate**: `65.000 – 80.000 Kb/s` (voor H.265/H.264 4K)
+   - **Color Space Tag**: `Rec.709` / `Rec.709-A` (belangrijk op macOS!)
+   - **Audio**: `Linear PCM` (bij MOV) of `AAC 320 kbps / 48 kHz`
+"""
+            )
+
+
+def main() -> None:
+    conn = db.get_conn()
+    try:
+        _init_session_state(conn)
+        all_assets = db.fetch_assets(conn)
+        scenes = db.list_scenes(conn)
+        tracks = _sync_local_music_files(conn)
+
+        active_page = st.session_state.get("active_page", "vault")
+        if active_page not in VALID_PAGE_KEYS:
+            active_page = "vault"
+            st.session_state["active_page"] = active_page
+
+        nav_cols = st.columns(len(STUDIO_PAGES))
+        for idx, (p_key, p_lbl) in enumerate(STUDIO_PAGES):
+            btn_type = "primary" if p_key == active_page else "secondary"
+            if nav_cols[idx].button(p_lbl, key=f"topnav_{p_key}", type=btn_type, use_container_width=True):
+                st.session_state["active_page"] = p_key
+                st.rerun()
+
+        filtered, sort_option, cols_per_row = _render_sidebar(conn, active_page, all_assets, scenes, tracks)
+
+        active_track = None
+        if tracks:
+            tid = st.session_state.get("active_track_id") or tracks[0]["track_id"]
+            active_track = next((t for t in tracks if t["track_id"] == tid), tracks[0])
+
+        if active_page == "vault":
+            _render_tab_storyboard(conn, filtered, all_assets, scenes, sort_option, cols_per_row)
+        elif active_page == "scene_studio":
+            _render_tab_scene_studio(conn, all_assets, scenes, cols_per_row)
+        elif active_page == "music":
+            active_track = _render_tab_music(conn, all_assets, tracks) or active_track
+        elif active_page == "director":
+            _render_tab_director(conn, filtered, all_assets, active_track, scenes=scenes)
+        else:
+            _render_tab_export(all_assets, active_track)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()

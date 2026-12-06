@@ -1,0 +1,940 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  :root {
+    --bg: #0b0917;
+    --lane: rgba(20, 18, 38, 0.94);
+    --tile-vid-bg: #0f1d2e;
+    --tile-still-bg: #24190d;
+    --border: rgba(167, 139, 250, 0.28);
+    --cyan: #22d3ee;
+    --amber: #f59e0b;
+    --violet: #8b5cf6;
+    --emerald: #10b981;
+    --text: #f8f6ff;
+    --sub: #d4cef2;
+  }
+
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--text);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  body.is-dragging,
+  body.is-dragging * {
+    cursor: grabbing !important;
+  }
+
+  .board-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 2px 12px 2px;
+  }
+
+  .board-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 11px;
+    background: rgba(16, 14, 34, 0.96);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(167, 139, 250, 0.40);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  }
+
+  .legend-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+
+  .legend-video {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(8, 145, 178, 0.25);
+    border: 1.5px solid #22d3ee;
+    color: #cffafe;
+    font-weight: 700;
+  }
+
+  .legend-still {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(217, 119, 6, 0.25);
+    border: 1.5px dashed #f59e0b;
+    color: #fef3c7;
+    font-weight: 700;
+  }
+
+  .bar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .tool-btn {
+    appearance: none;
+    border: 1px solid rgba(167, 139, 250, 0.45);
+    background: rgba(34, 28, 66, 0.95);
+    color: #f8f6ff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+
+  .tool-btn:hover {
+    border-color: var(--cyan);
+    background: rgba(34, 211, 238, 0.20);
+  }
+
+  .btn-save {
+    border: 1px solid rgba(16, 185, 129, 0.55);
+    background: rgba(16, 185, 129, 0.18);
+    color: #d1fae5;
+  }
+
+  .btn-save.dirty {
+    background: linear-gradient(135deg, #10b981, #0891b2);
+    border-color: #6ee7b7;
+    color: #ffffff;
+    box-shadow: 0 0 16px rgba(16, 185, 129, 0.52);
+  }
+
+  .scene-row {
+    position: relative;
+    background: var(--lane);
+    border: 1px solid var(--border);
+    border-left: 5px solid var(--violet);
+    border-radius: 13px;
+    padding: 10px 12px;
+    transition: box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  }
+
+  .scene-row.unassigned {
+    border-left: 5px dashed #64748b;
+    background: rgba(17, 16, 30, 0.74);
+  }
+
+  .scene-row.dragging-source {
+    opacity: 0.35;
+    border-color: var(--violet);
+  }
+
+  .scene-row.drop-scene-before {
+    box-shadow: inset 0 4px 0 0 #22d3ee, 0 -2px 12px rgba(34, 211, 238, 0.35);
+  }
+
+  .scene-row.drop-scene-after {
+    box-shadow: inset 0 -4px 0 0 #22d3ee, 0 2px 12px rgba(34, 211, 238, 0.35);
+  }
+
+  .scene-row.drop-target-clip {
+    background: rgba(34, 211, 238, 0.12);
+    border-color: var(--cyan);
+    box-shadow: inset 0 0 0 1.5px rgba(34, 211, 238, 0.65);
+  }
+
+  .scene-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+    cursor: grab;
+    touch-action: none;
+  }
+
+  .scene-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .drag-grip {
+    font-size: 16px;
+    line-height: 1;
+    color: #c4b5fd;
+    letter-spacing: 1px;
+    padding: 3px 6px;
+    border-radius: 6px;
+    background: rgba(139, 92, 246, 0.22);
+    border: 1px solid rgba(167, 139, 250, 0.38);
+  }
+
+  .num-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 26px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 999px;
+    font-weight: 700;
+    font-size: 12.5px;
+    color: #ffffff;
+    background: linear-gradient(135deg, #7c3aed, #0891b2);
+    box-shadow: 0 2px 10px rgba(124, 58, 237, 0.4);
+  }
+
+  .scene-title {
+    font-weight: 700;
+    font-size: 14px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .scene-meta {
+    font-size: 11.5px;
+    color: var(--sub);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: rgba(255, 255, 255, 0.06);
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .focus-btn {
+    appearance: none;
+    border: 1px solid rgba(167, 139, 250, 0.45);
+    background: rgba(139, 92, 246, 0.24);
+    color: #f8f6ff;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .focus-btn:hover {
+    border-color: var(--cyan);
+    background: rgba(34, 211, 238, 0.24);
+  }
+
+  .clip-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-height: 68px;
+    padding: 7px;
+    border-radius: 10px;
+    background: rgba(10, 9, 22, 0.58);
+    border: 1px dashed rgba(167, 139, 250, 0.22);
+  }
+
+  .clip-grid.empty-drop {
+    align-items: center;
+    justify-content: center;
+  }
+
+  .empty-hint {
+    font-size: 12px;
+    color: rgba(212, 206, 242, 0.65);
+    pointer-events: none;
+  }
+
+  .clip-tile {
+    position: relative;
+    width: var(--tile-w, 134px);
+    border-radius: 10px;
+    overflow: hidden;
+    cursor: grab;
+    touch-action: none;
+    flex: 0 0 auto;
+    transition: transform 0.12s ease, box-shadow 0.12s ease, opacity 0.12s ease;
+  }
+
+  .clip-tile.tile-video {
+    background: var(--tile-vid-bg);
+    border: 2px solid #22d3ee;
+    box-shadow: 0 3px 10px rgba(8, 145, 178, 0.22);
+  }
+
+  .clip-tile.tile-still {
+    background: var(--tile-still-bg);
+    border: 2px dashed #f59e0b;
+    box-shadow: 0 3px 10px rgba(217, 119, 6, 0.22);
+  }
+
+  .clip-tile:hover {
+    transform: translateY(-1px);
+  }
+
+  .clip-tile.dragging-source {
+    opacity: 0.28;
+  }
+
+  .clip-tile.drop-before {
+    box-shadow: -5px 0 0 0 #22d3ee, 0 0 14px rgba(34, 211, 238, 0.45);
+  }
+
+  .clip-tile.drop-after {
+    box-shadow: 5px 0 0 0 #22d3ee, 0 0 14px rgba(34, 211, 238, 0.45);
+  }
+
+  .thumb-box {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #0e0c1a;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .thumb-box img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    pointer-events: none;
+  }
+
+  .thumb-fallback {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 19px;
+    font-weight: 700;
+    color: #ffffff;
+    pointer-events: none;
+  }
+
+  .clip-num {
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(11, 9, 23, 0.90);
+    border: 1.5px solid #e9d5ff;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+  }
+
+  .clip-type {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+  }
+
+  .tile-video .clip-type {
+    background: #0891b2;
+    border: 1px solid #67e8f9;
+  }
+
+  .tile-still .clip-type {
+    background: #d97706;
+    border: 1px solid #fde68a;
+  }
+
+  .clip-foot {
+    padding: 4px 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    pointer-events: none;
+  }
+
+  .tile-video .clip-foot {
+    background: #0d2030;
+    border-top: 1px solid rgba(34, 211, 238, 0.35);
+  }
+
+  .tile-still .clip-foot {
+    background: #2b1d0c;
+    border-top: 1px solid rgba(245, 158, 11, 0.38);
+  }
+
+  .clip-name {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #f8f6ff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .clip-dur {
+    font-size: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .tile-video .clip-dur {
+    color: #67e8f9;
+  }
+
+  .tile-still .clip-dur {
+    color: #fde68a;
+  }
+
+  .drag-ghost {
+    position: fixed;
+    z-index: 9999;
+    pointer-events: none;
+    opacity: 0.90;
+    transform: rotate(1deg) scale(1.03);
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.65), 0 0 18px rgba(34, 211, 238, 0.45);
+  }
+</style>
+</head>
+<body>
+<div id="root" class="board-wrap"></div>
+<script>
+(function() {
+  const root = document.getElementById("root");
+  let currentArgs = {};
+  let beforeSnap = "";
+
+  // Active pointer drag state
+  let activeDrag = null;
+
+  function postToStreamlit(type, extra) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, extra || {}), "*");
+  }
+
+  function sendHeight() {
+    const h = Math.max(96, Math.ceil(document.documentElement.scrollHeight));
+    postToStreamlit("streamlit:setFrameHeight", { height: h });
+  }
+
+  function setValue(payload) {
+    payload.event_id = String(Date.now()) + "_" + Math.random().toString(36).slice(2, 8);
+    postToStreamlit("streamlit:setComponentValue", { value: payload });
+  }
+
+  function tileWidthPx(sizeKey) {
+    if (sizeKey === "compact") return "104px";
+    if (sizeKey === "large") return "170px";
+    return "134px";
+  }
+
+  function snapshotOrder() {
+    const sceneRows = Array.from(root.querySelectorAll(".scene-row[data-scene-id]"));
+    const sceneIds = sceneRows.map(r => r.dataset.sceneId);
+    const clipsMap = {};
+    Array.from(root.querySelectorAll(".scene-row")).forEach(r => {
+      const sName = r.dataset.sceneName || "";
+      clipsMap[sName] = Array.from(r.querySelectorAll(".clip-tile")).map(t => t.dataset.fileId);
+    });
+    return JSON.stringify({ sceneIds: sceneIds, clipsMap: clipsMap });
+  }
+
+  function updatePendingUI() {
+    const dirty = snapshotOrder() !== beforeSnap;
+    const btn = root.querySelector(".btn-save");
+    if (btn) {
+      if (dirty) {
+        btn.classList.add("dirty");
+        btn.textContent = "💾 Volgorde Opslaan ●";
+      } else {
+        btn.classList.remove("dirty");
+        btn.textContent = "✓ Volgorde Actueel";
+      }
+    }
+  }
+
+  function renumberDOM() {
+    const sceneRows = Array.from(root.querySelectorAll(".scene-row[data-scene-id]"));
+    sceneRows.forEach((row, sIdx) => {
+      const nb = row.querySelector(".num-badge");
+      if (nb) nb.textContent = String(sIdx + 1);
+    });
+    Array.from(root.querySelectorAll(".scene-row")).forEach(row => {
+      const grid = row.querySelector(".clip-grid");
+      const tiles = Array.from(row.querySelectorAll(".clip-tile"));
+      const meta = row.querySelector(".scene-meta");
+      let totalDur = 0;
+      tiles.forEach((t, cIdx) => {
+        const cn = t.querySelector(".clip-num");
+        if (cn) cn.textContent = String(cIdx + 1);
+        if (t.dataset.mediaType !== "image") {
+          totalDur += Number(t.dataset.durationSec || 0);
+        }
+      });
+      if (meta) {
+        meta.textContent = tiles.length + " clips • " + totalDur.toFixed(1) + "s";
+      }
+      if (grid) {
+        const hint = grid.querySelector(".empty-hint");
+        if (tiles.length === 0) {
+          grid.classList.add("empty-drop");
+          if (!hint) {
+            const sp = document.createElement("span");
+            sp.className = "empty-hint";
+            sp.textContent = "Sleep hier clips naartoe";
+            grid.appendChild(sp);
+          }
+        } else {
+          grid.classList.remove("empty-drop");
+          if (hint) hint.remove();
+        }
+      }
+    });
+    updatePendingUI();
+  }
+
+  function commitLayout() {
+    renumberDOM();
+    const afterSnap = snapshotOrder();
+    if (afterSnap === beforeSnap) return;
+    beforeSnap = afterSnap;
+
+    const btn = root.querySelector(".btn-save");
+    if (btn) {
+      btn.classList.remove("dirty");
+      btn.textContent = "⏳ Opslaan...";
+    }
+
+    if (currentArgs.mode === "scene_clips") {
+      const fileIds = Array.from(root.querySelectorAll(".clip-tile")).map(t => t.dataset.fileId);
+      setValue({
+        action: "scene_clips_reorder",
+        scene_name: currentArgs.scene_name || "",
+        file_ids: fileIds
+      });
+      return;
+    }
+
+    const parsed = JSON.parse(afterSnap);
+    setValue({
+      action: "board_reorder",
+      scene_order: parsed.sceneIds,
+      clips_by_scene: parsed.clipsMap
+    });
+  }
+
+  function sortVideosFirstLocally() {
+    Array.from(root.querySelectorAll(".scene-row .clip-grid")).forEach(grid => {
+      const tiles = Array.from(grid.querySelectorAll(".clip-tile"));
+      if (tiles.length < 2) return;
+      const vids = tiles.filter(t => t.dataset.mediaType !== "image");
+      const stills = tiles.filter(t => t.dataset.mediaType === "image");
+      vids.concat(stills).forEach(t => grid.appendChild(t));
+    });
+    renumberDOM();
+    sendHeight();
+  }
+
+  function clearDropIndicators() {
+    Array.from(root.querySelectorAll(".drop-before, .drop-after, .drop-scene-before, .drop-scene-after, .drop-target-clip")).forEach(el => {
+      el.classList.remove("drop-before", "drop-after", "drop-scene-before", "drop-scene-after", "drop-target-clip");
+    });
+  }
+
+  function cleanupDrag() {
+    if (activeDrag) {
+      if (activeDrag.ghost && activeDrag.ghost.parentElement) {
+        activeDrag.ghost.remove();
+      }
+      if (activeDrag.el) {
+        activeDrag.el.classList.remove("dragging-source");
+      }
+    }
+    clearDropIndicators();
+    document.body.classList.remove("is-dragging");
+    activeDrag = null;
+  }
+
+  function handlePointerMove(e) {
+    if (!activeDrag) return;
+    const dx = e.clientX - activeDrag.startX;
+    const dy = e.clientY - activeDrag.startY;
+    if (!activeDrag.started) {
+      if (Math.hypot(dx, dy) < 5) return;
+      activeDrag.started = true;
+      document.body.classList.add("is-dragging");
+      activeDrag.el.classList.add("dragging-source");
+
+      const rect = activeDrag.el.getBoundingClientRect();
+      const ghost = activeDrag.el.cloneNode(true);
+      ghost.classList.add("drag-ghost");
+      ghost.style.width = Math.min(rect.width, 520) + "px";
+      ghost.style.height = Math.min(rect.height, 140) + "px";
+      document.body.appendChild(ghost);
+      activeDrag.ghost = ghost;
+      activeDrag.offsetX = Math.min(e.clientX - rect.left, 180);
+      activeDrag.offsetY = Math.min(e.clientY - rect.top, 45);
+    }
+
+    if (activeDrag.ghost) {
+      activeDrag.ghost.style.left = (e.clientX - activeDrag.offsetX) + "px";
+      activeDrag.ghost.style.top = (e.clientY - activeDrag.offsetY) + "px";
+    }
+
+    clearDropIndicators();
+    activeDrag.dropTarget = null;
+
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    if (!hit) return;
+
+    if (activeDrag.kind === "clip") {
+      const tile = hit.closest ? hit.closest(".clip-tile") : null;
+      if (tile && tile !== activeDrag.el && root.contains(tile)) {
+        const rect = tile.getBoundingClientRect();
+        const pos = (e.clientX < rect.left + rect.width * 0.5) ? "before" : "after";
+        tile.classList.add(pos === "before" ? "drop-before" : "drop-after");
+        activeDrag.dropTarget = { type: "tile", el: tile, pos: pos };
+        return;
+      }
+      const row = hit.closest ? hit.closest(".scene-row") : null;
+      if (row && root.contains(row)) {
+        row.classList.add("drop-target-clip");
+        activeDrag.dropTarget = { type: "row", el: row };
+      }
+    } else if (activeDrag.kind === "scene") {
+      const row = hit.closest ? hit.closest(".scene-row[data-scene-id]") : null;
+      if (row && row !== activeDrag.el && root.contains(row)) {
+        const rect = row.getBoundingClientRect();
+        const pos = (e.clientY < rect.top + rect.height * 0.5) ? "before" : "after";
+        row.classList.add(pos === "before" ? "drop-scene-before" : "drop-scene-after");
+        activeDrag.dropTarget = { type: "scene", el: row, pos: pos };
+      }
+    }
+  }
+
+  function handlePointerUp() {
+    if (!activeDrag) return;
+    const drag = activeDrag;
+    if (drag.started && drag.dropTarget) {
+      if (drag.kind === "clip") {
+        if (drag.dropTarget.type === "tile") {
+          const targetTile = drag.dropTarget.el;
+          const grid = targetTile.parentElement;
+          if (grid) {
+            if (drag.dropTarget.pos === "before") {
+              grid.insertBefore(drag.el, targetTile);
+            } else {
+              grid.insertBefore(drag.el, targetTile.nextSibling);
+            }
+          }
+        } else if (drag.dropTarget.type === "row") {
+          const grid = drag.dropTarget.el.querySelector(".clip-grid");
+          if (grid) {
+            grid.appendChild(drag.el);
+          }
+        }
+      } else if (drag.kind === "scene" && drag.dropTarget.type === "scene") {
+        const targetRow = drag.dropTarget.el;
+        if (drag.dropTarget.pos === "before") {
+          root.insertBefore(drag.el, targetRow);
+        } else {
+          root.insertBefore(drag.el, targetRow.nextSibling);
+        }
+      }
+    }
+    cleanupDrag();
+    if (drag.started) {
+      renumberDOM();
+      sendHeight();
+    }
+  }
+
+  window.addEventListener("pointermove", handlePointerMove);
+  window.addEventListener("pointerup", handlePointerUp);
+  window.addEventListener("pointercancel", cleanupDrag);
+  window.addEventListener("blur", cleanupDrag);
+
+  function makeClipTile(clip, idx) {
+    const isStill = clip.media_type === "image";
+    const tile = document.createElement("div");
+    tile.className = "clip-tile " + (isStill ? "tile-still" : "tile-video");
+    tile.dataset.fileId = clip.file_id;
+    tile.dataset.mediaType = clip.media_type || "video";
+    tile.dataset.durationSec = String(clip.duration_sec || 0);
+    const tipParts = [(isStill ? "[STILL] " : "[VIDEO] ") + (clip.filename || "")];
+    if (clip.prompt) tipParts.push(clip.prompt.slice(0, 140));
+    tile.title = tipParts.join(" — ");
+
+    const box = document.createElement("div");
+    box.className = "thumb-box";
+    if (clip.thumb) {
+      const img = document.createElement("img");
+      img.src = clip.thumb;
+      img.alt = clip.filename || "";
+      img.draggable = false;
+      img.onload = sendHeight;
+      box.appendChild(img);
+    } else {
+      const fb = document.createElement("div");
+      fb.className = "thumb-fallback";
+      const bgCol = clip.dominant_color || (isStill ? "#78350f" : "#0e7490");
+      fb.style.background = "linear-gradient(135deg, " + bgCol + ", #0f172a)";
+      fb.textContent = isStill ? "📷" : "🎬";
+      box.appendChild(fb);
+    }
+
+    const num = document.createElement("span");
+    num.className = "clip-num";
+    num.textContent = String(idx + 1);
+    box.appendChild(num);
+
+    const typ = document.createElement("span");
+    typ.className = "clip-type";
+    typ.textContent = isStill ? "📷 STILL" : "🎬 VIDEO";
+    box.appendChild(typ);
+
+    const foot = document.createElement("div");
+    foot.className = "clip-foot";
+    const nm = document.createElement("span");
+    nm.className = "clip-name";
+    nm.textContent = clip.filename || clip.file_id;
+    const dr = document.createElement("span");
+    dr.className = "clip-dur";
+    dr.textContent = isStill ? "FOTO" : ((Number(clip.duration_sec || 0)).toFixed(1) + "s");
+    foot.appendChild(nm);
+    foot.appendChild(dr);
+
+    tile.appendChild(box);
+    tile.appendChild(foot);
+
+    tile.addEventListener("pointerdown", function(e) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      activeDrag = {
+        kind: "clip",
+        el: tile,
+        startX: e.clientX,
+        startY: e.clientY,
+        started: false,
+        ghost: null,
+        dropTarget: null
+      };
+    });
+
+    return tile;
+  }
+
+  function makeSceneRow(sc, sIdx, clips, isUnassigned) {
+    const row = document.createElement("div");
+    row.className = "scene-row" + (isUnassigned ? " unassigned" : "");
+    if (!isUnassigned && sc.scene_id) {
+      row.dataset.sceneId = sc.scene_id;
+    }
+    row.dataset.sceneName = isUnassigned ? "" : sc.name;
+    if (!isUnassigned && sc.color) {
+      row.style.borderLeftColor = sc.color;
+    }
+
+    const head = document.createElement("div");
+    head.className = "scene-header";
+
+    const left = document.createElement("div");
+    left.className = "scene-left";
+
+    if (!isUnassigned && currentArgs.mode !== "scene_clips") {
+      const grip = document.createElement("span");
+      grip.className = "drag-grip";
+      grip.textContent = "⋮⋮";
+      left.appendChild(grip);
+
+      const nb = document.createElement("span");
+      nb.className = "num-badge";
+      nb.textContent = String(sIdx + 1);
+      left.appendChild(nb);
+    }
+
+    const title = document.createElement("span");
+    title.className = "scene-title";
+    title.textContent = isUnassigned ? "📦 Niet ingedeeld" : sc.name;
+    left.appendChild(title);
+
+    const dur = clips.reduce((acc, c) => acc + (c.media_type !== "image" ? Number(c.duration_sec || 0) : 0), 0);
+    const meta = document.createElement("span");
+    meta.className = "scene-meta";
+    meta.textContent = clips.length + " clips • " + dur.toFixed(1) + "s";
+    left.appendChild(meta);
+
+    head.appendChild(left);
+
+    if (currentArgs.mode !== "scene_clips") {
+      const fBtn = document.createElement("button");
+      fBtn.type = "button";
+      fBtn.className = "focus-btn";
+      fBtn.textContent = "🔍 Open scène";
+      fBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+      fBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        setValue({
+          action: "focus_scene",
+          focus_scene_name: isUnassigned ? "Niet ingedeeld" : sc.name
+        });
+      });
+      head.appendChild(fBtn);
+    }
+
+    if (!isUnassigned && currentArgs.mode !== "scene_clips") {
+      head.addEventListener("pointerdown", function(e) {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest(".focus-btn")) return;
+        e.preventDefault();
+        activeDrag = {
+          kind: "scene",
+          el: row,
+          startX: e.clientX,
+          startY: e.clientY,
+          started: false,
+          ghost: null,
+          dropTarget: null
+        };
+      });
+    }
+
+    row.appendChild(head);
+
+    const grid = document.createElement("div");
+    grid.className = "clip-grid" + (clips.length === 0 ? " empty-drop" : "");
+    if (clips.length === 0) {
+      const sp = document.createElement("span");
+      sp.className = "empty-hint";
+      sp.textContent = "Sleep hier clips naartoe";
+      grid.appendChild(sp);
+    } else {
+      clips.forEach((c, cIdx) => grid.appendChild(makeClipTile(c, cIdx)));
+    }
+    row.appendChild(grid);
+    return row;
+  }
+
+  function renderBoard(args) {
+    cleanupDrag();
+    currentArgs = args || {};
+    root.style.setProperty("--tile-w", tileWidthPx(currentArgs.tile_size || "normal"));
+    root.innerHTML = "";
+
+    const top = document.createElement("div");
+    top.className = "board-topbar";
+
+    const leg = document.createElement("div");
+    leg.className = "legend-row";
+    leg.innerHTML =
+      '<span class="legend-video">🎬 VIDEO (cyaan — eerst)</span>' +
+      '<span class="legend-still">📷 STILL / FOTO (goud — daarna)</span>';
+    top.appendChild(leg);
+
+    const acts = document.createElement("div");
+    acts.className = "bar-actions";
+
+    const vfBtn = document.createElement("button");
+    vfBtn.type = "button";
+    vfBtn.className = "tool-btn";
+    vfBtn.textContent = "🎬 Video's eerst";
+    vfBtn.addEventListener("click", sortVideosFirstLocally);
+    acts.appendChild(vfBtn);
+
+    const rsBtn = document.createElement("button");
+    rsBtn.type = "button";
+    rsBtn.className = "tool-btn";
+    rsBtn.textContent = "↩ Reset";
+    rsBtn.addEventListener("click", function() { renderBoard(currentArgs); });
+    acts.appendChild(rsBtn);
+
+    const svBtn = document.createElement("button");
+    svBtn.type = "button";
+    svBtn.className = "tool-btn btn-save";
+    svBtn.textContent = "✓ Volgorde Actueel";
+    svBtn.addEventListener("click", commitLayout);
+    acts.appendChild(svBtn);
+
+    top.appendChild(acts);
+    root.appendChild(top);
+
+    const clipsByScene = currentArgs.clips_by_scene || {};
+    if (currentArgs.mode === "scene_clips") {
+      const scName = currentArgs.scene_name || "";
+      const scObj = {
+        scene_id: "focus",
+        name: scName || "Niet ingedeeld",
+        color: currentArgs.scene_color || "#8b5cf6"
+      };
+      root.appendChild(makeSceneRow(scObj, 0, currentArgs.clips || [], false));
+    } else {
+      const scenes = currentArgs.scenes || [];
+      scenes.forEach((sc, idx) => {
+        root.appendChild(makeSceneRow(sc, idx, clipsByScene[sc.name] || [], false));
+      });
+      const unassignedClips = clipsByScene[""] || [];
+      root.appendChild(makeSceneRow({ name: "Niet ingedeeld" }, scenes.length, unassignedClips, true));
+    }
+
+    beforeSnap = snapshotOrder();
+    updatePendingUI();
+    requestAnimationFrame(sendHeight);
+    setTimeout(sendHeight, 90);
+  }
+
+  window.addEventListener("message", function(event) {
+    const data = event.data;
+    if (!data || data.type !== "streamlit:render") return;
+    renderBoard(data.args || {});
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(function() {
+      if (!activeDrag || !activeDrag.started) sendHeight();
+    });
+    ro.observe(root);
+  }
+
+  postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+  sendHeight();
+})();
+</script>
+</body>
+</html>

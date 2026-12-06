@@ -1,0 +1,68 @@
+"""Zero-dependency native Streamlit custom component wrapper for drag-and-drop scene & clip sorting."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+COMPONENT_DIR = Path(__file__).resolve().parent / "components" / "drag_sorter"
+_COMPONENT_FUNC: Any = None
+
+
+def _get_component() -> Any:
+    """Declare or return cached Streamlit custom component cleanly (safe in headless unit mocks)."""
+    global _COMPONENT_FUNC
+    if _COMPONENT_FUNC is not None:
+        return _COMPONENT_FUNC
+    comps = getattr(st, "components", None)
+    v1 = getattr(comps, "v1", None) if comps is not None else None
+    declare = getattr(v1, "declare_component", None) if v1 is not None else None
+    if declare is None or not COMPONENT_DIR.exists():
+        return None
+    _COMPONENT_FUNC = declare("alchemist_drag_sorter", path=str(COMPONENT_DIR))
+    return _COMPONENT_FUNC
+
+
+def render_drag_board(
+    scenes_payload: list[dict[str, Any]],
+    clips_by_scene: dict[str, list[dict[str, Any]]],
+    tile_size: str = "normal",
+    key: str = "drag_board",
+) -> dict[str, Any] | None:
+    """Render full visual scene & clip drag-and-drop board."""
+    comp = _get_component()
+    if comp is None:
+        return None
+    res = comp(
+        mode="board",
+        scenes=scenes_payload,
+        clips_by_scene=clips_by_scene,
+        tile_size=tile_size,
+        key=key,
+        default=None,
+    )
+    return res if isinstance(res, dict) else None
+
+
+def render_scene_clip_sorter(
+    scene_name: str,
+    clips_payload: list[dict[str, Any]],
+    scene_color: str = "#8b5cf6",
+    tile_size: str = "normal",
+    key: str = "drag_scene_clips",
+) -> dict[str, Any] | None:
+    """Render horizontal drag-and-drop clip sorter for a single focused scene."""
+    comp = _get_component()
+    if comp is None:
+        return None
+    res = comp(
+        mode="scene_clips",
+        scene_name=scene_name,
+        scene_color=scene_color,
+        clips=clips_payload,
+        tile_size=tile_size,
+        key=key,
+        default=None,
+    )
+    return res if isinstance(res, dict) else None

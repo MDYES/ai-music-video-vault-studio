@@ -1,0 +1,1011 @@
+"""SQLite database layer with safe zero-data-loss migrations for AI Video Vault."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, TypeVar
+
+import config
+
+_T = TypeVar("_T")
+
+MEDIA_EXTRA_COLUMNS: dict[str, str] = {
+    # Marc's ingest & original storyboard columns
+    "file_hash": "TEXT",
+    "parent_id": "TEXT",
+    "scene_order": "INTEGER DEFAULT 999",
+    "scene_label": "TEXT DEFAULT ''",
+    "shot_type": "TEXT DEFAULT 'unknown'",
+    "mood": "TEXT DEFAULT ''",
+    # New analyzer & studio columns
+    "auto_motion_energy": "REAL",
+    "motion_curve_json": "TEXT DEFAULT '[]'",
+    "best_in_sec": "REAL DEFAULT 0.0",
+    "usable_start_sec": "REAL DEFAULT 0.0",
+    "usable_end_sec": "REAL",
+    "avg_brightness": "REAL",
+    "dominant_color": "TEXT DEFAULT ''",
+    "still_motion_preset": "TEXT DEFAULT 'auto'",
+    "analyzed_at": "TEXT DEFAULT ''",
+}
+
+SCENE_EXTRA_COLUMNS: dict[str, str] = {
+    "mood_tags": "TEXT DEFAULT ''",
+    "target_energy": "INTEGER DEFAULT 5",
+    "updated_at": "TEXT DEFAULT ''",
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _configure_conn(conn: sqlite3.Connection) -> None:
+    """Apply iCloud-Drive / macOS safe PRAGMAs to prevent disk I/O and temp-sort errors."""
+    conn.row_factory = sqlite3.Row
+    for pragma in (
+        "PRAGMA busy_timeout = 15000",
+        "PRAGMA temp_store = MEMORY",
+        "PRAGMA journal_mode = MEMORY",
+        "PRAGMA synchronous = NORMAL",
+    ):
+        try:
+            conn.execute(pragma)
+        except sqlite3.OperationalError:
+            pass
+
+
+def _conn_db_file(conn: sqlite3.Connection) -> Path | None:
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        for r in rows:
+            if r[1] == "main" and r[2]:
+                return Path(r[2])
+    except Exception:
+        pass
+    return None
+
+
+def _run_with_io_retry(conn: sqlite3.Connection, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+    """Execute a DB operation with automatic retry & fresh connection fallback on transient disk I/O errors."""
+    last_exc: Exception | None = None
+    active_conn = conn
+    opened_fresh: sqlite3.Connection | None = None
+    try:
+        for attempt in range(4):
+            try:
+                return fn(active_conn)
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "disk i/o" not in msg and "locked" not in msg and "busy" not in msg:
+                    raise
+                last_exc = exc
+                time.sleep(0.08 * (attempt + 1))
+                db_file = _conn_db_file(active_conn) or config.DB_PATH
+                if opened_fresh is not None:
+                    try:
+                        opened_fresh.close()
+                    except Exception:
+                        pass
+                opened_fresh = sqlite3.connect(str(db_file), timeout=30.0, check_same_thread=False)
+                _configure_conn(opened_fresh)
+                active_conn = opened_fresh
+        assert last_exc is not None
+        raise last_exc
+    finally:
+        if opened_fresh is not None:
+            try:
+                opened_fresh.close()
+            except Exception:
+                pass
+
+
+def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
+    """Open SQLite connection with iCloud-safe PRAGMAs and safely apply schema migrations."""
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=30.0, check_same_thread=False)
+    _configure_conn(conn)
+    c = conn.cursor()
+
+    existing_tables = {
+        r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    did_ddl = False
+
+    # Core media_assets table (matches Marc's original + ingest.py schema)
+    if "media_assets" not in existing_tables:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS media_assets (
+                file_id TEXT PRIMARY KEY,
+                file_hash TEXT,
+                filename TEXT,
+                rel_path TEXT,
+                media_type TEXT,
+                platform TEXT DEFAULT 'vault',
+                prompt TEXT DEFAULT '',
+                parent_id TEXT,
+                duration_sec REAL DEFAULT 0.0,
+                fps REAL DEFAULT 24.0,
+                resolution TEXT DEFAULT '',
+                motion_energy INTEGER DEFAULT 5,
+                camera_move TEXT DEFAULT 'unknown',
+                tags TEXT DEFAULT '',
+                rating INTEGER DEFAULT 3,
+                created_at TEXT DEFAULT '',
+                scene_order INTEGER DEFAULT 999,
+                scene_label TEXT DEFAULT '',
+                shot_type TEXT DEFAULT 'unknown',
+                mood TEXT DEFAULT ''
+            )
+            """
+        )
+        did_ddl = True
+
+    existing_cols = {row[1] for row in c.execute("PRAGMA table_info(media_assets)").fetchall()}
+    for col_name, col_def in MEDIA_EXTRA_COLUMNS.items():
+        if col_name not in existing_cols:
+            c.execute(f"ALTER TABLE media_assets ADD COLUMN {col_name} {col_def}")
+            did_ddl = True
+
+    existing_indexes = {
+        r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+    }
+    if "idx_media_assets_file_hash" not in existing_indexes:
+        c.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_file_hash
+            ON media_assets(file_hash)
+            WHERE file_hash IS NOT NULL
+            """
+        )
+        did_ddl = True
+
+    if "music_tracks" not in existing_tables:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS music_tracks (
+                track_id TEXT PRIMARY KEY,
+                filename TEXT,
+                abs_path TEXT,
+                duration_sec REAL,
+                bpm REAL,
+                is_beat_driven INTEGER DEFAULT 1,
+                beat_clarity REAL DEFAULT 0.5,
+                beats_json TEXT DEFAULT '[]',
+                downbeats_json TEXT DEFAULT '[]',
+                phrases_json TEXT DEFAULT '[]',
+                energy_curve_json TEXT DEFAULT '[]',
+                percussive_curve_json TEXT DEFAULT '[]',
+                harmonic_curve_json TEXT DEFAULT '[]',
+                sections_json TEXT DEFAULT '[]',
+                analyzed_at TEXT DEFAULT ''
+            )
+            """
+        )
+        did_ddl = True
+
+    if "edit_projects" not in existing_tables:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS edit_projects (
+                project_id TEXT PRIMARY KEY,
+                name TEXT,
+                track_id TEXT,
+                fps REAL DEFAULT 24.0,
+                width INTEGER DEFAULT 3840,
+                height INTEGER DEFAULT 2160,
+                settings_json TEXT DEFAULT '{}',
+                timeline_json TEXT DEFAULT '{}',
+                takes_json TEXT DEFAULT '{}',
+                created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            )
+            """
+        )
+        did_ddl = True
+
+    if "scenes" not in existing_tables:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scenes (
+                scene_id TEXT PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                sort_order INTEGER DEFAULT 10,
+                color TEXT DEFAULT '#8b5cf6',
+                notes TEXT DEFAULT '',
+                mood_tags TEXT DEFAULT '',
+                target_energy INTEGER DEFAULT 5,
+                created_at TEXT DEFAULT '',
+                updated_at TEXT DEFAULT ''
+            )
+            """
+        )
+        did_ddl = True
+
+    scene_cols = {row[1] for row in c.execute("PRAGMA table_info(scenes)").fetchall()}
+    for col_name, col_def in SCENE_EXTRA_COLUMNS.items():
+        if col_name not in scene_cols:
+            c.execute(f"ALTER TABLE scenes ADD COLUMN {col_name} {col_def}")
+            did_ddl = True
+
+    if "studio_settings" not in existing_tables:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS studio_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT DEFAULT ''
+            )
+            """
+        )
+        did_ddl = True
+
+    if did_ddl:
+        conn.commit()
+    return conn
+
+
+SCENE_COLORS = [
+    "#8b5cf6",
+    "#06b6d4",
+    "#ec4899",
+    "#10b981",
+    "#f59e0b",
+    "#6366f1",
+    "#14b8a6",
+    "#f43f5e",
+    "#a855f7",
+    "#38bdf8",
+]
+
+
+def _make_scene_id(name: str) -> str:
+    slug = "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_")[:24] or "scene"
+    short_hash = str(uuid.uuid5(uuid.NAMESPACE_DNS, name.strip().lower())).split("-")[0]
+    return f"sc_{slug}_{short_hash}"
+
+
+def sync_scenes_json(conn: sqlite3.Connection, scenes_path: Path | None = None) -> None:
+    """Export the ordered scenes collection with AI descriptions to _catalog/scenes.json."""
+    target = Path(scenes_path) if scenes_path is not None else config.SCENES_JSON_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM scenes ORDER BY sort_order ASC, name ASC").fetchall(),
+    )
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump([dict(r) for r in rows], f, indent=2, ensure_ascii=False)
+
+
+def sync_scenes_from_assets(conn: sqlite3.Connection) -> None:
+    """Auto-seed the scenes collection from any non-empty scene_label already present in media_assets."""
+    def _do(cn: sqlite3.Connection) -> bool:
+        existing_rows = cn.execute("SELECT scene_id, name, sort_order FROM scenes").fetchall()
+        existing_names = {r["name"]: r for r in existing_rows}
+        max_order = max((int(r["sort_order"] or 0) for r in existing_rows), default=0)
+
+        asset_scenes = cn.execute(
+            """
+            SELECT TRIM(scene_label) AS lbl, MIN(COALESCE(scene_order, 999)) AS min_ord
+            FROM media_assets
+            WHERE scene_label IS NOT NULL AND TRIM(scene_label) != ''
+            GROUP BY TRIM(scene_label)
+            ORDER BY min_ord ASC, lbl ASC
+            """
+        ).fetchall()
+
+        inserted = False
+        color_idx = len(existing_rows)
+        now = utc_now_iso()
+        for row in asset_scenes:
+            lbl = row["lbl"]
+            if lbl and lbl not in existing_names:
+                max_order += 1
+                col = SCENE_COLORS[color_idx % len(SCENE_COLORS)]
+                color_idx += 1
+                cn.execute(
+                    """
+                    INSERT OR IGNORE INTO scenes (scene_id, name, sort_order, color, notes, mood_tags, target_energy, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, '', '', 5, ?, ?)
+                    """,
+                    (_make_scene_id(lbl), lbl, max_order, col, now, now),
+                )
+                existing_names[lbl] = {"name": lbl, "sort_order": max_order}
+                inserted = True
+        if inserted:
+            cn.commit()
+        return inserted
+
+    if _run_with_io_retry(conn, _do):
+        sync_scenes_json(conn)
+
+
+def list_scenes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return ordered scene chapters from the scenes collection (synced with media_assets)."""
+    sync_scenes_from_assets(conn)
+    rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM scenes ORDER BY sort_order ASC, name ASC").fetchall(),
+    )
+    out = []
+    for r in rows:
+        d = dict(r)
+        if d.get("target_energy") is None:
+            d["target_energy"] = 5
+        if d.get("mood_tags") is None:
+            d["mood_tags"] = ""
+        if d.get("notes") is None:
+            d["notes"] = ""
+        out.append(d)
+    return out
+
+
+def create_scene(
+    conn: sqlite3.Connection,
+    name: str,
+    color: str | None = None,
+    notes: str = "",
+    mood_tags: str = "",
+    target_energy: int = 5,
+) -> dict[str, Any]:
+    """Create a scene chapter cleanly (idempotent if name already exists)."""
+    clean = (name or "").strip()
+    if not clean:
+        raise ValueError("Scène-naam mag niet leeg zijn.")
+    sync_scenes_from_assets(conn)
+    existing = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM scenes WHERE name = ?", (clean,)).fetchone(),
+    )
+    if existing:
+        return dict(existing)
+
+    rows = conn.execute("SELECT sort_order FROM scenes").fetchall()
+    max_order = max((int(r["sort_order"] or 0) for r in rows), default=0)
+    chosen_color = color if (color and color.startswith("#")) else SCENE_COLORS[len(rows) % len(SCENE_COLORS)]
+    scene_id = _make_scene_id(clean)
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO scenes (scene_id, name, sort_order, color, notes, mood_tags, target_energy, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (scene_id, clean, max_order + 1, chosen_color, notes.strip(), mood_tags.strip(), int(target_energy), now, now),
+    )
+    conn.commit()
+    sync_scenes_json(conn)
+    row = conn.execute("SELECT * FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
+    return dict(row)
+
+
+def update_scene_details(
+    conn: sqlite3.Connection,
+    scene_id: str,
+    name: str | None = None,
+    sort_order: int | None = None,
+    color: str | None = None,
+    notes: str | None = None,
+    mood_tags: str | None = None,
+    target_energy: int | None = None,
+) -> None:
+    """Update a scene's AI description, mood tags, target energy, color, sort order, or name atomically."""
+    row = conn.execute("SELECT * FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
+    if not row:
+        return
+    old_name = row["name"]
+    new_name = (name if name is not None else old_name).strip() or old_name
+    merged_into_existing = False
+
+    if new_name != old_name:
+        clash = conn.execute("SELECT scene_id FROM scenes WHERE name = ? AND scene_id != ?", (new_name, scene_id)).fetchone()
+        if clash:
+            conn.execute("UPDATE media_assets SET scene_label = ? WHERE TRIM(scene_label) = ?", (new_name, old_name))
+            conn.execute("DELETE FROM scenes WHERE scene_id = ?", (scene_id,))
+            scene_id = clash["scene_id"]
+            merged_into_existing = True
+        else:
+            conn.execute("UPDATE media_assets SET scene_label = ? WHERE TRIM(scene_label) = ?", (new_name, old_name))
+
+    fields: dict[str, Any] = {"updated_at": utc_now_iso()}
+    if not merged_into_existing:
+        fields["name"] = new_name
+    if sort_order is not None:
+        fields["sort_order"] = int(sort_order)
+    if color is not None and color.startswith("#"):
+        fields["color"] = color
+    if notes is not None:
+        fields["notes"] = notes.strip()
+    if mood_tags is not None:
+        fields["mood_tags"] = mood_tags.strip()
+    if target_energy is not None:
+        fields["target_energy"] = max(1, min(10, int(target_energy)))
+
+    assignments = ", ".join(f"{k} = ?" for k in fields)
+    conn.execute(f"UPDATE scenes SET {assignments} WHERE scene_id = ?", list(fields.values()) + [scene_id])
+    conn.commit()
+    sync_scenes_json(conn)
+    if new_name != old_name:
+        sync_json_and_sidecar(conn)
+
+
+def reorder_scenes(conn: sqlite3.Connection, ordered_scene_ids: list[str]) -> None:
+    """Assign clean 1, 2, 3... sort_order to scenes in the higher-level chapter sequence."""
+    now = utc_now_iso()
+    def _do(cn: sqlite3.Connection) -> None:
+        for idx, sid in enumerate(ordered_scene_ids, start=1):
+            cn.execute(
+                "UPDATE scenes SET sort_order = ?, updated_at = ? WHERE scene_id = ?",
+                (idx, now, sid),
+            )
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
+    sync_scenes_json(conn)
+
+
+def apply_board_layout(
+    conn: sqlite3.Connection,
+    ordered_scene_ids: list[str],
+    clips_by_scene: dict[str, list[str]],
+) -> None:
+    """Atomically apply visual drag-board scene order (1, 2, 3...) and per-scene clip assignment + order."""
+    now = utc_now_iso()
+
+    def _do(cn: sqlite3.Connection) -> None:
+        for idx, sid in enumerate(ordered_scene_ids, start=1):
+            cn.execute(
+                "UPDATE scenes SET sort_order = ?, updated_at = ? WHERE scene_id = ?",
+                (idx, now, sid),
+            )
+        for scene_name, file_ids in clips_by_scene.items():
+            clean_lbl = (scene_name or "").strip()
+            for pos, fid in enumerate(file_ids, start=1):
+                cn.execute(
+                    "UPDATE media_assets SET scene_label = ?, scene_order = ? WHERE file_id = ?",
+                    (clean_lbl, pos, fid),
+                )
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
+    sync_scenes_json(conn)
+    sync_json_and_sidecar(conn)
+
+
+def update_scene_sort_order(conn: sqlite3.Connection, scene_id: str, new_order: int) -> None:
+    conn.execute(
+        "UPDATE scenes SET sort_order = ?, updated_at = ? WHERE scene_id = ?",
+        (int(new_order), utc_now_iso(), scene_id),
+    )
+    conn.commit()
+    sync_scenes_json(conn)
+
+
+def update_scene_color(conn: sqlite3.Connection, scene_id: str, color: str) -> None:
+    update_scene_details(conn, scene_id, color=color)
+
+
+def rename_scene(conn: sqlite3.Connection, scene_id: str, new_name: str) -> None:
+    """Rename a scene in the collection AND cascade to all linked media_assets + catalog.json."""
+    update_scene_details(conn, scene_id, name=new_name)
+
+
+def delete_scene(conn: sqlite3.Connection, scene_id: str, clear_assets: bool = False) -> None:
+    """Remove a scene from the collection (optionally clearing scene_label on its clips)."""
+    row = conn.execute("SELECT name FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
+    if not row:
+        return
+    old_name = row["name"]
+    conn.execute("DELETE FROM scenes WHERE scene_id = ?", (scene_id,))
+    if clear_assets:
+        conn.execute("UPDATE media_assets SET scene_label = '' WHERE TRIM(scene_label) = ?", (old_name,))
+    conn.commit()
+    sync_scenes_json(conn)
+    if clear_assets:
+        sync_json_and_sidecar(conn)
+
+
+def assign_asset_scene(conn: sqlite3.Connection, file_id: str, scene_label: str) -> None:
+    """Assign an asset to a scene (auto-registering new scene if non-empty) and sync catalog.json."""
+    clean = (scene_label or "").strip()
+    if clean:
+        create_scene(conn, clean)
+    conn.execute("UPDATE media_assets SET scene_label = ? WHERE file_id = ?", (clean, file_id))
+    conn.commit()
+    sync_json_and_sidecar(conn)
+
+
+def sync_json_and_sidecar(
+    conn: sqlite3.Connection,
+    file_id: str | None = None,
+    new_prompt: str | None = None,
+    rel_path: str | None = None,
+    vault_dir: Path | None = None,
+    json_path: Path | None = None,
+) -> None:
+    """Sync catalog.json and optional .txt sidecar file (100% compatible with original studio_ui)."""
+    v_dir = Path(vault_dir) if vault_dir is not None else config.VAULT_DIR
+    j_path = Path(json_path) if json_path is not None else config.JSON_PATH
+    j_path.parent.mkdir(parents=True, exist_ok=True)
+
+    rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM media_assets ORDER BY scene_order ASC, created_at DESC").fetchall(),
+    )
+    with open(j_path, "w", encoding="utf-8") as f:
+        json.dump([dict(r) for r in rows], f, indent=2, ensure_ascii=False)
+
+    if file_id and rel_path and new_prompt is not None:
+        sidecar = (v_dir / rel_path).with_suffix(".txt")
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(new_prompt.strip(), encoding="utf-8")
+
+
+def _decode_asset_row(
+    row: sqlite3.Row | dict[str, Any],
+    scenes_by_name: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["motion_curve"] = json.loads(d.get("motion_curve_json") or "[]")
+    except (json.JSONDecodeError, TypeError):
+        d["motion_curve"] = []
+    if d.get("rating") is None:
+        d["rating"] = 3
+    if d.get("motion_energy") is None:
+        d["motion_energy"] = 5
+    if d.get("scene_order") is None:
+        d["scene_order"] = 999
+    if d.get("duration_sec") is None:
+        d["duration_sec"] = 0.0
+    if d.get("fps") is None:
+        d["fps"] = 24.0
+    lbl = (d.get("scene_label") or "").strip()
+    d["scene_label"] = lbl
+    sc = (scenes_by_name or {}).get(lbl)
+    d["chapter_order"] = int(sc["sort_order"]) if sc and sc.get("sort_order") is not None else 999999
+    d["scene_color"] = sc["color"] if sc else ""
+    d["scene_description"] = (sc.get("notes") or "") if sc else ""
+    d["scene_mood_tags"] = (sc.get("mood_tags") or "") if sc else ""
+    d["scene_target_energy"] = int(sc["target_energy"]) if sc and sc.get("target_energy") is not None else 5
+    return d
+
+
+def fetch_assets(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    scenes = list_scenes(conn)
+    scenes_by_name = {s["name"]: s for s in scenes}
+    rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM media_assets").fetchall(),
+    )
+    return [_decode_asset_row(r, scenes_by_name=scenes_by_name) for r in rows]
+
+
+def update_asset_analysis(conn: sqlite3.Connection, file_id: str, analysis: dict[str, Any]) -> None:
+    motion_curve_json = json.dumps(analysis.get("motion_curve", []))
+    now = utc_now_iso()
+    fields: dict[str, Any] = {
+        "auto_motion_energy": analysis.get("auto_motion_energy"),
+        "motion_curve_json": motion_curve_json,
+        "best_in_sec": analysis.get("best_in_sec", 0.0),
+        "usable_start_sec": analysis.get("usable_start_sec", 0.0),
+        "usable_end_sec": analysis.get("usable_end_sec"),
+        "avg_brightness": analysis.get("avg_brightness"),
+        "dominant_color": analysis.get("dominant_color", ""),
+        "analyzed_at": now,
+    }
+    if analysis.get("duration_sec") is not None and analysis["duration_sec"] > 0:
+        fields["duration_sec"] = float(analysis["duration_sec"])
+    if analysis.get("fps") is not None and analysis["fps"] > 0:
+        fields["fps"] = float(analysis["fps"])
+    if analysis.get("resolution"):
+        fields["resolution"] = analysis["resolution"]
+
+    assignments = ", ".join(f"{k} = ?" for k in fields)
+    values = list(fields.values()) + [file_id]
+    conn.execute(f"UPDATE media_assets SET {assignments} WHERE file_id = ?", values)
+    conn.commit()
+
+
+def update_asset_order_batch(conn: sqlite3.Connection, ordered_file_ids: list[str]) -> None:
+    """Assign clean 1, 2, 3... scene_order values for a sorted list of file_ids."""
+    def _do(cn: sqlite3.Connection) -> None:
+        for idx, fid in enumerate(ordered_file_ids, start=1):
+            cn.execute(
+                "UPDATE media_assets SET scene_order = ? WHERE file_id = ?",
+                (idx, fid),
+            )
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
+    sync_json_and_sidecar(conn)
+
+
+def _decode_track_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(row)
+    for key, col in (
+        ("beats", "beats_json"),
+        ("downbeats", "downbeats_json"),
+        ("phrases", "phrases_json"),
+        ("energy_curve", "energy_curve_json"),
+        ("percussive_curve", "percussive_curve_json"),
+        ("harmonic_curve", "harmonic_curve_json"),
+        ("sections", "sections_json"),
+    ):
+        try:
+            d[key] = json.loads(d.get(col) or "[]")
+        except (json.JSONDecodeError, TypeError):
+            d[key] = []
+    d["is_beat_driven"] = bool(d.get("is_beat_driven", 1))
+    return d
+
+
+def save_music_track(conn: sqlite3.Connection, track: dict[str, Any]) -> str:
+    track_id = track.get("track_id") or str(uuid.uuid4())[:12]
+    conn.execute(
+        """
+        INSERT INTO music_tracks (
+            track_id, filename, abs_path, duration_sec, bpm, is_beat_driven, beat_clarity,
+            beats_json, downbeats_json, phrases_json, energy_curve_json,
+            percussive_curve_json, harmonic_curve_json, sections_json, analyzed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+            filename=excluded.filename,
+            abs_path=excluded.abs_path,
+            duration_sec=excluded.duration_sec,
+            bpm=excluded.bpm,
+            is_beat_driven=excluded.is_beat_driven,
+            beat_clarity=excluded.beat_clarity,
+            beats_json=excluded.beats_json,
+            downbeats_json=excluded.downbeats_json,
+            phrases_json=excluded.phrases_json,
+            energy_curve_json=excluded.energy_curve_json,
+            percussive_curve_json=excluded.percussive_curve_json,
+            harmonic_curve_json=excluded.harmonic_curve_json,
+            sections_json=excluded.sections_json,
+            analyzed_at=excluded.analyzed_at
+        """,
+        (
+            track_id,
+            track["filename"],
+            track["abs_path"],
+            float(track["duration_sec"]),
+            float(track["bpm"]),
+            1 if track.get("is_beat_driven", True) else 0,
+            float(track.get("beat_clarity", 0.5)),
+            json.dumps(track.get("beats", [])),
+            json.dumps(track.get("downbeats", [])),
+            json.dumps(track.get("phrases", [])),
+            json.dumps(track.get("energy_curve", [])),
+            json.dumps(track.get("percussive_curve", [])),
+            json.dumps(track.get("harmonic_curve", [])),
+            json.dumps(track.get("sections", [])),
+            track.get("analyzed_at") or utc_now_iso(),
+        ),
+    )
+    conn.commit()
+    return track_id
+
+
+def list_music_tracks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM music_tracks").fetchall(),
+    )
+    tracks = [_decode_track_row(r) for r in rows]
+    tracks.sort(key=lambda t: str(t.get("analyzed_at") or ""), reverse=True)
+    return tracks
+
+
+def get_music_track(conn: sqlite3.Connection, track_id: str) -> dict[str, Any] | None:
+    row = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM music_tracks WHERE track_id = ?", (track_id,)).fetchone(),
+    )
+    return _decode_track_row(row) if row else None
+
+
+def update_track_sections(conn: sqlite3.Connection, track_id: str, sections: list[dict[str, Any]]) -> None:
+    conn.execute(
+        "UPDATE music_tracks SET sections_json = ? WHERE track_id = ?",
+        (json.dumps(sections, ensure_ascii=False), track_id),
+    )
+    conn.commit()
+
+
+def save_edit_project(conn: sqlite3.Connection, project: dict[str, Any]) -> str:
+    project_id = project.get("project_id") or str(uuid.uuid4())[:12]
+    now = utc_now_iso()
+    created_at = project.get("created_at") or now
+    conn.execute(
+        """
+        INSERT INTO edit_projects (
+            project_id, name, track_id, fps, width, height,
+            settings_json, timeline_json, takes_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id) DO UPDATE SET
+            name=excluded.name,
+            track_id=excluded.track_id,
+            fps=excluded.fps,
+            width=excluded.width,
+            height=excluded.height,
+            settings_json=excluded.settings_json,
+            timeline_json=excluded.timeline_json,
+            takes_json=excluded.takes_json,
+            updated_at=excluded.updated_at
+        """,
+        (
+            project_id,
+            project.get("name", "Untitled Montage"),
+            project.get("track_id", ""),
+            float(project.get("fps", 24.0)),
+            int(project.get("width", 3840)),
+            int(project.get("height", 2160)),
+            json.dumps(project.get("settings", {}), ensure_ascii=False),
+            json.dumps(project.get("timeline", {}), ensure_ascii=False),
+            json.dumps(project.get("takes", {}), ensure_ascii=False),
+            created_at,
+            now,
+        ),
+    )
+    conn.commit()
+    return project_id
+
+
+def list_edit_projects(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT * FROM edit_projects ORDER BY updated_at DESC").fetchall(),
+    )
+    out = []
+    for r in rows:
+        d = dict(r)
+        for key, col in (("settings", "settings_json"), ("timeline", "timeline_json"), ("takes", "takes_json")):
+            try:
+                d[key] = json.loads(d.get(col) or "{}")
+            except (json.JSONDecodeError, TypeError):
+                d[key] = {}
+        out.append(d)
+    return out
+
+
+def load_studio_settings(
+    conn: sqlite3.Connection,
+    settings_path: Path | None = None,
+) -> dict[str, Any]:
+    """Load persisted studio settings from SQLite, falling back to _catalog/studio_settings.json if empty."""
+    rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute("SELECT key, value_json, updated_at FROM studio_settings").fetchall(),
+    )
+    out: dict[str, Any] = {}
+    for r in rows:
+        try:
+            out[r["key"]] = json.loads(r["value_json"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    j_path = Path(settings_path) if settings_path is not None else config.SETTINGS_JSON_PATH
+    if not out and j_path.exists():
+        try:
+            raw = json.loads(j_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                out = raw
+                save_studio_settings(conn, out, settings_path=j_path)
+        except Exception:
+            pass
+    return out
+
+
+def save_studio_settings(
+    conn: sqlite3.Connection,
+    data: dict[str, Any],
+    settings_path: Path | None = None,
+) -> str:
+    """Persist studio settings atomically to both SQLite studio_settings and _catalog/studio_settings.json."""
+    now_utc = utc_now_iso()
+    local_stamp = datetime.now().strftime("%H:%M:%S")
+    payload = dict(data)
+    payload["last_saved_at"] = local_stamp
+
+    def _do(cn: sqlite3.Connection) -> None:
+        for k, v in payload.items():
+            cn.execute(
+                """
+                INSERT INTO studio_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json=excluded.value_json,
+                    updated_at=excluded.updated_at
+                """,
+                (str(k), json.dumps(v, ensure_ascii=False), now_utc),
+            )
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
+
+    j_path = Path(settings_path) if settings_path is not None else config.SETTINGS_JSON_PATH
+    j_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(j_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+
+    return local_stamp
+
+
+SORT_OPTIONS = [
+    "Scène-volgorde (Hoofdstuk → Clip #)",
+    "Clip-nummer volgorde (Volgorde # laag → hoog)",
+    "Datum (Nieuwste eerst)",
+    "Datum (Oudste eerst)",
+    "Waardering (Sterren hoog → laag)",
+    "Energie (Hoog → laag)",
+    "Energie (Laag → hoog)",
+    "Duur (Langste eerst)",
+    "Bestandsnaam (A → Z)",
+]
+
+
+def filter_assets(
+    assets: list[dict[str, Any]],
+    media_filter: str = "Alles",
+    min_rating: int = 1,
+    shot_filter: str = "Alle",
+    scene_filter: str = "Alle",
+    only_incomplete: bool = False,
+    only_storyboarded: bool = False,
+    search_query: str = "",
+) -> list[dict[str, Any]]:
+    """Filter media assets cleanly including scene chapter filtering."""
+    q = (search_query or "").lower().strip()
+    filtered = []
+    for a in assets:
+        if media_filter != "Alles" and a.get("media_type") != media_filter:
+            continue
+        if (a.get("rating") or 3) < min_rating:
+            continue
+        if shot_filter != "Alle" and (a.get("shot_type") or "unknown") != shot_filter:
+            continue
+        lbl = (a.get("scene_label") or "").strip()
+        if scene_filter == "Niet ingedeeld":
+            if lbl:
+                continue
+        elif scene_filter != "Alle" and lbl != scene_filter:
+            continue
+        if only_storyboarded and (a.get("scene_order") if a.get("scene_order") is not None else 999) >= 999:
+            continue
+        prompt_val = (a.get("prompt") or "").strip()
+        if only_incomplete and prompt_val and not prompt_val.startswith("[Archief-omschrijving:"):
+            continue
+        haystack = (
+            f"{a.get('filename', '')} {prompt_val} {a.get('tags', '')} "
+            f"{a.get('camera_move', '')} {lbl} {a.get('mood', '')}"
+        ).lower()
+        if q and q not in haystack:
+            continue
+        filtered.append(a)
+    return filtered
+
+
+def sort_assets(assets: list[dict[str, Any]], sort_option: str) -> list[dict[str, Any]]:
+    """Sort media assets by Scene Chapter order (default), numeric clip order, or metadata."""
+    items = list(assets)
+    if sort_option == "Scène-volgorde (Hoofdstuk → Clip #)":
+        items.sort(
+            key=lambda x: (
+                x.get("chapter_order") if x.get("chapter_order") is not None else 999999,
+                0 if x.get("media_type") != "image" else 1,
+                x.get("scene_order") if x.get("scene_order") is not None else 999,
+                x.get("created_at") or "",
+                x.get("filename") or "",
+            )
+        )
+    elif sort_option in (
+        "Clip-nummer volgorde (Volgorde # laag → hoog)",
+        "Storyboard volgorde (Scène nr. laag → hoog)",
+    ):
+        items.sort(
+            key=lambda x: (
+                x.get("scene_order") if x.get("scene_order") is not None else 999,
+                x.get("created_at") or "",
+            )
+        )
+    elif sort_option == "Datum (Nieuwste eerst)":
+        items.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    elif sort_option == "Datum (Oudste eerst)":
+        items.sort(key=lambda x: x.get("created_at") or "")
+    elif sort_option == "Waardering (Sterren hoog → laag)":
+        items.sort(key=lambda x: (x.get("rating") or 3, x.get("motion_energy") or 5), reverse=True)
+    elif sort_option == "Energie (Hoog → laag)":
+        items.sort(key=lambda x: (x.get("motion_energy") or 5, x.get("rating") or 3), reverse=True)
+    elif sort_option == "Energie (Laag → hoog)":
+        items.sort(key=lambda x: (x.get("motion_energy") or 5, x.get("rating") or 3))
+    elif sort_option == "Duur (Langste eerst)":
+        items.sort(key=lambda x: x.get("duration_sec") or 0.0, reverse=True)
+    elif sort_option == "Bestandsnaam (A → Z)":
+        items.sort(key=lambda x: x.get("filename") or "")
+    return items
+
+
+def export_agent_manifest(
+    filtered_assets: list[dict[str, Any]],
+    sort_option: str,
+    vault_dir: Path | None = None,
+    manifest_path: Path | None = None,
+    scenes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Write _catalog/agent_selection.json including scenes AI descriptions, chapter_order, and clips."""
+    v_dir = Path(vault_dir) if vault_dir is not None else config.VAULT_DIR
+    m_path = Path(manifest_path) if manifest_path is not None else config.MANIFEST_PATH
+    m_path.parent.mkdir(parents=True, exist_ok=True)
+
+    scene_blocks = []
+    if scenes:
+        for sc in scenes:
+            scene_blocks.append(
+                {
+                    "scene_id": sc.get("scene_id", ""),
+                    "sort_order": sc.get("sort_order", 999),
+                    "name": sc.get("name", ""),
+                    "description": sc.get("notes", ""),
+                    "mood_tags": sc.get("mood_tags", ""),
+                    "target_energy": sc.get("target_energy", 5),
+                    "color": sc.get("color", ""),
+                }
+            )
+    else:
+        seen_sc: dict[str, dict[str, Any]] = {}
+        for c in filtered_assets:
+            lbl = (c.get("scene_label") or "").strip()
+            if lbl and lbl not in seen_sc:
+                seen_sc[lbl] = {
+                    "sort_order": c.get("chapter_order", 999999),
+                    "name": lbl,
+                    "description": c.get("scene_description", ""),
+                    "mood_tags": c.get("scene_mood_tags", ""),
+                    "target_energy": c.get("scene_target_energy", 5),
+                    "color": c.get("scene_color", ""),
+                }
+        scene_blocks = sorted(seen_sc.values(), key=lambda s: (s["sort_order"], s["name"]))
+
+    manifest = {
+        "total_clips": len(filtered_assets),
+        "sorted_by": sort_option,
+        "vault_root": str(v_dir),
+        "scenes": scene_blocks,
+        "clips": [
+            {
+                "chapter_order": c.get("chapter_order", 999999),
+                "scene_order": c.get("scene_order", 999),
+                "scene_label": c.get("scene_label", ""),
+                "scene_description": c.get("scene_description", ""),
+                "scene_mood_tags": c.get("scene_mood_tags", ""),
+                "scene_target_energy": c.get("scene_target_energy", 5),
+                "file_id": c["file_id"],
+                "abs_path": str(v_dir / c["rel_path"]),
+                "media_type": c["media_type"],
+                "shot_type": c.get("shot_type", "unknown"),
+                "camera_move": c.get("camera_move", "unknown"),
+                "mood": c.get("mood", ""),
+                "duration_sec": c.get("duration_sec"),
+                "fps": c.get("fps"),
+                "resolution": c.get("resolution"),
+                "rating": c.get("rating"),
+                "motion_energy": c.get("motion_energy"),
+                "auto_motion_energy": c.get("auto_motion_energy"),
+                "dominant_color": c.get("dominant_color", ""),
+                "still_motion_preset": c.get("still_motion_preset", "auto"),
+                "tags": c.get("tags", ""),
+                "prompt": c.get("prompt", ""),
+            }
+            for c in filtered_assets
+        ],
+    }
+    with open(m_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    return manifest
+
