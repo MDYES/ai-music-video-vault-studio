@@ -14,7 +14,7 @@ from typing import Any, Callable
 from PIL import Image, ImageOps
 
 import config
-from still_motion import build_ffmpeg_still_filter, build_zoompan_args
+from still_motion import STILL_MOTION_PROFILES, build_ffmpeg_still_filter, build_zoompan_args
 
 try:
     import av
@@ -478,10 +478,22 @@ def select_assets_for_preview(
     ordered_assets: list[dict[str, Any]],
     stills_weight_pct: int = 0,
     exclude_muted: bool = True,
+    max_stills: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Select video clips and optional stills (0% = video-only, 100% = equal weight with video)."""
+    """Select video clips and optional stills (0% = video-only, 100% = equal weight with video, or exact max_stills)."""
     if exclude_muted:
         ordered_assets = [a for a in ordered_assets if not bool(a.get("preview_muted"))]
+
+    if max_stills is not None:
+        limit = max(0, int(max_stills))
+        videos = [a for a in ordered_assets if a.get("media_type") != "image"]
+        stills = [a for a in ordered_assets if a.get("media_type") == "image"]
+        if limit == 0 or not stills:
+            return videos
+        if limit >= len(stills):
+            return list(ordered_assets)
+        chosen_ids = {stills[int(i * len(stills) / limit)]["file_id"] for i in range(limit)}
+        return [a for a in ordered_assets if a.get("media_type") != "image" or a["file_id"] in chosen_ids]
 
     pct = max(0, min(100, int(stills_weight_pct)))
     if pct >= 100:
@@ -515,24 +527,47 @@ def render_storyboard_preview(
     progress_cb: Callable[[float, str], None] | None = None,
     stills_weight_pct: int | None = None,
     exclude_muted: bool = True,
+    still_sec: float | None = None,
+    max_stills: int | None = None,
+    still_motion_override: str | None = None,
 ) -> Path:
     """Render a quick reel preview directly from sorted storyboard/scene selection (no music needed)."""
     if exclude_muted:
         ordered_assets = [a for a in ordered_assets if not bool(a.get("preview_muted"))]
-    if stills_weight_pct is not None:
+    if max_stills is not None or stills_weight_pct is not None:
         ordered_assets = select_assets_for_preview(
             ordered_assets,
-            stills_weight_pct,
+            stills_weight_pct=stills_weight_pct if stills_weight_pct is not None else 0,
             exclude_muted=False,
+            max_stills=max_stills,
         )
     if not ordered_assets:
         raise ValueError("Geen clips beschikbaar voor preview met huidige stills-instelling (of alles is gemute).")
+
+    override_motion = (
+        still_motion_override
+        if (still_motion_override and still_motion_override != "auto" and still_motion_override in STILL_MOTION_PROFILES)
+        else None
+    )
 
     slots = []
     cur_t = 0.0
     for idx, a in enumerate(ordered_assets):
         is_still = a.get("media_type") == "image"
-        dur = clip_sec if is_still else min(clip_sec, max(0.5, float(a.get("duration_sec") or clip_sec)))
+        if is_still:
+            dur = float(still_sec) if still_sec is not None else float(clip_sec)
+            in_sec = 0.0
+        else:
+            total_dur = float(a.get("duration_sec") or 0.0)
+            dur = min(float(clip_sec), max(0.5, total_dur)) if total_dur > 0.0 else float(clip_sec)
+            raw_in = max(0.0, float(a.get("best_in_sec") or 0.0))
+            in_sec = min(raw_in, max(0.0, total_dur - dur)) if total_dur > 0.0 else raw_in
+
+        motion_prof = override_motion or (
+            a.get("still_motion_preset")
+            if a.get("still_motion_preset") not in (None, "", "auto")
+            else "drift_push_in"
+        )
         slots.append(
             {
                 "slot_idx": idx,
@@ -542,13 +577,9 @@ def render_storyboard_preview(
                 "v1_file_id": a["file_id"],
                 "v1_filename": a.get("filename", ""),
                 "v1_media_type": a.get("media_type", "video"),
-                "v1_in_sec": float(a.get("best_in_sec") or 0.0),
+                "v1_in_sec": round(in_sec, 4),
                 "v1_speed": 1.0,
-                "v1_still_motion": (
-                    a.get("still_motion_preset")
-                    if a.get("still_motion_preset") not in (None, "", "auto")
-                    else "drift_push_in"
-                ),
+                "v1_still_motion": motion_prof,
                 "v1_still_subtlety": 1.0,
                 "transition_in": "cut",
                 "transition_dur": 0.0,

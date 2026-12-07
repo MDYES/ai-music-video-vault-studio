@@ -1008,18 +1008,141 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         self.assertEqual(syn_ids, ["s0", "v0", "v1", "s1"])
         conn3.close()
 
-        for needle in ("scene-active", "ACTIEF IN PREVIEW", "select_scene", "scheduleAutoSave", "active_scene_name", "192px"):
+        for needle in (
+            "scene-active",
+            "ACTIEF IN PREVIEW",
+            "select_scene",
+            "scheduleAutoSave",
+            "active_scene_name",
+            "192px",
+            "preview_console",
+            "console-mute-btn",
+            "console-led",
+            "inline-desc-input",
+            "inline-name-input",
+            "toggle_clip_mute",
+            "preview_mute_toggle",
+            "preview_solo_clip",
+            "preview_mute_batch",
+        ):
             self.assertIn(needle, html_txt)
         self.assertNotIn("pointer-events: none;\n  }\n\n  .thumb-box img", html_txt)
 
-        self.assertIn('"board_tile_size": "large"', ui_txt)
-        self.assertIn("Clips Muten in deze Preview", ui_txt)
-        self.assertIn("st.multiselect(", ui_txt)
-        self.assertIn("Actieve scène", ui_txt)
+        for ui_needle in (
+            '"board_tile_size": "large"',
+            "Actieve scène",
+            "render_preview_mute_console",
+            "preview_mute_toggle",
+            "preview_mute_batch",
+            "preview_solo_clip",
+            "01 · SORT",
+            "02 · PREVIEW",
+            "Aantal stills",
+        ):
+            self.assertIn(ui_needle, ui_txt)
 
         ds_txt = (PROJECT_ROOT / "drag_sorter.py").read_text(encoding="utf-8")
         self.assertIn('tile_size: str = "large"', ds_txt)
         self.assertIn("active_scene_name", ds_txt)
+        self.assertIn("def render_preview_mute_console", ds_txt)
+
+    def test_15_preview_mute_no_gaps_and_max_stills(self) -> None:
+        """Verify max_stills selection keeps SORT order and muting removes clips with zero empty gaps in rendered MP4."""
+        import av
+
+        import config
+        import db
+        import preview_renderer
+
+        conn = db.get_conn()
+        scenes = db.list_scenes(conn)
+        assets = db.fetch_assets(conn)
+        vids = [a for a in assets if a["media_type"] != "image"]
+        stills = [a for a in assets if a["media_type"] == "image"]
+        self.assertGreaterEqual(len(vids), 3)
+        self.assertGreaterEqual(len(stills), 2)
+
+        sc0 = scenes[0]
+        sc_other = scenes[1]["name"] if len(scenes) > 1 else ""
+        seq = [
+            vids[0]["file_id"],
+            stills[0]["file_id"],
+            vids[1]["file_id"],
+            stills[1]["file_id"],
+            vids[2]["file_id"],
+        ]
+        seq_set = set(seq)
+        rest_ids = [a["file_id"] for a in assets if a["file_id"] not in seq_set]
+        db.apply_board_layout(
+            conn,
+            [s["scene_id"] for s in scenes],
+            {sc0["name"]: seq, sc_other: rest_ids},
+            muted_ids=[],
+        )
+        ordered = db.order_assets_by_scene_sorter(
+            db.fetch_assets(conn), db.list_scenes(conn), scope_scene=sc0["name"], exclude_muted=False
+        )
+
+        # 1. Exact max_stills filtering keeps SORT order intact
+        s0 = preview_renderer.select_assets_for_preview(ordered, exclude_muted=True, max_stills=0)
+        self.assertEqual([a["file_id"] for a in s0], [vids[0]["file_id"], vids[1]["file_id"], vids[2]["file_id"]])
+
+        s1 = preview_renderer.select_assets_for_preview(ordered, exclude_muted=True, max_stills=1)
+        self.assertEqual([a["file_id"] for a in s1], [vids[0]["file_id"], stills[0]["file_id"], vids[1]["file_id"], vids[2]["file_id"]])
+
+        s_all = preview_renderer.select_assets_for_preview(ordered, exclude_muted=True, max_stills=99)
+        self.assertEqual([a["file_id"] for a in s_all[: len(seq)]], seq)
+
+        # 2. Render 3 videos (clip_sec=1.0, fps=24) -> ~72 frames
+        out_3 = config.CACHE_DIR / "test15_3vids.mp4"
+        preview_renderer.render_storyboard_preview(
+            ordered, out_3, clip_sec=1.0, fps=24.0, max_stills=0, exclude_muted=True
+        )
+        with av.open(str(out_3)) as container:
+            vstream = next(s for s in container.streams if s.type == "video")
+            frames_3 = sum(1 for _ in container.decode(vstream))
+        self.assertGreaterEqual(frames_3, 64)
+        self.assertLessEqual(frames_3, 80)
+
+        # 3. Mute middle video -> render must have ~48 frames (zero gaps / black space!)
+        db.set_asset_preview_muted(conn, vids[1]["file_id"], True)
+        ordered_muted = db.order_assets_by_scene_sorter(
+            db.fetch_assets(conn), db.list_scenes(conn), scope_scene=sc0["name"], exclude_muted=False
+        )
+        s0_muted = preview_renderer.select_assets_for_preview(ordered_muted, exclude_muted=True, max_stills=0)
+        self.assertEqual([a["file_id"] for a in s0_muted], [vids[0]["file_id"], vids[2]["file_id"]])
+
+        out_2 = config.CACHE_DIR / "test15_2vids_muted.mp4"
+        preview_renderer.render_storyboard_preview(
+            ordered_muted, out_2, clip_sec=1.0, fps=24.0, max_stills=0, exclude_muted=True
+        )
+        with av.open(str(out_2)) as container:
+            vstream = next(s for s in container.streams if s.type == "video")
+            frames_2 = sum(1 for _ in container.decode(vstream))
+        self.assertGreaterEqual(frames_2, 40)
+        self.assertLessEqual(frames_2, 56)
+        self.assertLess(frames_2, frames_3 - 15)
+
+        # 4. Mixed video + still render honors separate still_sec, max_stills=1, and still_motion_override
+        out_mix = config.CACHE_DIR / "test15_mix_still.mp4"
+        preview_renderer.render_storyboard_preview(
+            ordered_muted,
+            out_mix,
+            clip_sec=1.0,
+            still_sec=1.5,
+            fps=24.0,
+            max_stills=1,
+            still_motion_override="horizon_pan_lr",
+            exclude_muted=True,
+        )
+        with av.open(str(out_mix)) as container:
+            vstream = next(s for s in container.streams if s.type == "video")
+            frames_mix = sum(1 for _ in container.decode(vstream))
+        self.assertGreaterEqual(frames_mix, 74)
+        self.assertLessEqual(frames_mix, 96)
+
+        db.set_asset_preview_muted(conn, vids[1]["file_id"], False)
+        conn.close()
 
 
 if __name__ == "__main__":

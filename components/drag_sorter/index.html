@@ -66,9 +66,9 @@
     gap: 8px;
     padding: 9px 12px;
     border-radius: 11px;
-    background: rgba(16, 14, 34, 0.96);
+    background: rgba(13, 14, 28, 0.96);
     backdrop-filter: blur(8px);
-    border: 1px solid rgba(167, 139, 250, 0.40);
+    border: 1px solid rgba(139, 92, 246, 0.42);
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
   }
 
@@ -77,7 +77,8 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 7px;
-    font-size: 11.5px;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 
   .legend-video {
@@ -86,7 +87,7 @@
     gap: 5px;
     padding: 3px 9px;
     border-radius: 999px;
-    background: rgba(8, 145, 178, 0.25);
+    background: rgba(8, 145, 178, 0.22);
     border: 1.5px solid #22d3ee;
     color: #cffafe;
     font-weight: 700;
@@ -98,7 +99,7 @@
     gap: 5px;
     padding: 3px 9px;
     border-radius: 999px;
-    background: rgba(217, 119, 6, 0.25);
+    background: rgba(217, 119, 6, 0.22);
     border: 1.5px dashed #f59e0b;
     color: #fef3c7;
     font-weight: 700;
@@ -110,7 +111,7 @@
     gap: 5px;
     padding: 3px 9px;
     border-radius: 999px;
-    background: rgba(185, 28, 28, 0.24);
+    background: rgba(185, 28, 28, 0.22);
     border: 1.5px dashed #f87171;
     color: #fecaca;
     font-weight: 700;
@@ -126,9 +127,9 @@
   .tool-btn {
     appearance: none;
     border: 1px solid rgba(167, 139, 250, 0.45);
-    background: rgba(34, 28, 66, 0.95);
+    background: rgba(26, 24, 52, 0.95);
     color: #f8f6ff;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
     padding: 6px 11px;
     border-radius: 8px;
@@ -144,7 +145,7 @@
 
   .btn-save {
     border: 1px solid rgba(16, 185, 129, 0.55);
-    background: rgba(16, 185, 129, 0.18);
+    background: rgba(16, 185, 129, 0.16);
     color: #d1fae5;
   }
 
@@ -157,17 +158,18 @@
 
   .scene-row {
     position: relative;
-    background: var(--lane);
-    border: 1px solid var(--border);
+    background: rgba(15, 16, 30, 0.96);
+    border: 1px solid rgba(148, 163, 184, 0.24);
     border-left: 5px solid var(--violet);
     border-radius: 13px;
     padding: 10px 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
     transition: box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s ease;
   }
 
   .scene-row.scene-active {
     border-color: #22d3ee;
-    background: rgba(14, 40, 58, 0.94);
+    background: rgba(12, 34, 52, 0.96);
     box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.85), 0 0 22px rgba(34, 211, 238, 0.55);
     animation: activeGlow 2.4s ease-in-out infinite;
   }
@@ -179,20 +181,24 @@
 
   .active-scene-badge {
     display: none;
-    font-size: 10.5px;
+    align-items: center;
+    gap: 5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
     font-weight: 800;
-    letter-spacing: 0.04em;
-    color: #0b0917;
-    background: linear-gradient(135deg, #67e8f9, #22d3ee);
-    padding: 2px 8px;
+    letter-spacing: 0.05em;
+    color: #06281e;
+    background: linear-gradient(135deg, #6ee7b7, #22d3ee);
+    padding: 2px 9px;
     border-radius: 999px;
     white-space: nowrap;
     flex-shrink: 0;
     pointer-events: none;
+    box-shadow: 0 0 12px rgba(34, 211, 238, 0.45);
   }
 
   .scene-row.scene-active .active-scene-badge {
-    display: inline-block;
+    display: inline-flex;
   }
 
   .scene-row.unassigned {
@@ -629,29 +635,48 @@
     pointer-events: auto;
     touch-action: manipulation;
     appearance: none;
-    border: 1px solid rgba(255, 255, 255, 0.35);
-    background: rgba(11, 9, 23, 0.86);
-    color: #f8fafc;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid rgba(16, 185, 129, 0.55);
+    background: rgba(6, 78, 59, 0.55);
+    color: #d1fae5;
     border-radius: 7px;
     padding: 3px 7px;
-    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
     font-weight: 700;
     line-height: 1.2;
     white-space: nowrap;
     cursor: pointer !important;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
-    transition: transform 0.12s ease, background 0.12s ease;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+    transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
   }
 
   .clip-mute-btn:hover {
-    transform: scale(1.08);
+    transform: scale(1.06);
     border-color: #22d3ee;
   }
 
+  .led-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #10b981;
+    box-shadow: 0 0 7px #10b981;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+
   .clip-tile.tile-muted .clip-mute-btn {
-    background: rgba(185, 28, 28, 0.95);
+    background: rgba(153, 27, 27, 0.88);
     border-color: #fca5a5;
     color: #ffffff;
+  }
+
+  .clip-tile.tile-muted .clip-mute-btn .led-dot {
+    background: #ef4444;
+    box-shadow: 0 0 8px #ef4444;
   }
 
   .clip-num {
@@ -758,6 +783,590 @@
     box-shadow: 0 14px 34px rgba(0, 0, 0, 0.65), 0 0 18px rgba(34, 211, 238, 0.45);
   }
 
+  /* SORT Inline Rename, Selection Button & Description Bar */
+  .sort-zone-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #7c3aed, #0891b2);
+    color: #ffffff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+  }
+
+  .rename-scene-btn {
+    appearance: none;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(30, 27, 56, 0.85);
+    color: #e2e8f0;
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.14s ease;
+  }
+
+  .rename-scene-btn:hover {
+    border-color: #22d3ee;
+    background: rgba(34, 211, 238, 0.20);
+  }
+
+  .inline-name-wrap {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .inline-name-wrap.open {
+    display: inline-flex;
+  }
+
+  .inline-name-input {
+    width: 210px;
+    background: #0d1224;
+    color: #ffffff;
+    border: 1px solid #22d3ee;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: inherit;
+    outline: none;
+  }
+
+  .inline-name-ok,
+  .inline-name-cancel {
+    appearance: none;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .inline-name-ok {
+    border: 1px solid #34d399;
+    background: rgba(16, 185, 129, 0.25);
+    color: #d1fae5;
+  }
+
+  .inline-name-cancel {
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(30, 27, 56, 0.9);
+    color: #e2e8f0;
+  }
+
+  .select-scene-btn {
+    appearance: none;
+    border: 1px solid rgba(148, 163, 184, 0.34);
+    background: rgba(15, 23, 42, 0.85);
+    color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+  }
+
+  .select-scene-btn:hover {
+    border-color: #22d3ee;
+    color: #ecfeff;
+    background: rgba(8, 145, 178, 0.28);
+  }
+
+  .scene-row.scene-active .select-scene-btn {
+    display: none;
+  }
+
+  .led-dot-cyan {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #064e3b;
+    display: inline-block;
+  }
+
+  .scene-desc-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 9px 0;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: rgba(9, 13, 28, 0.88);
+    border: 1px solid rgba(34, 211, 238, 0.22);
+  }
+
+  .scene-desc-lbl {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #67e8f9;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .inline-desc-input {
+    flex: 1;
+    min-width: 0;
+    background: #12172c;
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.26);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    font-family: inherit;
+    outline: none;
+  }
+
+  .inline-desc-input:focus {
+    border-color: #22d3ee;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.20);
+  }
+
+  .inline-desc-input::placeholder {
+    color: #94a3b8;
+  }
+
+  .inline-desc-save {
+    appearance: none;
+    border: 1px solid rgba(34, 211, 238, 0.35);
+    background: rgba(14, 30, 52, 0.92);
+    color: #bae6fd;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: all 0.14s ease;
+  }
+
+  .inline-desc-save.dirty {
+    background: linear-gradient(135deg, #0891b2, #2563eb);
+    border-color: #67e8f9;
+    color: #ffffff;
+    box-shadow: 0 0 12px rgba(34, 211, 238, 0.42);
+  }
+
+  /* PREVIEW LED Mute Console */
+  .console-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 2px 2px 8px 2px;
+  }
+
+  .console-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 11px;
+    background: rgba(14, 14, 28, 0.96);
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+  }
+
+  .console-meta-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .console-zone-pill {
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #d97706, #ea580c);
+    color: #ffffff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+  }
+
+  .console-scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+
+  .console-scope-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.6);
+    display: inline-block;
+  }
+
+  .led-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .led-pill-on {
+    background: rgba(16, 185, 129, 0.16);
+    border: 1px solid rgba(16, 185, 129, 0.48);
+    color: #a7f3d0;
+  }
+
+  .led-pill-muted {
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid rgba(239, 68, 68, 0.48);
+    color: #fecaca;
+  }
+
+  .led-pill-still-out {
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px dashed rgba(245, 158, 11, 0.50);
+    color: #fde68a;
+  }
+
+  .led-pill-time {
+    background: rgba(30, 41, 59, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.32);
+    color: #e2e8f0;
+  }
+
+  .console-led {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+
+  .console-led.led-on {
+    background: #10b981;
+    box-shadow: 0 0 9px #10b981;
+  }
+
+  .console-led.led-muted {
+    background: #ef4444;
+    box-shadow: 0 0 9px #ef4444;
+  }
+
+  .console-led.led-still-out {
+    background: #f59e0b;
+    box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
+  }
+
+  .console-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .console-act-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(24, 24, 46, 0.94);
+    color: #f8fafc;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .console-act-btn:hover:not(:disabled) {
+    border-color: #fbbf24;
+    background: rgba(245, 158, 11, 0.20);
+  }
+
+  .console-act-btn:disabled {
+    opacity: 0.40;
+    cursor: not-allowed;
+  }
+
+  .console-empty {
+    padding: 20px;
+    text-align: center;
+    border-radius: 10px;
+    background: rgba(12, 13, 26, 0.80);
+    border: 1px dashed rgba(245, 158, 11, 0.35);
+    color: #d4cef2;
+    font-size: 12.5px;
+  }
+
+  .console-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 9px;
+    padding: 9px;
+    border-radius: 11px;
+    background: rgba(10, 10, 22, 0.76);
+    border: 1px solid rgba(245, 158, 11, 0.22);
+  }
+
+  .console-card {
+    width: 176px;
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    background: #121526;
+    border: 1.5px solid rgba(16, 185, 129, 0.55);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.40);
+    transition: transform 0.12s ease, opacity 0.14s ease, border-color 0.14s ease;
+  }
+
+  .console-card:hover {
+    transform: translateY(-1px);
+  }
+
+  .console-card.cc-muted {
+    border: 1.5px dashed #ef4444;
+    background: #1c1116;
+    opacity: 0.65;
+  }
+
+  .console-card.cc-stills-out {
+    border: 1.5px dashed rgba(245, 158, 11, 0.65);
+    background: #1d170f;
+    opacity: 0.78;
+  }
+
+  .console-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 5px;
+    padding: 5px 7px;
+    background: rgba(8, 10, 20, 0.85);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .cc-head-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .cc-slot-badge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: rgba(16, 185, 129, 0.20);
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+  }
+
+  .console-card.cc-muted .cc-slot-badge {
+    background: rgba(239, 68, 68, 0.22);
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.50);
+  }
+
+  .console-card.cc-stills-out .cc-slot-badge {
+    background: rgba(245, 158, 11, 0.20);
+    color: #fde68a;
+    border-color: rgba(245, 158, 11, 0.48);
+  }
+
+  .cc-sort-num {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #94a3b8;
+  }
+
+  .cc-thumb-box {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #090a14;
+    overflow: hidden;
+  }
+
+  .cc-thumb-box img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .console-card.cc-muted .cc-thumb-box img,
+  .console-card.cc-muted .thumb-fallback {
+    filter: grayscale(88%) brightness(0.42);
+  }
+
+  .console-card.cc-stills-out .cc-thumb-box img,
+  .console-card.cc-stills-out .thumb-fallback {
+    filter: saturate(0.5) brightness(0.68);
+  }
+
+  .cc-type {
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 9px;
+    font-weight: 800;
+    color: #ffffff;
+    background: rgba(8, 145, 178, 0.90);
+    border: 1px solid #67e8f9;
+  }
+
+  .console-card.tile-still .cc-type {
+    background: rgba(217, 119, 6, 0.92);
+    border-color: #fde68a;
+  }
+
+  .cc-dur {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #f8fafc;
+    background: rgba(10, 10, 22, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+  }
+
+  .cc-muted-overlay,
+  .cc-limit-overlay {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 800;
+    white-space: nowrap;
+    color: #ffffff;
+  }
+
+  .cc-muted-overlay {
+    background: rgba(153, 27, 27, 0.92);
+    border: 1px solid #fca5a5;
+  }
+
+  .cc-limit-overlay {
+    background: rgba(146, 64, 14, 0.92);
+    border: 1px solid #fde68a;
+  }
+
+  .cc-name {
+    padding: 5px 7px 3px 7px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #f8fafc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .console-controls {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 7px 7px 7px;
+  }
+
+  .console-mute-btn {
+    flex: 1;
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .console-mute-btn.is-on {
+    background: rgba(6, 78, 59, 0.65);
+    border: 1px solid rgba(16, 185, 129, 0.72);
+    color: #d1fae5;
+  }
+
+  .console-mute-btn.is-on:hover {
+    background: rgba(6, 95, 70, 0.85);
+  }
+
+  .console-mute-btn.is-muted {
+    background: rgba(153, 27, 27, 0.86);
+    border: 1px solid #fca5a5;
+    color: #ffffff;
+  }
+
+  .console-mute-btn.is-muted:hover {
+    background: rgba(185, 28, 28, 0.95);
+  }
+
+  .console-solo-btn {
+    appearance: none;
+    width: 28px;
+    height: 27px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.38);
+    background: rgba(30, 41, 59, 0.90);
+    color: #e2e8f0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 800;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.14s ease;
+  }
+
+  .console-solo-btn:hover {
+    border-color: #f59e0b;
+    color: #fef3c7;
+  }
+
+  .console-solo-btn.solo-active {
+    background: #d97706;
+    border-color: #fde68a;
+    color: #ffffff;
+    box-shadow: 0 0 10px rgba(245, 158, 11, 0.55);
+  }
+
   @media (max-width: 680px) {
     .drawer-grid {
       grid-template-columns: 1fr 1fr;
@@ -825,7 +1434,7 @@
         btn.textContent = muteSyncTimer !== null ? "⏳ Auto-opslaan…" : "💾 Nu Opslaan ●";
       } else {
         btn.classList.remove("dirty");
-        btn.textContent = "✓ Volgorde Opgeslagen";
+        btn.textContent = "✓ Gesynct met PREVIEW";
       }
     }
   }
@@ -916,7 +1525,7 @@
     });
   }
 
-  // Auto-save: every drop / mute is committed to the DB shortly after, so Preview always follows the sorter.
+  // Auto-save: every drop is committed to the DB shortly after, so Preview always follows the sorter.
   function scheduleAutoSave(delayMs) {
     clearMuteTimer();
     muteSyncTimer = setTimeout(function() {
@@ -930,10 +1539,6 @@
     updatePendingUI();
   }
 
-  function scheduleMuteSync() {
-    scheduleAutoSave(350);
-  }
-
   function setActiveSceneUI(sceneName) {
     Array.from(root.querySelectorAll(".scene-row")).forEach(r => {
       const isAct = Boolean(sceneName) && (r.dataset.sceneName || "") === sceneName;
@@ -944,6 +1549,18 @@
   function sceneNameOf(el) {
     const row = el && el.closest ? el.closest(".scene-row") : null;
     return row ? (row.dataset.sceneName || "") : "";
+  }
+
+  function selectSceneByName(nm) {
+    if (!nm || currentArgs.mode === "scene_clips") return;
+    if (nm === activeSceneName) return;
+    activeSceneName = nm;
+    setActiveSceneUI(activeSceneName);
+    if (snapshotOrder() !== beforeSnap) {
+      commitLayout();
+    } else {
+      setValue({ action: "select_scene", active_scene_name: nm });
+    }
   }
 
   function sortVideosFirstLocally() {
@@ -1082,17 +1699,7 @@
         scheduleAutoSave(600);
       }
     } else if (drag.kind === "scene" && drag.el && drag.el.dataset.sceneName && currentArgs.mode !== "scene_clips") {
-      // Plain click on a scene header (no drag) -> make it the active scene for the Preview Module.
-      const nm = drag.el.dataset.sceneName;
-      if (nm !== activeSceneName) {
-        activeSceneName = nm;
-        setActiveSceneUI(activeSceneName);
-        if (snapshotOrder() !== beforeSnap) {
-          commitLayout();
-        } else {
-          setValue({ action: "select_scene", active_scene_name: nm });
-        }
-      }
+      selectSceneByName(drag.el.dataset.sceneName);
     }
   }
 
@@ -1160,7 +1767,7 @@
     muteBtn.type = "button";
     muteBtn.className = "clip-mute-btn";
     function paintMute(m) {
-      muteBtn.textContent = m ? "🔇 Mute" : "🔊 Aan";
+      muteBtn.innerHTML = '<span class="led-dot"></span><span>' + (m ? "MUTE" : "AAN") + "</span>";
       muteBtn.title = m
         ? "Gemute: wordt NIET afgespeeld in de preview. Klik om weer aan te zetten."
         : "Actief in preview. Klik om deze clip te muten (overslaan).";
@@ -1175,6 +1782,7 @@
     muteBtn.addEventListener("click", function(e) {
       e.preventDefault();
       e.stopPropagation();
+      const orderClean = snapshotOrder() === beforeSnap;
       const nextMuted = tile.dataset.muted !== "1";
       tile.dataset.muted = nextMuted ? "1" : "0";
       tile.classList.toggle("tile-muted", nextMuted);
@@ -1183,7 +1791,19 @@
       if (touched) activeSceneName = touched;
       setActiveSceneUI(activeSceneName);
       renumberDOM();
-      scheduleAutoSave(350);
+      if (orderClean && currentArgs.mode !== "scene_clips") {
+        clearMuteTimer();
+        beforeSnap = snapshotOrder();
+        updatePendingUI();
+        setValue({
+          action: "toggle_clip_mute",
+          file_id: clip.file_id,
+          muted: nextMuted,
+          active_scene_name: activeSceneName
+        });
+      } else {
+        commitLayout();
+      }
     });
 
     foot.appendChild(nm);
@@ -1246,19 +1866,145 @@
     title.textContent = isUnassigned ? "📦 Niet ingedeeld" : sc.name;
     left.appendChild(title);
 
-    if (!isUnassigned && sc.notes && String(sc.notes).trim()) {
-      const np = document.createElement("span");
-      np.className = "scene-notes-pill";
-      const cleanNote = String(sc.notes).trim();
-      np.textContent = "📝 " + (cleanNote.length > 56 ? cleanNote.slice(0, 56) + "…" : cleanNote);
-      np.title = cleanNote;
-      left.appendChild(np);
+    // Inline name editor references (initialized for non-unassigned scenes)
+    let renameBtn = null;
+    let inlineNameWrap = null;
+    let inlineNameInput = null;
+    let inlineDescInput = null;
+    let inpName = null;
+    let inpCol = null;
+    let inpEng = null;
+    let inpTags = null;
+    let taNotes = null;
+
+    function sendSceneMeta(overrideName, overrideNotes) {
+      const chosenName = ((overrideName !== undefined ? overrideName : (inpName ? inpName.value : sc.name)) || "").trim() || sc.name;
+      const chosenNotes = (overrideNotes !== undefined ? overrideNotes : (taNotes ? taNotes.value : (sc.notes || ""))).trim();
+      setValue({
+        action: "save_scene_meta",
+        scene_id: sc.scene_id,
+        name: chosenName,
+        color: (inpCol && inpCol.value) || sc.color || "#8b5cf6",
+        mood_tags: ((inpTags && inpTags.value) || "").trim(),
+        target_energy: Number((inpEng && inpEng.value) || sc.target_energy || 5),
+        notes: chosenNotes
+      });
     }
 
-    if (!isUnassigned) {
+    if (!isUnassigned && currentArgs.mode !== "scene_clips") {
+      renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.className = "rename-scene-btn";
+      renameBtn.textContent = "✏️";
+      renameBtn.title = "Scène-naam direct wijzigen";
+      renameBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+      left.appendChild(renameBtn);
+
+      inlineNameWrap = document.createElement("span");
+      inlineNameWrap.className = "inline-name-wrap";
+      inlineNameWrap.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+
+      inlineNameInput = document.createElement("input");
+      inlineNameInput.type = "text";
+      inlineNameInput.className = "inline-name-input";
+      inlineNameInput.value = sc.name || "";
+      inlineNameInput.placeholder = "Scène-naam...";
+
+      const okNameBtn = document.createElement("button");
+      okNameBtn.type = "button";
+      okNameBtn.className = "inline-name-ok";
+      okNameBtn.textContent = "✓";
+      okNameBtn.title = "Naam opslaan";
+
+      const cancelNameBtn = document.createElement("button");
+      cancelNameBtn.type = "button";
+      cancelNameBtn.className = "inline-name-cancel";
+      cancelNameBtn.textContent = "✕";
+      cancelNameBtn.title = "Annuleren";
+
+      inlineNameWrap.appendChild(inlineNameInput);
+      inlineNameWrap.appendChild(okNameBtn);
+      inlineNameWrap.appendChild(cancelNameBtn);
+      left.appendChild(inlineNameWrap);
+
+      function openInlineRename() {
+        inlineNameInput.value = sc.name || "";
+        title.style.display = "none";
+        renameBtn.style.display = "none";
+        inlineNameWrap.classList.add("open");
+        setTimeout(function() {
+          inlineNameInput.focus();
+          inlineNameInput.select();
+        }, 15);
+      }
+
+      function closeInlineRename() {
+        inlineNameWrap.classList.remove("open");
+        title.style.display = "";
+        renameBtn.style.display = "";
+      }
+
+      function commitInlineRename() {
+        const clean = (inlineNameInput.value || "").trim();
+        if (!clean || clean === sc.name) {
+          closeInlineRename();
+          return;
+        }
+        if (inpName) inpName.value = clean;
+        okNameBtn.textContent = "⏳";
+        sendSceneMeta(clean, inlineDescInput ? inlineDescInput.value : undefined);
+      }
+
+      renameBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        openInlineRename();
+      });
+      title.addEventListener("dblclick", function(e) {
+        e.stopPropagation();
+        openInlineRename();
+      });
+      okNameBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        commitInlineRename();
+      });
+      cancelNameBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        closeInlineRename();
+      });
+      inlineNameInput.addEventListener("keydown", function(e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commitInlineRename();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          closeInlineRename();
+        }
+      });
+
+      if (sc.mood_tags && String(sc.mood_tags).trim()) {
+        const tp = document.createElement("span");
+        tp.className = "scene-notes-pill";
+        const cleanTags = String(sc.mood_tags).trim();
+        tp.textContent = "🏷️ " + (cleanTags.length > 36 ? cleanTags.slice(0, 36) + "…" : cleanTags);
+        tp.title = cleanTags;
+        left.appendChild(tp);
+      }
+
+      const selBtn = document.createElement("button");
+      selBtn.type = "button";
+      selBtn.className = "select-scene-btn";
+      selBtn.textContent = "○ Selecteer voor Preview";
+      selBtn.title = "Maak dit de actieve scène in PREVIEW";
+      selBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+      selBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        selectSceneByName(sc.name);
+      });
+      left.appendChild(selBtn);
+
       const ab = document.createElement("span");
       ab.className = "active-scene-badge";
-      ab.textContent = "✨ ACTIEF IN PREVIEW";
+      ab.innerHTML = '<span class="led-dot-cyan"></span><span>● ACTIEF IN PREVIEW</span>';
       left.appendChild(ab);
     }
 
@@ -1277,7 +2023,7 @@
     if (!isUnassigned && currentArgs.mode !== "scene_clips") {
       head.addEventListener("pointerdown", function(e) {
         if (e.button !== 0) return;
-        if (e.target && e.target.closest && e.target.closest("button, input, textarea, select, .desc-icon-btn, .scene-desc-drawer")) {
+        if (e.target && e.target.closest && e.target.closest("button, input, textarea, select, .desc-icon-btn, .scene-desc-drawer, .inline-name-wrap, .select-scene-btn, .rename-scene-btn")) {
           return;
         }
         e.preventDefault();
@@ -1294,6 +2040,57 @@
     }
 
     row.appendChild(head);
+
+    // Direct inline scene description bar in SORT (before clips)
+    let descSaveBtn = null;
+    if (!isUnassigned && currentArgs.mode !== "scene_clips") {
+      const savedNotes = String(sc.notes || "");
+      const descBar = document.createElement("div");
+      descBar.className = "scene-desc-bar";
+      descBar.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+
+      const descLbl = document.createElement("span");
+      descLbl.className = "scene-desc-lbl";
+      descLbl.textContent = "📝 Scène-tekst";
+      descBar.appendChild(descLbl);
+
+      inlineDescInput = document.createElement("input");
+      inlineDescInput.type = "text";
+      inlineDescInput.className = "inline-desc-input";
+      inlineDescInput.value = savedNotes;
+      inlineDescInput.placeholder = "Beschrijf deze scène voor montage & AI-regie (Enter om op te slaan)...";
+      descBar.appendChild(inlineDescInput);
+
+      descSaveBtn = document.createElement("button");
+      descSaveBtn.type = "button";
+      descSaveBtn.className = "inline-desc-save";
+      descSaveBtn.textContent = "💾 Opslaan";
+      descBar.appendChild(descSaveBtn);
+
+      inlineDescInput.addEventListener("input", function() {
+        const isDirty = inlineDescInput.value !== savedNotes;
+        descSaveBtn.classList.toggle("dirty", isDirty);
+        if (taNotes) taNotes.value = inlineDescInput.value;
+      });
+
+      function saveInlineDesc() {
+        descSaveBtn.textContent = "⏳ Opslaan...";
+        sendSceneMeta(undefined, inlineDescInput.value);
+      }
+
+      inlineDescInput.addEventListener("keydown", function(e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          saveInlineDesc();
+        }
+      });
+      descSaveBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        saveInlineDesc();
+      });
+
+      row.appendChild(descBar);
+    }
 
     const body = document.createElement("div");
     body.className = "scene-body";
@@ -1320,12 +2117,12 @@
       descBtn.type = "button";
       descBtn.className = "desc-icon-btn" + (hasDesc ? " has-desc" : "");
       descBtn.title = hasDesc
-        ? ("Scène-beschrijving bekijken/bewerken: " + (sc.notes || sc.mood_tags))
-        : "Scène-beschrijving & AI-tags toevoegen";
+        ? ("Scène-details & sfeer bekijken/bewerken: " + (sc.notes || sc.mood_tags))
+        : "Uitgebreide scène-details, kleur & sfeer-tags bewerken";
       descBtn.innerHTML =
         '<span class="desc-dot"></span>' +
         '<span class="desc-icon-emoji">📝</span>' +
-        '<span class="desc-icon-lbl">Tekst</span>';
+        '<span class="desc-icon-lbl">Details</span>';
       descBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
       rail.appendChild(descBtn);
       body.appendChild(rail);
@@ -1347,7 +2144,7 @@
       fName.className = "drawer-field";
       const lName = document.createElement("label");
       lName.textContent = "Scène-naam";
-      const inpName = document.createElement("input");
+      inpName = document.createElement("input");
       inpName.type = "text";
       inpName.className = "drawer-input";
       inpName.value = sc.name || "";
@@ -1359,7 +2156,7 @@
       fCol.className = "drawer-field";
       const lCol = document.createElement("label");
       lCol.textContent = "Kleur";
-      const inpCol = document.createElement("input");
+      inpCol = document.createElement("input");
       inpCol.type = "color";
       inpCol.className = "drawer-color";
       inpCol.value = sc.color || "#8b5cf6";
@@ -1373,7 +2170,7 @@
       lEng.textContent = "Doel-energie (1–10)";
       const rWrap = document.createElement("div");
       rWrap.className = "drawer-range-wrap";
-      const inpEng = document.createElement("input");
+      inpEng = document.createElement("input");
       inpEng.type = "range";
       inpEng.min = "1";
       inpEng.max = "10";
@@ -1392,7 +2189,7 @@
       fTags.className = "drawer-field";
       const lTags = document.createElement("label");
       lTags.textContent = "Sfeer / Mood-tags";
-      const inpTags = document.createElement("input");
+      inpTags = document.createElement("input");
       inpTags.type = "text";
       inpTags.className = "drawer-input";
       inpTags.placeholder = "mistig, neon, dromerig...";
@@ -1407,10 +2204,15 @@
       fNotes.className = "drawer-field";
       const lNotes = document.createElement("label");
       lNotes.textContent = "AI Scène-Beschrijving (voor montage-regie & DaVinci Resolve)";
-      const taNotes = document.createElement("textarea");
+      taNotes = document.createElement("textarea");
       taNotes.className = "drawer-textarea";
       taNotes.placeholder = "Beschrijf personages, visuele sfeer, camera-stijl en emotionele rol van deze scène...";
       taNotes.value = sc.notes || "";
+      taNotes.addEventListener("input", function() {
+        if (inlineDescInput) {
+          inlineDescInput.value = taNotes.value;
+        }
+      });
       fNotes.appendChild(lNotes);
       fNotes.appendChild(taNotes);
       drawer.appendChild(fNotes);
@@ -1437,15 +2239,7 @@
       savBtn.addEventListener("click", function(e) {
         e.stopPropagation();
         savBtn.textContent = "⏳ Opslaan...";
-        setValue({
-          action: "save_scene_meta",
-          scene_id: sc.scene_id,
-          name: (inpName.value || "").trim() || sc.name,
-          color: inpCol.value || sc.color || "#8b5cf6",
-          mood_tags: (inpTags.value || "").trim(),
-          target_energy: Number(inpEng.value || 5),
-          notes: (taNotes.value || "").trim()
-        });
+        sendSceneMeta();
       });
 
       dActs.appendChild(clsBtn);
@@ -1477,7 +2271,7 @@
 
   function renderBoard(args) {
     // A Streamlit re-render while an auto-save is pending: flush the local order first so it is never lost.
-    if (muteSyncTimer !== null && root.childElementCount > 0 && snapshotOrder() !== beforeSnap) {
+    if (muteSyncTimer !== null && currentArgs.mode !== "preview_console" && root.childElementCount > 0 && snapshotOrder() !== beforeSnap) {
       commitLayout();
       return;
     }
@@ -1494,9 +2288,10 @@
     const leg = document.createElement("div");
     leg.className = "legend-row";
     leg.innerHTML =
-      '<span class="legend-video">🎬 VIDEO (cyaan — eerst)</span>' +
-      '<span class="legend-still">📷 STILL / FOTO (goud — daarna)</span>' +
-      '<span class="legend-muted">🔇 GEMUTE (uit preview)</span>';
+      '<span class="sort-zone-pill">SORT</span>' +
+      '<span class="legend-video">● VIDEO</span>' +
+      '<span class="legend-still">◌ STILL</span>' +
+      '<span class="legend-muted">● MUTE</span>';
     top.appendChild(leg);
 
     const acts = document.createElement("div");
@@ -1519,7 +2314,7 @@
     const svBtn = document.createElement("button");
     svBtn.type = "button";
     svBtn.className = "tool-btn btn-save";
-    svBtn.textContent = "✓ Volgorde Opgeslagen";
+    svBtn.textContent = "✓ Gesynct met PREVIEW";
     svBtn.addEventListener("click", commitLayout);
     acts.appendChild(svBtn);
 
@@ -1551,10 +2346,295 @@
     setTimeout(sendHeight, 90);
   }
 
+  function renderPreviewConsole(args) {
+    clearMuteTimer();
+    cleanupDrag();
+    currentArgs = args || {};
+    root.innerHTML = "";
+
+    const clips = Array.isArray(currentArgs.clips) ? currentArgs.clips : [];
+    const wrap = document.createElement("div");
+    wrap.className = "console-wrap";
+
+    const activeCount = clips.filter(c => Boolean(c.included_in_render)).length;
+    const mutedCount = clips.filter(c => Boolean(c.preview_muted)).length;
+    const stillsOutCount = clips.filter(c => !c.preview_muted && !c.included_in_render).length;
+    const activeUnmutedCount = clips.filter(c => !c.preview_muted).length;
+    const totalEffSec = clips
+      .filter(c => Boolean(c.included_in_render))
+      .reduce((acc, c) => acc + Number(c.effective_sec || c.duration_sec || 0), 0);
+
+    const top = document.createElement("div");
+    top.className = "console-topbar";
+
+    const metaGroup = document.createElement("div");
+    metaGroup.className = "console-meta-group";
+
+    const zPill = document.createElement("span");
+    zPill.className = "console-zone-pill";
+    zPill.textContent = "PREVIEW MUTE CONSOLE";
+    metaGroup.appendChild(zPill);
+
+    const scPill = document.createElement("span");
+    scPill.className = "console-scope-pill";
+    const scDot = document.createElement("span");
+    scDot.className = "console-scope-dot";
+    scDot.style.background = currentArgs.scope_color || "#f59e0b";
+    const scTxt = document.createElement("span");
+    scTxt.textContent = currentArgs.scope_title || "Actieve selectie";
+    scPill.appendChild(scDot);
+    scPill.appendChild(scTxt);
+    metaGroup.appendChild(scPill);
+
+    const onPill = document.createElement("span");
+    onPill.className = "led-pill led-pill-on";
+    onPill.innerHTML = '<span class="console-led led-on"></span><span>' + activeCount + " ACTIEF</span>";
+    metaGroup.appendChild(onPill);
+
+    const mutPill = document.createElement("span");
+    mutPill.className = "led-pill led-pill-muted";
+    mutPill.innerHTML = '<span class="console-led led-muted"></span><span>' + mutedCount + " GEMUTE</span>";
+    metaGroup.appendChild(mutPill);
+
+    if (stillsOutCount > 0) {
+      const stPill = document.createElement("span");
+      stPill.className = "led-pill led-pill-still-out";
+      stPill.innerHTML = '<span class="console-led led-still-out"></span><span>' + stillsOutCount + " STILL UIT</span>";
+      metaGroup.appendChild(stPill);
+    }
+
+    const tmPill = document.createElement("span");
+    tmPill.className = "led-pill led-pill-time";
+    tmPill.textContent = "⏱ ~" + totalEffSec.toFixed(1) + "s";
+    metaGroup.appendChild(tmPill);
+
+    top.appendChild(metaGroup);
+
+    const acts = document.createElement("div");
+    acts.className = "console-actions";
+
+    const allIds = clips.map(c => c.file_id);
+    const vidIds = clips.filter(c => c.media_type !== "image").map(c => c.file_id);
+    const stillIds = clips.filter(c => c.media_type === "image").map(c => c.file_id);
+
+    const btnAllOn = document.createElement("button");
+    btnAllOn.type = "button";
+    btnAllOn.className = "console-act-btn act-on";
+    btnAllOn.innerHTML = '<span class="console-led led-on"></span><span>Alles Aan</span>';
+    btnAllOn.disabled = (clips.length === 0 || mutedCount === 0);
+    btnAllOn.addEventListener("click", function() {
+      setValue({ action: "preview_mute_batch", mute_ids: [], unmute_ids: allIds });
+    });
+    acts.appendChild(btnAllOn);
+
+    const btnAllMute = document.createElement("button");
+    btnAllMute.type = "button";
+    btnAllMute.className = "console-act-btn act-mute";
+    btnAllMute.innerHTML = '<span class="console-led led-muted"></span><span>Alles Mute</span>';
+    btnAllMute.disabled = (clips.length === 0 || mutedCount === clips.length);
+    btnAllMute.addEventListener("click", function() {
+      setValue({ action: "preview_mute_batch", mute_ids: allIds, unmute_ids: [] });
+    });
+    acts.appendChild(btnAllMute);
+
+    const btnVidOnly = document.createElement("button");
+    btnVidOnly.type = "button";
+    btnVidOnly.className = "console-act-btn act-vid";
+    btnVidOnly.textContent = "🎬 Alleen Video's";
+    btnVidOnly.disabled = (clips.length === 0 || stillIds.length === 0);
+    btnVidOnly.addEventListener("click", function() {
+      setValue({ action: "preview_mute_batch", mute_ids: stillIds, unmute_ids: vidIds });
+    });
+    acts.appendChild(btnVidOnly);
+
+    const btnInvert = document.createElement("button");
+    btnInvert.type = "button";
+    btnInvert.className = "console-act-btn act-inv";
+    btnInvert.textContent = "⇄ Inverteer";
+    btnInvert.disabled = (clips.length === 0);
+    btnInvert.addEventListener("click", function() {
+      const toMute = clips.filter(c => !c.preview_muted).map(c => c.file_id);
+      const toUnmute = clips.filter(c => Boolean(c.preview_muted)).map(c => c.file_id);
+      setValue({ action: "preview_mute_batch", mute_ids: toMute, unmute_ids: toUnmute });
+    });
+    acts.appendChild(btnInvert);
+
+    top.appendChild(acts);
+    wrap.appendChild(top);
+
+    if (clips.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "console-empty";
+      empty.textContent = "Geen clips in deze scène — sleep clips in 01 · SORT hierboven naar deze scène.";
+      wrap.appendChild(empty);
+    } else {
+      const grid = document.createElement("div");
+      grid.className = "console-grid";
+
+      clips.forEach(function(clip, idx) {
+        const isStill = clip.media_type === "image";
+        const isMuted = Boolean(clip.preview_muted);
+        const isIncluded = Boolean(clip.included_in_render);
+        const reason = clip.excluded_reason || (isMuted ? "muted" : (isIncluded ? "" : "stills_limit"));
+
+        const card = document.createElement("div");
+        card.className =
+          "console-card " +
+          (isStill ? "tile-still " : "tile-video ") +
+          (isMuted ? "cc-muted" : (isIncluded ? "cc-active" : "cc-stills-out"));
+        card.dataset.fileId = clip.file_id;
+        card.title = (clip.scene_label || "Geen scène") + " • " + (clip.filename || clip.file_id);
+
+        // Top LED & slot strip
+        const cHead = document.createElement("div");
+        cHead.className = "console-card-head";
+
+        const hLeft = document.createElement("div");
+        hLeft.className = "cc-head-left";
+        const topLed = document.createElement("span");
+        topLed.className = "console-led " + (isMuted ? "led-muted" : (isIncluded ? "led-on" : "led-still-out"));
+        hLeft.appendChild(topLed);
+
+        const slotBadge = document.createElement("span");
+        slotBadge.className = "cc-slot-badge";
+        if (isIncluded && clip.render_slot) {
+          slotBadge.textContent = "▶ #" + clip.render_slot;
+        } else if (reason === "muted") {
+          slotBadge.textContent = "SKIP";
+        } else {
+          slotBadge.textContent = "STILL UIT";
+        }
+        hLeft.appendChild(slotBadge);
+        cHead.appendChild(hLeft);
+
+        const sortNum = document.createElement("span");
+        sortNum.className = "cc-sort-num";
+        sortNum.textContent = "SORT #" + (clip.sort_index || (idx + 1));
+        cHead.appendChild(sortNum);
+
+        card.appendChild(cHead);
+
+        // Thumbnail
+        const tBox = document.createElement("div");
+        tBox.className = "cc-thumb-box";
+        if (clip.thumb) {
+          const img = document.createElement("img");
+          img.src = clip.thumb;
+          img.alt = clip.filename || "";
+          img.draggable = false;
+          img.onload = sendHeight;
+          tBox.appendChild(img);
+        } else {
+          const fb = document.createElement("div");
+          fb.className = "thumb-fallback";
+          fb.style.background = isStill
+            ? "linear-gradient(135deg, #78350f, #0f172a)"
+            : "linear-gradient(135deg, #0e7490, #0f172a)";
+          fb.textContent = isStill ? "📷" : "🎬";
+          tBox.appendChild(fb);
+        }
+
+        const cTyp = document.createElement("span");
+        cTyp.className = "cc-type";
+        cTyp.textContent = isStill ? "📷 STILL" : "🎬 VIDEO";
+        tBox.appendChild(cTyp);
+
+        const cDur = document.createElement("span");
+        cDur.className = "cc-dur";
+        cDur.textContent = Number(clip.effective_sec || clip.duration_sec || 0).toFixed(1) + "s";
+        tBox.appendChild(cDur);
+
+        if (isMuted) {
+          const ov = document.createElement("span");
+          ov.className = "cc-muted-overlay";
+          ov.textContent = "🔇 GEMUTE · SKIP";
+          tBox.appendChild(ov);
+        } else if (!isIncluded) {
+          const ov = document.createElement("span");
+          ov.className = "cc-limit-overlay";
+          ov.textContent = "📷 STILLS-LIMIET";
+          tBox.appendChild(ov);
+        }
+
+        card.appendChild(tBox);
+
+        // Filename
+        const cName = document.createElement("div");
+        cName.className = "cc-name";
+        cName.textContent = clip.filename || clip.file_id;
+        card.appendChild(cName);
+
+        // Hardware Mute LED + Solo controls
+        const ctrls = document.createElement("div");
+        ctrls.className = "console-controls";
+
+        const mBtn = document.createElement("button");
+        mBtn.type = "button";
+        mBtn.className = "console-mute-btn " + (isMuted ? "is-muted" : "is-on");
+        mBtn.innerHTML =
+          '<span class="console-led ' + (isMuted ? "led-muted" : "led-on") + '"></span>' +
+          '<span>' + (isMuted ? "GEMUTE" : "AAN") + "</span>";
+        mBtn.title = isMuted
+          ? "Gemute (overgeslagen zonder lege ruimte). Klik om weer aan te zetten."
+          : "Actief in preview-render. Klik om te muten.";
+        mBtn.addEventListener("click", function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          const nextM = !isMuted;
+          card.classList.toggle("cc-muted", nextM);
+          card.classList.toggle("cc-active", !nextM);
+          mBtn.className = "console-mute-btn " + (nextM ? "is-muted" : "is-on");
+          mBtn.innerHTML =
+            '<span class="console-led ' + (nextM ? "led-muted" : "led-on") + '"></span>' +
+            '<span>' + (nextM ? "GEMUTE" : "AAN") + "</span>";
+          setValue({
+            action: "preview_mute_toggle",
+            file_id: clip.file_id,
+            muted: nextM
+          });
+        });
+
+        const sBtn = document.createElement("button");
+        sBtn.type = "button";
+        const isSolo = !isMuted && activeUnmutedCount === 1;
+        sBtn.className = "console-solo-btn" + (isSolo ? " solo-active" : "");
+        sBtn.textContent = "S";
+        sBtn.title = isSolo
+          ? "Solo opheffen (alle clips in bereik aanzetten)"
+          : "Solo: speel alleen deze clip in de preview";
+        sBtn.addEventListener("click", function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          setValue({
+            action: "preview_solo_clip",
+            file_id: clip.file_id
+          });
+        });
+
+        ctrls.appendChild(mBtn);
+        ctrls.appendChild(sBtn);
+        card.appendChild(ctrls);
+
+        grid.appendChild(card);
+      });
+
+      wrap.appendChild(grid);
+    }
+
+    root.appendChild(wrap);
+    requestAnimationFrame(sendHeight);
+    setTimeout(sendHeight, 80);
+  }
+
   window.addEventListener("message", function(event) {
     const data = event.data;
     if (!data || data.type !== "streamlit:render") return;
-    renderBoard(data.args || {});
+    const args = data.args || {};
+    if (args.mode === "preview_console") {
+      renderPreviewConsole(args);
+    } else {
+      renderBoard(args);
+    }
   });
 
   if (typeof ResizeObserver !== "undefined") {

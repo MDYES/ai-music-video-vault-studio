@@ -531,6 +531,269 @@ button[kind="primary"]:hover {
     background: rgba(245, 158, 11, 0.15);
     color: #fef3c7 !important;
 }
+
+/* Pro NLE Scène-Studio: Pipeline Header, SORT vs PREVIEW Bridge & Broadcast Monitor */
+.studio-pipeline-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+    background: rgba(13, 14, 28, 0.94);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+.sp-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    font-size: 0.80rem;
+    font-weight: 600;
+}
+
+.sp-step-sort {
+    background: rgba(139, 92, 246, 0.14);
+    border: 1px solid rgba(139, 92, 246, 0.48);
+    color: #ede9fe !important;
+}
+
+.sp-step-preview {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.50);
+    color: #fef3c7 !important;
+}
+
+.sp-code {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 2px 7px;
+    border-radius: 5px;
+    color: #ffffff !important;
+}
+
+.sp-code-sort {
+    background: #7c3aed;
+}
+
+.sp-code-preview {
+    background: #d97706;
+}
+
+.sp-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.74rem;
+    color: #67e8f9 !important;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(34, 211, 238, 0.36);
+}
+
+.sp-led-cyan {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #22d3ee;
+    box-shadow: 0 0 8px #22d3ee;
+    display: inline-block;
+}
+
+.zone-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 14px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.zone-header-sort {
+    border-left: 4px solid #8b5cf6;
+    background: linear-gradient(90deg, rgba(139, 92, 246, 0.18), rgba(20, 18, 38, 0.85));
+}
+
+.zone-header-preview {
+    border-left: 4px solid #f59e0b;
+    background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(22, 16, 32, 0.88));
+}
+
+.zone-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+
+.zone-code-badge {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    padding: 5px 10px;
+    border-radius: 7px;
+    color: #ffffff !important;
+    white-space: nowrap;
+}
+
+.zone-code-sort {
+    background: linear-gradient(135deg, #7c3aed, #0891b2);
+    box-shadow: 0 2px 10px rgba(124, 58, 237, 0.36);
+}
+
+.zone-code-preview {
+    background: linear-gradient(135deg, #d97706, #ea580c);
+    box-shadow: 0 2px 10px rgba(217, 119, 6, 0.36);
+}
+
+.zone-title {
+    font-size: 1.02rem;
+    font-weight: 700;
+    color: #ffffff !important;
+    letter-spacing: -0.01em;
+}
+
+.zone-sub {
+    font-size: 0.80rem;
+    color: #d4cef2 !important;
+    margin-top: 2px;
+}
+
+.zone-right-pill {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.73rem;
+    font-weight: 700;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: rgba(10, 9, 20, 0.75);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #f8f6ff !important;
+    white-space: nowrap;
+}
+
+.sort-preview-bridge {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 14px 4px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    background: linear-gradient(90deg, rgba(139, 92, 246, 0.12), rgba(34, 211, 238, 0.14), rgba(245, 158, 11, 0.14));
+    border: 1px solid rgba(34, 211, 238, 0.32);
+}
+
+.bridge-line {
+    flex: 1;
+    height: 1px;
+    background: linear-gradient(90deg, rgba(139, 92, 246, 0.6), rgba(34, 211, 238, 0.8), rgba(245, 158, 11, 0.6));
+}
+
+.bridge-pill {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.73rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #ecfeff !important;
+    background: rgba(11, 14, 28, 0.92);
+    border: 1px solid rgba(34, 211, 238, 0.48);
+    padding: 4px 12px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
+
+.preview-settings-label {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    color: #fbbf24 !important;
+    padding: 5px 10px;
+    margin: 10px 0 8px 0;
+    border-left: 3px solid #f59e0b;
+    background: rgba(245, 158, 11, 0.10);
+    border-radius: 0 6px 6px 0;
+}
+
+.monitor-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    margin: 10px 0 6px 0;
+    border-radius: 9px 9px 0 0;
+    background: #0c0e1c;
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    border-bottom: none;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.75rem;
+}
+
+.monitor-status-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: #6ee7b7 !important;
+    font-weight: 700;
+}
+
+.monitor-led-live {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #10b981;
+    box-shadow: 0 0 9px #10b981;
+    display: inline-block;
+}
+
+.monitor-led-standby {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #f59e0b;
+    box-shadow: 0 0 9px #f59e0b;
+    display: inline-block;
+}
+
+.monitor-standby {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 8px;
+    padding: 28px 20px;
+    margin-top: 8px;
+    border-radius: 10px;
+    background: radial-gradient(circle at center, rgba(245, 158, 11, 0.08) 0%, rgba(9, 10, 20, 0.96) 72%);
+    border: 1px dashed rgba(245, 158, 11, 0.45);
+}
+
+.monitor-standby-title {
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: #fef3c7 !important;
+}
+
+.monitor-standby-meta {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.78rem;
+    color: #d4cef2 !important;
+}
 </style>
 """
 
@@ -555,6 +818,76 @@ def render_category_header(category: str, icon: str, title: str, subtitle: str =
         f"</div>"
         f"<span class='cat-pill' style='background:{col};'>{escape(tag)}</span>"
         f"</div>"
+    )
+
+
+def render_zone_header(
+    zone_code: str,
+    zone_kind: str,
+    title: str,
+    subtitle: str = "",
+    right_badge: str = "",
+) -> str:
+    kind = "preview" if zone_kind == "preview" else "sort"
+    sub_html = f"<div class='zone-sub'>{escape(subtitle)}</div>" if subtitle else ""
+    right_html = f"<span class='zone-right-pill'>{escape(right_badge)}</span>" if right_badge else ""
+    return (
+        f"<div class='zone-header zone-header-{kind} cat-marker-{kind}'>"
+        f"<div class='zone-left'>"
+        f"<span class='zone-code-badge zone-code-{kind}'>{escape(zone_code)}</span>"
+        f"<div>"
+        f"<div class='zone-title'>{escape(title)}</div>"
+        f"{sub_html}"
+        f"</div>"
+        f"</div>"
+        f"{right_html}"
+        f"</div>"
+    )
+
+
+def render_studio_pipeline_bar(
+    scene_count: int,
+    total_clips: int,
+    active_scene_label: str,
+    active_preview_clips: int,
+    muted_preview_clips: int,
+    est_sec: float,
+) -> str:
+    sc_txt = escape(active_scene_label or "Alle Scènes")
+    return (
+        "<div class='studio-pipeline-bar'>"
+        "<div class='sp-step sp-step-sort'>"
+        "<span class='sp-code sp-code-sort'>01 · SORT</span>"
+        f"<span>{scene_count} scènes · {total_clips} clips ordenen, benoemen &amp; beschrijven</span>"
+        "</div>"
+        "<span class='sp-link'>"
+        "<span class='sp-led-cyan'></span>"
+        f"<span>ACTIEF: {sc_txt}</span>"
+        "</span>"
+        "<div class='sp-step sp-step-preview'>"
+        "<span class='sp-code sp-code-preview'>02 · PREVIEW</span>"
+        f"<span>{active_preview_clips} klaar · {muted_preview_clips} gemute · ~{est_sec:.1f}s</span>"
+        "</div>"
+        "</div>"
+    )
+
+
+def render_sort_preview_bridge(
+    active_scene_label: str,
+    active_count: int,
+    muted_count: int,
+) -> str:
+    sc_txt = escape(active_scene_label or "Alle Scènes")
+    return (
+        "<div class='sort-preview-bridge'>"
+        "<span class='sp-code sp-code-sort'>SORT</span>"
+        "<div class='bridge-line'></div>"
+        "<span class='bridge-pill'>"
+        f"▼ LIVE GESYNCT MET PREVIEW · {sc_txt} ({active_count} actief / {muted_count} gemute)"
+        "</span>"
+        "<div class='bridge-line'></div>"
+        "<span class='sp-code sp-code-preview'>PREVIEW</span>"
+        "</div>"
     )
 
 

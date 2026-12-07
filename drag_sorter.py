@@ -68,3 +68,29 @@ def render_scene_clip_sorter(
         default=None,
     )
     return res if isinstance(res, dict) else None
+
+
+def render_preview_mute_console(
+    clips_payload: list[dict[str, Any]],
+    scope_title: str = "",
+    scope_color: str = "#f59e0b",
+    clip_sec: float = 1.8,
+    still_sec: float = 1.8,
+    key: str = "preview_mute_console",
+) -> dict[str, Any] | None:
+    """Render LED mute/solo console for Scene-Studio Preview Module."""
+    comp = _get_component()
+    if comp is None:
+        return None
+    res = comp(
+        mode="preview_console",
+        clips=clips_payload,
+        scope_title=scope_title,
+        scope_color=scope_color,
+        clip_sec=float(clip_sec),
+        still_sec=float(still_sec),
+        key=key,
+        default=None,
+    )
+    return res if isinstance(res, dict) else None
+
