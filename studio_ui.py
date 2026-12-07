@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+from html import escape
 import json
 from pathlib import Path
 import re
@@ -90,7 +92,8 @@ def _collect_persistable_settings() -> dict[str, Any]:
         "sort_option": st.session_state.get("sort_option", db.SORT_OPTIONS[0]),
         "active_scene_name": st.session_state.get("active_scene_name", ""),
         "preview_stills_pct": int(st.session_state.get("preview_stills_pct", 0)),
-        "board_tile_size": st.session_state.get("board_tile_size", "normal"),
+        "board_tile_size": st.session_state.get("board_tile_size", "large"),
+        "tile_size_v2_default": True,
     }
 
 
@@ -130,7 +133,8 @@ def _init_session_state(conn=None) -> None:
         "sort_option": db.SORT_OPTIONS[0],
         "active_scene_name": "",
         "preview_stills_pct": 0,
-        "board_tile_size": "normal",
+        "board_tile_size": "large",
+        "tile_size_v2_default": True,
         "_last_drag_event_id": "",
         "last_saved_at": "",
         "_hydrated": False,
@@ -159,8 +163,11 @@ def _init_session_state(conn=None) -> None:
                     st.session_state[k] = saved[k]
             if st.session_state.get("active_page") not in VALID_PAGE_KEYS:
                 st.session_state["active_page"] = "vault"
+            if not saved.get("tile_size_v2_default"):
+                # One-time upgrade: older settings files get the new default "Groot" tiles.
+                st.session_state["board_tile_size"] = "large"
             if st.session_state.get("board_tile_size") not in ("compact", "normal", "large"):
-                st.session_state["board_tile_size"] = "normal"
+                st.session_state["board_tile_size"] = "large"
             if isinstance(saved.get("settings_dict"), dict):
                 merged = settings_from_preset(st.session_state.get("active_preset", "alchemist_auto")).to_dict()
                 merged.update(saved["settings_dict"])
@@ -506,9 +513,9 @@ def _render_sidebar(
             with st.container(border=True):
                 st.markdown(render_category_header("sort", "🧩", "Scène-Studio Sorter", "Stelt het visuele sleep-bord in"), unsafe_allow_html=True)
                 tile_opts = ["compact", "normal", "large"]
-                cur_ts = st.session_state.get("board_tile_size", "normal")
+                cur_ts = st.session_state.get("board_tile_size", "large")
                 if cur_ts not in tile_opts:
-                    cur_ts = "normal"
+                    cur_ts = "large"
                 sel_ts = st.radio(
                     "Tegelgrootte Visueel Bord",
                     tile_opts,
@@ -518,20 +525,21 @@ def _render_sidebar(
                 )
                 st.session_state["board_tile_size"] = sel_ts
 
-                col_choices = [2, 3, 4]
-                if cols_per_row not in col_choices:
-                    cols_per_row = 3
-                cols_per_row = st.radio("Kolommen detailkaarten", col_choices, index=col_choices.index(cols_per_row), horizontal=True)
-                st.session_state["cols_per_row"] = cols_per_row
-
             if scenes:
                 st.caption("Huidige scène-volgorde (1, 2, 3...):")
-                cnts: dict[str, int] = {}
+                act_cnts: dict[str, int] = {}
+                mut_cnts: dict[str, int] = {}
                 for a in all_assets:
                     lbl = (a.get("scene_label") or "").strip()
-                    cnts[lbl] = cnts.get(lbl, 0) + 1
+                    if a.get("preview_muted"):
+                        mut_cnts[lbl] = mut_cnts.get(lbl, 0) + 1
+                    else:
+                        act_cnts[lbl] = act_cnts.get(lbl, 0) + 1
                 for idx, sc in enumerate(scenes, start=1):
-                    st.caption(f"**{idx}.** {sc['name']} ({cnts.get(sc['name'], 0)} clips)")
+                    a_c = act_cnts.get(sc["name"], 0)
+                    m_c = mut_cnts.get(sc["name"], 0)
+                    m_txt = f", {m_c} 🔇" if m_c else ""
+                    st.caption(f"**{idx}.** {sc['name']} ({a_c} actief{m_txt})")
 
             st.divider()
             _render_ingest_btn()
@@ -654,9 +662,12 @@ def _render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], 
             else "<span class='pill-badge pill-video media-marker-video'>🎬 VIDEO</span>"
         )
 
+        is_muted = bool(item.get("preview_muted"))
+        muted_badge = "<span class='pill-badge pill-muted'>🔇 GEMUTE</span>" if is_muted else ""
+
         st.markdown(f"<div class='card-title' title='{item['filename']}'>{dot} {badge}{item['filename']}</div>", unsafe_allow_html=True)
         st.markdown(
-            f"<div class='card-meta'>{media_badge} {(item.get('platform') or 'vault').upper()} • {item.get('resolution') or ''} • "
+            f"<div class='card-meta'>{media_badge} {muted_badge} {(item.get('platform') or 'vault').upper()} • {item.get('resolution') or ''} • "
             f"{round(item.get('duration_sec') or 0, 1)}s • {'★' * max(1, min(5, int(item.get('rating') or 3)))} {auto_badge}</div>",
             unsafe_allow_html=True,
         )
@@ -669,9 +680,17 @@ def _render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], 
         else:
             st.warning("Bestand niet gevonden op schijf.")
 
-        # Category Zone 1: Scene linking (Violet)
-        st.markdown("<div class='card-zone-label card-zone-sort'>🟣 SCÈNE KOPPELING</div>", unsafe_allow_html=True)
+        # Category Zone 1: Scene linking & Mute (Violet)
+        st.markdown("<div class='card-zone-label card-zone-sort'>🟣 SCÈNE KOPPELING & PREVIEW MUTE</div>", unsafe_allow_html=True)
         _render_scene_toggle_widget(conn, item, scenes, key_prefix=key_prefix)
+        new_mute = st.toggle(
+            "🔇 Mute in preview (uitsluiten van scène-previews)",
+            value=is_muted,
+            key=f"{key_prefix}_mute_{item['file_id']}",
+        )
+        if new_mute != is_muted:
+            db.set_asset_preview_muted(conn, item["file_id"], bool(new_mute))
+            st.rerun()
 
         with st.form(key=f"form_{key_prefix}_{item['file_id']}"):
             # Category Zone 2: Text & AI Prompt (Cyan)
@@ -791,25 +810,37 @@ def _render_tab_storyboard(
             )
             st.session_state["preview_stills_pct"] = stills_pct
 
-            preview_pool = select_assets_for_preview(filtered, stills_pct)
+            preview_src = (
+                db.order_assets_by_scene_sorter(filtered, scenes, include_unassigned=True, exclude_muted=False)
+                if sort_option == db.SORT_OPTIONS[0]
+                else filtered
+            )
+            muted_cnt = sum(1 for a in preview_src if a.get("preview_muted"))
+            preview_pool = select_assets_for_preview(preview_src, stills_pct, exclude_muted=True)
             n_pv = sum(1 for a in preview_pool if a.get("media_type") != "image")
             n_pi = sum(1 for a in preview_pool if a.get("media_type") == "image")
             b_r1, b_r2, b_r3 = st.columns([1.6, 1.8, 2.2])
-            b_r1.caption(f"Preview-pool: **🎬 {n_pv} video's + 📷 {n_pi} stills**")
+            m_info = f" • 🔇 {muted_cnt} gemute" if muted_cnt else ""
+            b_r1.caption(f"Preview-pool: **🎬 {n_pv} video's + 📷 {n_pi} stills{m_info}**")
             if b_r2.button("🔢 Her-nummer Selectie (1, 2, 3...)", use_container_width=True):
                 db.update_asset_order_batch(conn, [a["file_id"] for a in filtered])
                 st.toast("Volgorde netjes genummerd: 1, 2, 3...")
                 st.rerun()
             if b_r3.button("▶ Preview Storyboard Volgorde", type="primary", use_container_width=True):
                 if not preview_pool:
-                    st.warning("Geen video's in selectie (zet 'Stills inmengen' > 0% om foto's te previewen).")
+                    st.warning("Geen actieve video's in selectie (unmute clips of zet 'Stills inmengen' > 0%).")
                 else:
-                    out_p = config.CACHE_DIR / "storyboard_preview.mp4"
+                    sb_sig = hashlib.sha1(
+                        (f"{clip_preview_sec:.2f}|{stills_pct}|" + ",".join(a["file_id"] for a in preview_pool[:36])).encode("utf-8")
+                    ).hexdigest()[:12]
+                    out_p = config.CACHE_DIR / f"storyboard_preview_{sb_sig}.mp4"
+                    _cleanup_old_previews("storyboard_preview", out_p.name)
                     pbar = st.progress(0.0, text="Storyboard preview renderen...")
                     render_storyboard_preview(
-                        preview_pool[:24],
+                        preview_pool[:36],
                         out_p,
                         clip_sec=clip_preview_sec,
+                        exclude_muted=True,
                         progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
                     )
                     st.session_state["storyboard_preview_path"] = str(out_p)
@@ -919,19 +950,16 @@ def _build_board_payload(
     all_assets: list[dict[str, Any]],
     scenes: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Build lightweight thumbnail + order payloads for the native drag-and-drop board."""
+    """Build lightweight thumbnail + order + mute + AI description payloads for the drag-and-drop board."""
     scene_names = {s["name"] for s in scenes}
     buckets: dict[str, list[dict[str, Any]]] = {s["name"]: [] for s in scenes}
     buckets[""] = []
 
-    sorted_all = sorted(
+    sorted_all = db.order_assets_by_scene_sorter(
         all_assets,
-        key=lambda a: (
-            0 if a.get("media_type") != "image" else 1,
-            int(a.get("scene_order") if a.get("scene_order") is not None else 999),
-            str(a.get("created_at") or ""),
-            str(a.get("filename") or ""),
-        ),
+        scenes,
+        include_unassigned=True,
+        exclude_muted=False,
     )
 
     for a in sorted_all:
@@ -946,6 +974,7 @@ def _build_board_payload(
             "duration_sec": float(a.get("duration_sec") or 0.0),
             "dominant_color": a.get("dominant_color") or "",
             "prompt": (a.get("prompt") or "")[:140],
+            "preview_muted": bool(a.get("preview_muted")),
             "thumb": thumb,
         }
         buckets[target].append(tile)
@@ -953,72 +982,148 @@ def _build_board_payload(
     scenes_payload: list[dict[str, Any]] = []
     for sc in scenes:
         sc_clips = buckets.get(sc["name"], [])
-        sc_dur = sum(float(c.get("duration_sec") or 0.0) for c in sc_clips if c.get("media_type") == "video")
+        active_clips = [c for c in sc_clips if not c.get("preview_muted")]
+        sc_dur = sum(float(c.get("duration_sec") or 0.0) for c in active_clips if c.get("media_type") == "video")
         scenes_payload.append(
             {
                 "scene_id": sc["scene_id"],
                 "name": sc["name"],
                 "color": sc.get("color") or "#8b5cf6",
+                "notes": sc.get("notes") or "",
+                "mood_tags": sc.get("mood_tags") or "",
+                "target_energy": int(sc.get("target_energy") or 5),
                 "clip_count": len(sc_clips),
+                "active_count": len(active_clips),
+                "muted_count": len(sc_clips) - len(active_clips),
                 "duration_sec": round(sc_dur, 1),
             }
         )
     return scenes_payload, buckets
 
 
+def _cleanup_old_previews(prefix: str, keep_filename: str) -> None:
+    """Remove stale preview MP4 caches when order or mute state changes."""
+    for p in config.CACHE_DIR.glob(f"{prefix}*.mp4"):
+        if p.name != keep_filename:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def _render_preview_queue_html(
+    preview_pool: list[dict[str, Any]],
+    scenes: list[dict[str, Any]],
+    max_show: int = 16,
+) -> str:
+    """Render compact playback order strip showing the exact 1 -> 2 -> 3 clip sequence."""
+    if not preview_pool:
+        return (
+            "<div class='preview-queue-strip'>"
+            "<span style='color:#fde68a;font-size:0.80rem;'>Geen actieve clips voor deze selectie (alle clips gemute of stills op 0%).</span>"
+            "</div>"
+        )
+    color_by_name = {s["name"]: (s.get("color") or "#8b5cf6") for s in scenes}
+    parts: list[str] = ["<div class='preview-queue-strip'>"]
+    shown = preview_pool[:max_show]
+    for idx, a in enumerate(shown, start=1):
+        is_still = a.get("media_type") == "image"
+        cls = "pq-chip pq-chip-still" if is_still else "pq-chip"
+        ico = "📷" if is_still else "🎬"
+        lbl = (a.get("scene_label") or "").strip()
+        sc_col = color_by_name.get(lbl, "#64748b")
+        short_nm = escape((a.get("filename") or a["file_id"])[:22])
+        parts.append(
+            f"<span class='{cls}' title='{escape((lbl or 'Geen scène') + ' • ' + (a.get('filename') or ''))}'>"
+            f"<span class='pq-scene-dot' style='background:{sc_col};'></span>"
+            f"<span>{idx}. {ico} {short_nm}</span>"
+            f"</span>"
+        )
+        if idx < len(shown):
+            parts.append("<span class='pq-arrow'>→</span>")
+    if len(preview_pool) > max_show:
+        parts.append(f"<span class='pq-arrow'>… +{len(preview_pool) - max_show} meer</span>")
+    parts.append("</div>")
+    return "".join(parts)
+
+
 def _render_tab_scene_studio(
     conn,
     all_assets: list[dict[str, Any]],
     scenes: list[dict[str, Any]],
-    cols_per_row: int,
+    cols_per_row: int = 3,
 ) -> None:
+    _ = cols_per_row
     st.markdown(
         render_banner(
-            "🎭 Scène-Studio — Visueel Sleep-Bord & Per-Scène Overzicht",
-            "Sleep scènes (1, 2, 3...) én individuele clips direct in de gewenste volgorde. Filmclips staan standaard vóór stills.",
+            "🎭 Scène-Studio — Overzichtelijke Sorter & Preview Module",
+            "Sleep scènes (1, 2, 3...) en clips in volgorde, klik op 📝 naast een scène voor beschrijving, mute ongewenste clips met 🔇 en bekijk het resultaat in de Preview Module.",
         ),
         unsafe_allow_html=True,
     )
 
-    counts_by_name: dict[str, int] = {}
-    dur_by_name: dict[str, float] = {}
-    for a in all_assets:
-        lbl = (a.get("scene_label") or "").strip()
-        counts_by_name[lbl] = counts_by_name.get(lbl, 0) + 1
-        if a.get("media_type") == "video":
-            dur_by_name[lbl] = dur_by_name.get(lbl, 0.0) + float(a.get("duration_sec") or 0.0)
-
-    # --- SECTIE 1 (PAARS - SORTEREN): DIRECT VISUEEL SLEEP-BORD ---
+    # --- BLOK 1 (PAARS - SORTEREN): OVERZICHTELIJK SLEEP-BORD MET INLINE 📝 ICON & 🔇 MUTE ---
     with st.container(border=True):
         st.markdown(
             render_category_header(
                 "sort",
                 "🔀",
-                "Visueel Overzicht — Sleep Scènes (1, 2, 3...) & Clips in Eén Oogopslag",
-                "Sleep scènes (⋮⋮) en clip-tegels vrijuit (geen herladen tijdens het slepen!) en klik daarna één keer op 💾 Volgorde Opslaan.",
+                "Scène- & Clip-Sorteerder (1, 2, 3...)",
+                "Sleep scènes (⋮⋮) en clip-tegels (🎬 vóór 📷), klik 🔇 om een clip te muten voor previews, en klik 📝 rechts naast de clips voor AI-beschrijving.",
             ),
             unsafe_allow_html=True,
         )
         scenes_payload, clips_by_scene = _build_board_payload(all_assets, scenes)
+        scene_names = [sc["name"] for sc in scenes]
+        active_sc = st.session_state.get("active_scene_name") or ""
+        if scene_names and active_sc not in scene_names:
+            active_sc = scene_names[0]
+            st.session_state["active_scene_name"] = active_sc
         board_ev = render_drag_board(
             scenes_payload,
             clips_by_scene,
-            tile_size=st.session_state.get("board_tile_size", "normal"),
+            tile_size=st.session_state.get("board_tile_size", "large"),
             key="scene_studio_drag_board",
+            active_scene_name=active_sc,
         )
         if board_ev and board_ev.get("event_id") and board_ev.get("event_id") != st.session_state.get("_last_drag_event_id"):
             st.session_state["_last_drag_event_id"] = board_ev["event_id"]
             act = board_ev.get("action")
+            ev_scene = (board_ev.get("active_scene_name") or "").strip()
             if act == "board_reorder":
                 db.apply_board_layout(
                     conn,
                     list(board_ev.get("scene_order") or []),
                     dict(board_ev.get("clips_by_scene") or {}),
+                    muted_ids=board_ev.get("muted_ids"),
                 )
-                st.toast("✅ Scènes en clips direct opgeslagen (1, 2, 3...)!")
+                if ev_scene and ev_scene in scene_names:
+                    st.session_state["active_scene_name"] = ev_scene
+                st.session_state["_force_preview_active_scene"] = True
+                st.session_state["scene_preview_path"] = None
+                st.session_state["scene_preview_sig"] = ""
+                st.toast("✅ Volgorde & mute-status automatisch opgeslagen — Preview volgt nu deze volgorde.")
                 st.rerun()
-            elif act == "focus_scene":
-                st.session_state["active_scene_name"] = board_ev.get("focus_scene_name") or ""
+            elif act == "select_scene":
+                if ev_scene and ev_scene in scene_names:
+                    st.session_state["active_scene_name"] = ev_scene
+                    st.session_state["_force_preview_active_scene"] = True
+                    st.rerun()
+            elif act == "save_scene_meta" and board_ev.get("scene_id"):
+                final_name = (board_ev.get("name") or "").strip()
+                db.update_scene_details(
+                    conn,
+                    board_ev["scene_id"],
+                    name=final_name or None,
+                    color=board_ev.get("color"),
+                    notes=board_ev.get("notes") or "",
+                    mood_tags=board_ev.get("mood_tags") or "",
+                    target_energy=int(board_ev.get("target_energy") or 5),
+                )
+                if final_name:
+                    st.session_state["active_scene_name"] = final_name
+                    st.session_state["_force_preview_active_scene"] = True
+                st.toast(f"✅ Beschrijving opgeslagen voor '{final_name}'!")
                 st.rerun()
 
         with st.expander("➕ Nieuwe Scène Aanmaken", expanded=(len(scenes) == 0)):
@@ -1043,228 +1148,207 @@ def _render_tab_scene_studio(
                             mood_tags=ns_mood.strip(),
                             target_energy=int(ns_eng),
                         )
-                        st.session_state["active_scene_name"] = ns_name.strip()
+                        st.toast(f"➕ Scène '{ns_name.strip()}' toegevoegd!")
                         st.rerun()
 
-    # --- PROMINENTE SCÈNE-KIEZER VOOR FOCUS ---
-    scene_by_name = {s["name"]: s for s in scenes}
-    unassigned_label = "Niet ingedeeld"
-    focus_options = [s["name"] for s in scenes] + [unassigned_label]
-    cur_focus = st.session_state.get("active_scene_name") or ""
-    if cur_focus not in focus_options:
-        cur_focus = focus_options[0]
+    st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
 
-    def _fmt_focus(opt: str) -> str:
-        if opt == unassigned_label:
-            u_cnt = sum(
-                1 for a in all_assets
-                if not (a.get("scene_label") or "").strip() or (a.get("scene_label") or "").strip() not in scene_by_name
-            )
-            return f"📦 Niet ingedeeld ({u_cnt} clips)"
-        idx_nr = focus_options.index(opt) + 1
-        cnt = counts_by_name.get(opt, 0)
-        d_sec = round(dur_by_name.get(opt, 0.0), 1)
-        return f"🎭 {idx_nr}. {opt} ({cnt} clips • {d_sec}s)"
-
-    chosen_focus = st.selectbox(
-        "Welke scène wil je hieronder apart bekijken en bewerken?",
-        focus_options,
-        index=focus_options.index(cur_focus),
-        format_func=_fmt_focus,
-        key="scene_studio_focus_select",
-    )
-    st.session_state["active_scene_name"] = chosen_focus
-
-    if chosen_focus == unassigned_label:
-        focused_assets = [
-            a for a in all_assets
-            if not (a.get("scene_label") or "").strip() or (a.get("scene_label") or "").strip() not in scene_by_name
-        ]
-    else:
-        focused_assets = [
-            a for a in all_assets
-            if (a.get("scene_label") or "").strip() == chosen_focus
-        ]
-    focused_assets.sort(
-        key=lambda x: (
-            0 if x.get("media_type") != "image" else 1,
-            int(x.get("scene_order") if x.get("scene_order") is not None else 999),
-            str(x.get("created_at") or ""),
-            str(x.get("filename") or ""),
-        )
-    )
-    foc_dur = sum(float(x.get("duration_sec") or 0.0) for x in focused_assets if x.get("media_type") == "video")
-
-    # --- SECTIE 2 (BLAUW/CYAAN - TEKST & AI): SCÈNE-KAART & AI-BESCHRIJVING ---
-    if chosen_focus in scene_by_name:
-        sc_obj = scene_by_name[chosen_focus]
-        sc_rank = [s["name"] for s in scenes].index(chosen_focus) + 1
-        st.markdown(
-            render_chapter_header(sc_rank, chosen_focus, sc_obj.get("color") or "#8b5cf6", len(focused_assets), foc_dur),
-            unsafe_allow_html=True,
-        )
-        with st.container(border=True):
-            st.markdown(
-                render_category_header(
-                    "text",
-                    "📝",
-                    f"AI Scène-Beschrijving & Mood — {sc_rank}. {chosen_focus}",
-                    "Deze tekst helpt AI-regisseurs en DaVinci Resolve meteen begrijpen wat er in deze scène gebeurt.",
-                ),
-                unsafe_allow_html=True,
-            )
-            if st.session_state.get("scene_detail_saved_msg"):
-                st.success(st.session_state.pop("scene_detail_saved_msg"))
-            elif sc_obj.get("updated_at"):
-                st.caption(f"Laatst opgeslagen: {sc_obj['updated_at'][:19].replace('T', ' ')}")
-
-            with st.form(key=f"scene_detail_form_{sc_obj['scene_id']}"):
-                f1, f2, f3, f4 = st.columns([2.2, 0.7, 1.8, 1.4])
-                ed_name = f1.text_input("Scène-naam", value=sc_obj["name"])
-                ed_col = f2.color_picker("Kleur", value=sc_obj.get("color") or "#8b5cf6")
-                ed_tags = f3.text_input(
-                    "Sfeer / Mood-tags (voor AI)",
-                    value=sc_obj.get("mood_tags") or "",
-                    placeholder="bijv. mistig, neon, 70s_film, mysterieus",
-                )
-                ed_eng = f4.slider(
-                    "Doel-energie (1-10)",
-                    1,
-                    10,
-                    max(1, min(10, int(sc_obj.get("target_energy") or 5))),
-                )
-                ed_notes = st.text_area(
-                    "AI Scène-Beschrijving",
-                    value=sc_obj.get("notes") or "",
-                    height=88,
-                    placeholder="Beschrijf personages, visuele sfeer, camera-stijl en emotionele rol van deze scène...",
-                )
-                if st.form_submit_button("💾 Scène-Beschrijving Opslaan", type="primary", use_container_width=True):
-                    final_name = ed_name.strip() or sc_obj["name"]
-                    db.update_scene_details(
-                        conn,
-                        sc_obj["scene_id"],
-                        name=final_name,
-                        color=ed_col,
-                        notes=ed_notes.strip(),
-                        mood_tags=ed_tags.strip(),
-                        target_energy=int(ed_eng),
-                    )
-                    st.session_state["active_scene_name"] = final_name
-                    st.session_state["scene_detail_saved_msg"] = f"✅ Scène '{final_name}' & AI-beschrijving opgeslagen!"
-                    st.rerun()
-    else:
-        st.markdown(
-            render_chapter_header(None, "Niet ingedeeld (geen scène gekozen)", "#64748b", len(focused_assets), foc_dur),
-            unsafe_allow_html=True,
-        )
-
-    # --- SECTIE 3 (AMBER/GOUD - PREVIEW & STILLS): SCÈNE-PREVIEW MET STILLS-MIX ---
+    # --- BLOK 2 (AMBER/GOUD - SEPARAAT PREVIEW MODULE BLOK): STRICT SCÈNE-SORTEERDER AFSPELEN ---
     with st.container(border=True):
         st.markdown(
             render_category_header(
                 "preview",
                 "🎬",
-                "Scène-Preview & Stills-Mix",
-                "Standaard gebruikt een preview alléén je video-clips (0%). Verhoog naar wens om foto-stills in te mengen (100% = gelijkwaardig).",
+                "Preview Module — Speelt Exact Volgens Scène-Sorteerder",
+                "Gebruikt scènes (1 → 2 → 3...) en clips exact zoals ze hierboven staan. Gemute clips (🔇) worden automatisch overgeslagen.",
             ),
             unsafe_allow_html=True,
         )
-        sc_stills_pct = st.slider(
-            "📷 Stills / Foto's inmengen in deze Scène-Preview (0% = Alleen video's → 100% = Gelijkwaardig aan video's)",
+
+        opt_all_scenes = "🎬 Alle Scènes op Volgorde (1 → 2 → 3...)"
+        opt_all_media = "📦 Alle Media incl. Niet ingedeeld"
+        scope_map: dict[str, tuple[str, str | None]] = {}
+        scope_opts: list[str] = []
+        active_sc = st.session_state.get("active_scene_name") or ""
+        active_rank = scene_names.index(active_sc) + 1 if active_sc in scene_names else 0
+        opt_active = ""
+        if active_rank:
+            # The glowing / last-edited scene in the sorter is always option #1.
+            opt_active = f"✨ {active_rank}. {active_sc} (Actieve scène)"
+            scope_opts.append(opt_active)
+            scope_map[opt_active] = ("single_scene", active_sc)
+        scope_opts.append(opt_all_scenes)
+        scope_map[opt_all_scenes] = ("scenes_only", None)
+        for idx_sc, sc in enumerate(scenes, start=1):
+            if sc["name"] == active_sc:
+                continue
+            lbl = f"🎭 {idx_sc}. {sc['name']}"
+            scope_opts.append(lbl)
+            scope_map[lbl] = ("single_scene", sc["name"])
+        scope_opts.append(opt_all_media)
+        scope_map[opt_all_media] = ("all_media", None)
+
+        # Must be set BEFORE the selectbox widget is created (Streamlit widget-key rule).
+        force_active = bool(st.session_state.pop("_force_preview_active_scene", False))
+        if force_active or st.session_state.get("sc_preview_scope") not in scope_opts:
+            st.session_state["sc_preview_scope"] = scope_opts[0]
+
+        pr1, pr2, pr3 = st.columns([1.8, 1.1, 1.5])
+        chosen_scope = pr1.selectbox(
+            "Preview Bereik (✨ = actieve scène uit de sorteerder)",
+            scope_opts,
+            key="sc_preview_scope",
+        )
+        if chosen_scope not in scope_map:
+            chosen_scope = scope_opts[0]
+        picked_mode, picked_sc = scope_map[chosen_scope]
+        if picked_mode == "single_scene" and picked_sc and picked_sc != active_sc:
+            # Picked another scene here -> make it the glowing active scene in the sorter above too.
+            st.session_state["active_scene_name"] = picked_sc
+            st.session_state["_force_preview_active_scene"] = True
+            st.rerun()
+
+        clip_sec = pr2.slider(
+            "Duur per clip (sec)",
+            0.8,
+            4.0,
+            float(st.session_state.get("sc_preview_clip_sec", 1.8)),
+            0.2,
+            key="sc_preview_clip_sec",
+        )
+        sc_stills_pct = pr3.slider(
+            "📷 Stills inmengen (0% = Video's → 100% = Gelijk)",
             0,
             100,
             int(st.session_state.get("preview_stills_pct", 0)),
             key="sc_preview_stills_pct",
         )
         st.session_state["preview_stills_pct"] = sc_stills_pct
-        sc_preview_pool = select_assets_for_preview(focused_assets, sc_stills_pct)
-        sc_pv_v = sum(1 for a in sc_preview_pool if a.get("media_type") != "image")
-        sc_pv_i = sum(1 for a in sc_preview_pool if a.get("media_type") == "image")
 
-        a1, a2, a3 = st.columns([1.6, 1.5, 2.3])
-        if a1.button(f"▶ Preview Scène ({sc_pv_v}🎥 + {sc_pv_i}📷)", key="btn_preview_this_scene", type="primary", use_container_width=True):
-            if not sc_preview_pool:
-                st.warning("Geen video's in deze scène om te previewen (zet 'Stills inmengen' > 0% om foto's te tonen).")
+        mode_k, scope_sc_name = scope_map[chosen_scope]
+
+        def _ordered_for_scope(assets_src: list[dict[str, Any]], scenes_src: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return db.order_assets_by_scene_sorter(
+                assets_src,
+                scenes_src,
+                scope_scene=scope_sc_name if mode_k == "single_scene" else None,
+                include_unassigned=(mode_k == "all_media"),
+                exclude_muted=False,
+            )
+
+        raw_ordered = _ordered_for_scope(all_assets, scenes)
+        muted_fids = [a["file_id"] for a in raw_ordered if a.get("preview_muted")]
+        preview_pool = select_assets_for_preview(raw_ordered, sc_stills_pct, exclude_muted=True)
+        sc_pv_v = sum(1 for a in preview_pool if a.get("media_type") != "image")
+        sc_pv_i = sum(1 for a in preview_pool if a.get("media_type") == "image")
+        est_sec = round(min(48, len(preview_pool)) * clip_sec, 1)
+
+        st.caption(
+            f"**Afspeelwachtrij (exact sorteerder-volgorde):** 🎬 {sc_pv_v} video's • 📷 {sc_pv_i} stills • "
+            f"🔇 {len(muted_fids)} gemute overgeslagen • ~{est_sec}s totale preview"
+        )
+        st.markdown(_render_preview_queue_html(preview_pool, scenes), unsafe_allow_html=True)
+
+        # --- Direct clip-mute selector (select clips here to exclude them from playback) ---
+        clip_labels: dict[str, str] = {}
+        for i_c, a in enumerate(raw_ordered, start=1):
+            kind = "📷" if a.get("media_type") == "image" else "🎬"
+            clip_labels[a["file_id"]] = f"{i_c}. {kind} {a.get('filename') or a['file_id']}"
+        mute_sel = st.multiselect(
+            "🔇 Clips Muten in deze Preview (uitsluiten van afspelen)",
+            options=[a["file_id"] for a in raw_ordered],
+            default=muted_fids,
+            format_func=lambda fid: clip_labels.get(fid, fid),
+            key=f"sc_mute_sel_{hashlib.sha1((chosen_scope + '|' + ','.join(muted_fids)).encode('utf-8')).hexdigest()[:10]}",
+            help="Selecteer clips om ze over te slaan in de preview. Haal ze weg uit de selectie om ze weer mee te laten spelen.",
+        )
+        new_muted = set(mute_sel or [])
+        old_muted = set(muted_fids)
+        if new_muted != old_muted:
+            to_mute = [f for f in new_muted - old_muted]
+            to_unmute = [f for f in old_muted - new_muted]
+            if to_mute:
+                db.set_assets_preview_muted_batch(conn, to_mute, True)
+            if to_unmute:
+                db.set_assets_preview_muted_batch(conn, to_unmute, False)
+            st.session_state["scene_preview_path"] = None
+            st.session_state["scene_preview_sig"] = ""
+            st.toast(f"🔇 {len(to_mute)} gemute • 🔊 {len(to_unmute)} weer actief")
+            st.rerun()
+
+        sig_str = (
+            f"{chosen_scope}|{clip_sec:.2f}|{sc_stills_pct}|"
+            + ",".join(f"{a['file_id']}:{a.get('duration_sec') or 0}" for a in preview_pool[:48])
+        )
+        preview_sig = hashlib.sha1(sig_str.encode("utf-8")).hexdigest()[:12]
+
+        btn1, btn2, btn3 = st.columns([2.4, 1.1, 1.3])
+        if btn1.button(
+            f"▶ Render & Speel Preview ({len(preview_pool[:48])} clips op volgorde)",
+            key="btn_preview_this_scene",
+            type="primary",
+            use_container_width=True,
+        ):
+            # Re-fetch straight from SQLite so the render always uses the latest saved sorter order.
+            fresh_assets = db.fetch_assets(conn)
+            fresh_scenes = db.list_scenes(conn)
+            fresh_pool = select_assets_for_preview(
+                _ordered_for_scope(fresh_assets, fresh_scenes), sc_stills_pct, exclude_muted=True
+            )
+            if not fresh_pool:
+                st.warning("Geen actieve clips in dit bereik (unmute clips of verhoog 'Stills inmengen').")
             else:
-                out_p = config.CACHE_DIR / "scene_preview.mp4"
-                pbar = st.progress(0.0, text="Scène-preview renderen...")
+                fresh_sig_str = (
+                    f"{chosen_scope}|{clip_sec:.2f}|{sc_stills_pct}|"
+                    + ",".join(f"{a['file_id']}:{a.get('duration_sec') or 0}" for a in fresh_pool[:48])
+                )
+                fresh_sig = hashlib.sha1(fresh_sig_str.encode("utf-8")).hexdigest()[:12]
+                out_p = config.CACHE_DIR / f"scene_preview_{fresh_sig}.mp4"
+                _cleanup_old_previews("scene_preview", out_p.name)
+                pbar = st.progress(0.0, text="Preview exact op Scène-Sorteerder volgorde renderen...")
                 render_storyboard_preview(
-                    sc_preview_pool[:24],
+                    fresh_pool[:48],
                     out_p,
-                    clip_sec=1.8,
+                    clip_sec=clip_sec,
+                    exclude_muted=True,
                     progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
                 )
                 st.session_state["scene_preview_path"] = str(out_p)
+                st.session_state["scene_preview_sig"] = fresh_sig
                 st.rerun()
 
-        if a2.button("🔢 Her-nummer Clips (1, 2, 3...)", key="btn_renum_this_scene", use_container_width=True):
-            if focused_assets:
-                db.update_asset_order_batch(conn, [a["file_id"] for a in focused_assets])
-                st.toast("Clipnummers binnen deze scène netjes op 1, 2, 3... gezet!")
-                st.rerun()
+        active_fids = [a["file_id"] for a in raw_ordered if not a.get("preview_muted")]
+        if btn2.button(
+            "🔇 Alles Muten",
+            key="btn_mute_all_scene_preview",
+            disabled=(len(active_fids) == 0),
+            use_container_width=True,
+        ):
+            db.set_assets_preview_muted_batch(conn, active_fids, True)
+            st.session_state["scene_preview_path"] = None
+            st.session_state["scene_preview_sig"] = ""
+            st.toast(f"🔇 {len(active_fids)} clips gemute in dit bereik.")
+            st.rerun()
 
-        if chosen_focus in scene_by_name:
-            other_assets = [a for a in all_assets if (a.get("scene_label") or "").strip() != chosen_focus]
-            if other_assets:
-                add_c1, add_c2 = a3.columns([2.2, 1.0])
-                pick_fid = add_c1.selectbox(
-                    "Voeg bestaande clip toe aan deze scène",
-                    [a["file_id"] for a in other_assets],
-                    format_func=lambda fid: next(
-                        f"{a['filename']} ({a.get('scene_label') or 'geen scène'})"
-                        for a in other_assets if a["file_id"] == fid
-                    ),
-                    key="scstudio_add_clip_sel",
-                    label_visibility="collapsed",
-                )
-                if add_c2.button("➕ Voeg Clip toe", key="scstudio_add_clip_btn", use_container_width=True):
-                    db.assign_asset_scene(conn, pick_fid, chosen_focus)
-                    st.toast(f"Clip toegevoegd aan '{chosen_focus}'!")
-                    st.rerun()
+        if btn3.button(
+            f"🔊 Alles Unmuten ({len(muted_fids)})",
+            key="btn_unmute_all_scene_preview",
+            disabled=(len(muted_fids) == 0),
+            use_container_width=True,
+        ):
+            db.set_assets_preview_muted_batch(conn, muted_fids, False)
+            st.session_state["scene_preview_path"] = None
+            st.session_state["scene_preview_sig"] = ""
+            st.toast(f"🔊 {len(muted_fids)} clips weer actief gemaakt voor previews!")
+            st.rerun()
 
-        if st.session_state.get("scene_preview_path") and Path(st.session_state["scene_preview_path"]).exists():
-            st.video(st.session_state["scene_preview_path"])
-
-    # --- SECTIE 4 (PAARS - SORTEREN): CLIPS SLEPEN BINNEN DEZE SCÈNE ---
-    if focused_assets:
-        with st.container(border=True):
-            st.markdown(
-                render_category_header(
-                    "sort",
-                    "🎞️",
-                    f"Clips Sorteren Binnen '{chosen_focus}' (1, 2, 3...)",
-                    "Sleep de miniaturen links/rechts om direct clip 1, 2, 3 binnen deze scène te herschikken.",
-                ),
-                unsafe_allow_html=True,
-            )
-            single_tiles = clips_by_scene.get("" if chosen_focus == unassigned_label else chosen_focus, [])
-            sc_ev = render_scene_clip_sorter(
-                scene_name="" if chosen_focus == unassigned_label else chosen_focus,
-                clips_payload=single_tiles,
-                scene_color=scene_by_name[chosen_focus].get("color", "#8b5cf6") if chosen_focus in scene_by_name else "#64748b",
-                tile_size=st.session_state.get("board_tile_size", "normal"),
-                key="scene_studio_single_sorter",
-            )
-            if sc_ev and sc_ev.get("event_id") and sc_ev.get("event_id") != st.session_state.get("_last_drag_event_id"):
-                st.session_state["_last_drag_event_id"] = sc_ev["event_id"]
-                if sc_ev.get("action") == "scene_clips_reorder":
-                    db.update_asset_order_batch(conn, list(sc_ev.get("file_ids") or []))
-                    st.toast("✅ Clip-volgorde binnen scène opgeslagen (1, 2, 3...)!")
-                    st.rerun()
-
-    # --- SECTIE 5: DETAILKAARTEN VOOR ALLEEN DEZE SCÈNE ---
-    st.markdown(f"**{len(focused_assets)}** clips in **{chosen_focus}** • Totale videoduur: **{round(foc_dur, 1)}s**")
-    if not focused_assets:
-        st.info(
-            f"Nog geen clips in '{chosen_focus}'. Sleep een clip uit het bord hierboven in deze scène of klik op '➕ Voeg Clip toe'."
-        )
-        return
-
-    cols = st.columns(cols_per_row)
-    for idx, item in enumerate(focused_assets):
-        with cols[idx % cols_per_row]:
-            _render_grid_card(conn, item, scenes, key_prefix="scstudio")
+        prev_path = st.session_state.get("scene_preview_path")
+        if prev_path and Path(prev_path).exists():
+            if st.session_state.get("scene_preview_sig") == preview_sig:
+                # Raw bytes -> browser can never show a cached older MP4.
+                st.video(Path(prev_path).read_bytes(), format="video/mp4")
+            else:
+                st.info("🔄 Volgorde of mute gewijzigd — klik op ▶ Render & Speel Preview om de nieuwe volgorde af te spelen.")
 
 
 def _render_tab_music(conn, all_assets: list[dict[str, Any]], tracks: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1442,15 +1526,25 @@ def _render_tab_director(
             active_pool = filtered
         elif pool_choice.startswith("Scène: "):
             tgt_sc = pool_choice.split("Scène: ", 1)[1].strip()
-            active_pool = [a for a in all_assets if (a.get("scene_label") or "").strip() == tgt_sc]
+            active_pool = db.order_assets_by_scene_sorter(all_assets, scene_list, scope_scene=tgt_sc)
         else:
-            active_pool = all_assets
+            active_pool = db.order_assets_by_scene_sorter(all_assets, scene_list, include_unassigned=True)
+
+        excl_muted = st.checkbox(
+            "🔇 Gemute clips uitsluiten van automatische montage",
+            value=bool(st.session_state.get("dir_exclude_muted", True)),
+            key="dir_exclude_muted",
+        )
+        muted_skipped = sum(1 for a in active_pool if a.get("preview_muted")) if excl_muted else 0
+        if excl_muted:
+            active_pool = [a for a in active_pool if not a.get("preview_muted")]
 
         n_v = sum(1 for a in active_pool if a.get("media_type") != "image")
         n_i = sum(1 for a in active_pool if a.get("media_type") == "image")
-        st.caption(f"Beschikbaar in gekozen bron: **🎬 {n_v} videoclips • 📷 {n_i} foto-stills**")
+        m_txt = f" • 🔇 {muted_skipped} gemute overgeslagen" if muted_skipped else ""
+        st.caption(f"Beschikbaar in gekozen bron: **🎬 {n_v} videoclips • 📷 {n_i} foto-stills{m_txt}**")
         if not active_pool:
-            st.warning("Geen clips beschikbaar in deze bron. Kies een andere bron of voeg clips toe.")
+            st.warning("Geen clips beschikbaar in deze bron. Kies een andere bron of unmute clips in Scène-Studio.")
             return
 
     with st.container(border=True):

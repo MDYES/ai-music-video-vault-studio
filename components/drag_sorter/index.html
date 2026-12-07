@@ -14,6 +14,7 @@
     --amber: #f59e0b;
     --violet: #8b5cf6;
     --emerald: #10b981;
+    --crimson: #ef4444;
     --text: #f8f6ff;
     --sub: #d4cef2;
   }
@@ -22,6 +23,16 @@
     box-sizing: border-box;
     user-select: none;
     -webkit-user-select: none;
+  }
+
+  input, textarea, select {
+    user-select: text !important;
+    -webkit-user-select: text !important;
+    cursor: text;
+  }
+
+  input[type="color"], input[type="range"] {
+    cursor: pointer;
   }
 
   html, body {
@@ -65,7 +76,7 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     font-size: 11.5px;
   }
 
@@ -90,6 +101,18 @@
     background: rgba(217, 119, 6, 0.25);
     border: 1.5px dashed #f59e0b;
     color: #fef3c7;
+    font-weight: 700;
+  }
+
+  .legend-muted {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(185, 28, 28, 0.24);
+    border: 1.5px dashed #f87171;
+    color: #fecaca;
     font-weight: 700;
   }
 
@@ -142,6 +165,36 @@
     transition: box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s ease;
   }
 
+  .scene-row.scene-active {
+    border-color: #22d3ee;
+    background: rgba(14, 40, 58, 0.94);
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.85), 0 0 22px rgba(34, 211, 238, 0.55);
+    animation: activeGlow 2.4s ease-in-out infinite;
+  }
+
+  @keyframes activeGlow {
+    0%, 100% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.85), 0 0 14px rgba(34, 211, 238, 0.40); }
+    50% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 1.0), 0 0 28px rgba(34, 211, 238, 0.70); }
+  }
+
+  .active-scene-badge {
+    display: none;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    color: #0b0917;
+    background: linear-gradient(135deg, #67e8f9, #22d3ee);
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    pointer-events: none;
+  }
+
+  .scene-row.scene-active .active-scene-badge {
+    display: inline-block;
+  }
+
   .scene-row.unassigned {
     border-left: 5px dashed #64748b;
     background: rgba(17, 16, 30, 0.74);
@@ -179,8 +232,9 @@
   .scene-left {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 8px;
     min-width: 0;
+    flex: 1;
   }
 
   .drag-grip {
@@ -192,6 +246,7 @@
     border-radius: 6px;
     background: rgba(139, 92, 246, 0.22);
     border: 1px solid rgba(167, 139, 250, 0.38);
+    flex-shrink: 0;
   }
 
   .num-badge {
@@ -207,6 +262,7 @@
     color: #ffffff;
     background: linear-gradient(135deg, #7c3aed, #0891b2);
     box-shadow: 0 2px 10px rgba(124, 58, 237, 0.4);
+    flex-shrink: 0;
   }
 
   .scene-title {
@@ -216,6 +272,21 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    flex-shrink: 0;
+    max-width: 260px;
+  }
+
+  .scene-notes-pill {
+    font-size: 11px;
+    color: #a5f3fc;
+    background: rgba(6, 182, 212, 0.14);
+    border: 1px solid rgba(34, 211, 238, 0.32);
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 290px;
   }
 
   .scene-meta {
@@ -223,34 +294,25 @@
     color: var(--sub);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     background: rgba(255, 255, 255, 0.06);
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 999px;
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
-  .focus-btn {
-    appearance: none;
-    border: 1px solid rgba(167, 139, 250, 0.45);
-    background: rgba(139, 92, 246, 0.24);
-    color: #f8f6ff;
-    font-size: 11.5px;
-    font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 8px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .focus-btn:hover {
-    border-color: var(--cyan);
-    background: rgba(34, 211, 238, 0.24);
+  .scene-body {
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
   }
 
   .clip-grid {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    min-height: 68px;
+    min-height: 76px;
     padding: 7px;
     border-radius: 10px;
     background: rgba(10, 9, 22, 0.58);
@@ -268,6 +330,194 @@
     pointer-events: none;
   }
 
+  /* Compact vertical icon rail right next to a scene's clip collection */
+  .scene-side-rail {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 56px;
+  }
+
+  .desc-icon-btn {
+    position: relative;
+    appearance: none;
+    width: 54px;
+    min-height: 68px;
+    padding: 6px 4px;
+    border-radius: 10px;
+    border: 1px solid rgba(34, 211, 238, 0.42);
+    background: rgba(14, 24, 42, 0.92);
+    color: #e0f2fe;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+
+  .desc-icon-btn:hover,
+  .desc-icon-btn.active {
+    border-color: #22d3ee;
+    background: rgba(6, 182, 212, 0.26);
+    box-shadow: 0 0 14px rgba(34, 211, 238, 0.35);
+    color: #ffffff;
+  }
+
+  .desc-icon-emoji {
+    font-size: 20px;
+    line-height: 1;
+  }
+
+  .desc-icon-lbl {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+  }
+
+  .desc-dot {
+    display: none;
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #22d3ee;
+    box-shadow: 0 0 8px #22d3ee;
+  }
+
+  .desc-icon-btn.has-desc .desc-dot {
+    display: block;
+  }
+
+  /* Inline collapsible AI scene description drawer */
+  .scene-desc-drawer {
+    display: none;
+    margin-top: 9px;
+    padding: 11px 12px;
+    border-radius: 10px;
+    background: rgba(11, 19, 34, 0.96);
+    border: 1px solid rgba(34, 211, 238, 0.50);
+    border-left: 4px solid #06b6d4;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+  }
+
+  .scene-desc-drawer.open {
+    display: block;
+  }
+
+  .drawer-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #67e8f9;
+    margin-bottom: 8px;
+    letter-spacing: 0.02em;
+  }
+
+  .drawer-grid {
+    display: grid;
+    grid-template-columns: 1.7fr 64px 1.2fr 1.6fr;
+    gap: 8px;
+    align-items: end;
+    margin-bottom: 8px;
+  }
+
+  .drawer-field label {
+    display: block;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--sub);
+    margin-bottom: 3px;
+  }
+
+  .drawer-input, .drawer-textarea {
+    width: 100%;
+    background: #14192e;
+    color: #ffffff;
+    border: 1px solid rgba(103, 232, 249, 0.35);
+    border-radius: 7px;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-family: inherit;
+    outline: none;
+  }
+
+  .drawer-input:focus, .drawer-textarea:focus {
+    border-color: #22d3ee;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.22);
+  }
+
+  .drawer-color {
+    width: 100%;
+    height: 31px;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid rgba(103, 232, 249, 0.35);
+    background: #14192e;
+  }
+
+  .drawer-range-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 31px;
+  }
+
+  .drawer-range-wrap input[type="range"] {
+    flex: 1;
+    accent-color: #22d3ee;
+  }
+
+  .drawer-range-val {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #67e8f9;
+    min-width: 24px;
+    text-align: right;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  .drawer-textarea {
+    resize: vertical;
+    min-height: 60px;
+    line-height: 1.4;
+  }
+
+  .drawer-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .drawer-save-btn {
+    appearance: none;
+    border: 1px solid #67e8f9;
+    background: linear-gradient(135deg, #0891b2, #2563eb);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 6px 13px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+
+  .drawer-close-btn {
+    appearance: none;
+    border: 1px solid rgba(167, 139, 250, 0.4);
+    background: rgba(34, 28, 66, 0.9);
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+
   .clip-tile {
     position: relative;
     width: var(--tile-w, 134px);
@@ -276,7 +526,7 @@
     cursor: grab;
     touch-action: none;
     flex: 0 0 auto;
-    transition: transform 0.12s ease, box-shadow 0.12s ease, opacity 0.12s ease;
+    transition: transform 0.12s ease, box-shadow 0.12s ease, opacity 0.15s ease;
   }
 
   .clip-tile.tile-video {
@@ -289,6 +539,18 @@
     background: var(--tile-still-bg);
     border: 2px dashed #f59e0b;
     box-shadow: 0 3px 10px rgba(217, 119, 6, 0.22);
+  }
+
+  .clip-tile.tile-muted {
+    border: 2px dashed #ef4444 !important;
+    background: #1e1318 !important;
+    opacity: 0.62;
+    box-shadow: 0 2px 8px rgba(239, 68, 68, 0.22);
+  }
+
+  .clip-tile.tile-muted .thumb-box img,
+  .clip-tile.tile-muted .thumb-fallback {
+    filter: grayscale(85%) brightness(0.45);
   }
 
   .clip-tile:hover {
@@ -313,7 +575,6 @@
     aspect-ratio: 16 / 9;
     background: #0e0c1a;
     overflow: hidden;
-    pointer-events: none;
   }
 
   .thumb-box img {
@@ -338,6 +599,61 @@
     pointer-events: none;
   }
 
+  .muted-overlay {
+    display: none;
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(153, 27, 27, 0.92);
+    border: 1px solid #fca5a5;
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+    z-index: 4;
+    pointer-events: none;
+  }
+
+  .clip-tile.tile-muted .muted-overlay {
+    display: block;
+  }
+
+  .clip-mute-btn {
+    position: relative;
+    flex-shrink: 0;
+    z-index: 5;
+    pointer-events: auto;
+    touch-action: manipulation;
+    appearance: none;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    background: rgba(11, 9, 23, 0.86);
+    color: #f8fafc;
+    border-radius: 7px;
+    padding: 3px 7px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+    cursor: pointer !important;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+    transition: transform 0.12s ease, background 0.12s ease;
+  }
+
+  .clip-mute-btn:hover {
+    transform: scale(1.08);
+    border-color: #22d3ee;
+  }
+
+  .clip-tile.tile-muted .clip-mute-btn {
+    background: rgba(185, 28, 28, 0.95);
+    border-color: #fca5a5;
+    color: #ffffff;
+  }
+
   .clip-num {
     position: absolute;
     top: 4px;
@@ -355,6 +671,7 @@
     align-items: center;
     justify-content: center;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+    pointer-events: none;
   }
 
   .clip-type {
@@ -368,6 +685,7 @@
     letter-spacing: 0.03em;
     color: #ffffff;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
+    pointer-events: none;
   }
 
   .tile-video .clip-type {
@@ -386,7 +704,6 @@
     align-items: center;
     justify-content: space-between;
     gap: 4px;
-    pointer-events: none;
   }
 
   .tile-video .clip-foot {
@@ -399,7 +716,15 @@
     border-top: 1px solid rgba(245, 158, 11, 0.38);
   }
 
+  .clip-tile.tile-muted .clip-foot {
+    background: #271216;
+    border-top: 1px solid rgba(239, 68, 68, 0.4);
+  }
+
   .clip-name {
+    flex: 1;
+    min-width: 0;
+    pointer-events: none;
     font-size: 10.5px;
     font-weight: 600;
     color: #f8f6ff;
@@ -409,6 +734,7 @@
   }
 
   .clip-dur {
+    pointer-events: none;
     font-size: 10px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-weight: 700;
@@ -431,6 +757,12 @@
     transform: rotate(1deg) scale(1.03);
     box-shadow: 0 14px 34px rgba(0, 0, 0, 0.65), 0 0 18px rgba(34, 211, 238, 0.45);
   }
+
+  @media (max-width: 680px) {
+    .drawer-grid {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
 </style>
 </head>
 <body>
@@ -440,9 +772,9 @@
   const root = document.getElementById("root");
   let currentArgs = {};
   let beforeSnap = "";
-
-  // Active pointer drag state
   let activeDrag = null;
+  let muteSyncTimer = null;
+  let activeSceneName = "";
 
   function postToStreamlit(type, extra) {
     window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, extra || {}), "*");
@@ -459,9 +791,17 @@
   }
 
   function tileWidthPx(sizeKey) {
-    if (sizeKey === "compact") return "104px";
-    if (sizeKey === "large") return "170px";
-    return "134px";
+    if (sizeKey === "compact") return "112px";
+    if (sizeKey === "normal") return "150px";
+    if (sizeKey === "large") return "192px";
+    return "192px";
+  }
+
+  function clearMuteTimer() {
+    if (muteSyncTimer !== null) {
+      clearTimeout(muteSyncTimer);
+      muteSyncTimer = null;
+    }
   }
 
   function snapshotOrder() {
@@ -472,7 +812,8 @@
       const sName = r.dataset.sceneName || "";
       clipsMap[sName] = Array.from(r.querySelectorAll(".clip-tile")).map(t => t.dataset.fileId);
     });
-    return JSON.stringify({ sceneIds: sceneIds, clipsMap: clipsMap });
+    const mutedIds = Array.from(root.querySelectorAll('.clip-tile[data-muted="1"]')).map(t => t.dataset.fileId);
+    return JSON.stringify({ sceneIds: sceneIds, clipsMap: clipsMap, mutedIds: mutedIds });
   }
 
   function updatePendingUI() {
@@ -481,10 +822,10 @@
     if (btn) {
       if (dirty) {
         btn.classList.add("dirty");
-        btn.textContent = "💾 Volgorde Opslaan ●";
+        btn.textContent = muteSyncTimer !== null ? "⏳ Auto-opslaan…" : "💾 Nu Opslaan ●";
       } else {
         btn.classList.remove("dirty");
-        btn.textContent = "✓ Volgorde Actueel";
+        btn.textContent = "✓ Volgorde Opgeslagen";
       }
     }
   }
@@ -500,15 +841,27 @@
       const tiles = Array.from(row.querySelectorAll(".clip-tile"));
       const meta = row.querySelector(".scene-meta");
       let totalDur = 0;
+      let activeCnt = 0;
+      let mutedCnt = 0;
       tiles.forEach((t, cIdx) => {
         const cn = t.querySelector(".clip-num");
         if (cn) cn.textContent = String(cIdx + 1);
-        if (t.dataset.mediaType !== "image") {
-          totalDur += Number(t.dataset.durationSec || 0);
+        const isMuted = t.dataset.muted === "1";
+        if (isMuted) {
+          mutedCnt += 1;
+        } else {
+          activeCnt += 1;
+          if (t.dataset.mediaType !== "image") {
+            totalDur += Number(t.dataset.durationSec || 0);
+          }
         }
       });
       if (meta) {
-        meta.textContent = tiles.length + " clips • " + totalDur.toFixed(1) + "s";
+        if (mutedCnt > 0) {
+          meta.textContent = activeCnt + " actief • " + mutedCnt + " gemute • " + totalDur.toFixed(1) + "s";
+        } else {
+          meta.textContent = activeCnt + " clips • " + totalDur.toFixed(1) + "s";
+        }
       }
       if (grid) {
         const hint = grid.querySelector(".empty-hint");
@@ -530,6 +883,7 @@
   }
 
   function commitLayout() {
+    clearMuteTimer();
     renumberDOM();
     const afterSnap = snapshotOrder();
     if (afterSnap === beforeSnap) return;
@@ -541,22 +895,55 @@
       btn.textContent = "⏳ Opslaan...";
     }
 
+    const parsed = JSON.parse(afterSnap);
     if (currentArgs.mode === "scene_clips") {
       const fileIds = Array.from(root.querySelectorAll(".clip-tile")).map(t => t.dataset.fileId);
       setValue({
         action: "scene_clips_reorder",
         scene_name: currentArgs.scene_name || "",
-        file_ids: fileIds
+        file_ids: fileIds,
+        muted_ids: parsed.mutedIds
       });
       return;
     }
 
-    const parsed = JSON.parse(afterSnap);
     setValue({
       action: "board_reorder",
       scene_order: parsed.sceneIds,
-      clips_by_scene: parsed.clipsMap
+      clips_by_scene: parsed.clipsMap,
+      muted_ids: parsed.mutedIds,
+      active_scene_name: activeSceneName
     });
+  }
+
+  // Auto-save: every drop / mute is committed to the DB shortly after, so Preview always follows the sorter.
+  function scheduleAutoSave(delayMs) {
+    clearMuteTimer();
+    muteSyncTimer = setTimeout(function() {
+      muteSyncTimer = null;
+      if (activeDrag && activeDrag.started) {
+        scheduleAutoSave(300);
+        return;
+      }
+      commitLayout();
+    }, typeof delayMs === "number" ? delayMs : 450);
+    updatePendingUI();
+  }
+
+  function scheduleMuteSync() {
+    scheduleAutoSave(350);
+  }
+
+  function setActiveSceneUI(sceneName) {
+    Array.from(root.querySelectorAll(".scene-row")).forEach(r => {
+      const isAct = Boolean(sceneName) && (r.dataset.sceneName || "") === sceneName;
+      r.classList.toggle("scene-active", isAct);
+    });
+  }
+
+  function sceneNameOf(el) {
+    const row = el && el.closest ? el.closest(".scene-row") : null;
+    return row ? (row.dataset.sceneName || "") : "";
   }
 
   function sortVideosFirstLocally() {
@@ -569,6 +956,7 @@
     });
     renumberDOM();
     sendHeight();
+    if (snapshotOrder() !== beforeSnap) scheduleAutoSave(600);
   }
 
   function clearDropIndicators() {
@@ -598,6 +986,7 @@
     if (!activeDrag.started) {
       if (Math.hypot(dx, dy) < 5) return;
       activeDrag.started = true;
+      clearMuteTimer();
       document.body.classList.add("is-dragging");
       activeDrag.el.classList.add("dragging-source");
 
@@ -680,8 +1069,30 @@
     }
     cleanupDrag();
     if (drag.started) {
+      if (drag.kind === "clip") {
+        const touched = sceneNameOf(drag.el);
+        if (touched) activeSceneName = touched;
+      } else if (drag.kind === "scene" && drag.el && drag.el.dataset.sceneName) {
+        activeSceneName = drag.el.dataset.sceneName;
+      }
+      setActiveSceneUI(activeSceneName);
       renumberDOM();
       sendHeight();
+      if (snapshotOrder() !== beforeSnap) {
+        scheduleAutoSave(600);
+      }
+    } else if (drag.kind === "scene" && drag.el && drag.el.dataset.sceneName && currentArgs.mode !== "scene_clips") {
+      // Plain click on a scene header (no drag) -> make it the active scene for the Preview Module.
+      const nm = drag.el.dataset.sceneName;
+      if (nm !== activeSceneName) {
+        activeSceneName = nm;
+        setActiveSceneUI(activeSceneName);
+        if (snapshotOrder() !== beforeSnap) {
+          commitLayout();
+        } else {
+          setValue({ action: "select_scene", active_scene_name: nm });
+        }
+      }
     }
   }
 
@@ -692,11 +1103,13 @@
 
   function makeClipTile(clip, idx) {
     const isStill = clip.media_type === "image";
+    const isMuted = Boolean(clip.preview_muted);
     const tile = document.createElement("div");
-    tile.className = "clip-tile " + (isStill ? "tile-still" : "tile-video");
+    tile.className = "clip-tile " + (isStill ? "tile-still" : "tile-video") + (isMuted ? " tile-muted" : "");
     tile.dataset.fileId = clip.file_id;
     tile.dataset.mediaType = clip.media_type || "video";
     tile.dataset.durationSec = String(clip.duration_sec || 0);
+    tile.dataset.muted = isMuted ? "1" : "0";
     const tipParts = [(isStill ? "[STILL] " : "[VIDEO] ") + (clip.filename || "")];
     if (clip.prompt) tipParts.push(clip.prompt.slice(0, 140));
     tile.title = tipParts.join(" — ");
@@ -729,6 +1142,11 @@
     typ.textContent = isStill ? "📷 STILL" : "🎬 VIDEO";
     box.appendChild(typ);
 
+    const mutedOv = document.createElement("span");
+    mutedOv.className = "muted-overlay";
+    mutedOv.textContent = "🔇 GEMUTE";
+    box.appendChild(mutedOv);
+
     const foot = document.createElement("div");
     foot.className = "clip-foot";
     const nm = document.createElement("span");
@@ -737,14 +1155,47 @@
     const dr = document.createElement("span");
     dr.className = "clip-dur";
     dr.textContent = isStill ? "FOTO" : ((Number(clip.duration_sec || 0)).toFixed(1) + "s");
+
+    const muteBtn = document.createElement("button");
+    muteBtn.type = "button";
+    muteBtn.className = "clip-mute-btn";
+    function paintMute(m) {
+      muteBtn.textContent = m ? "🔇 Mute" : "🔊 Aan";
+      muteBtn.title = m
+        ? "Gemute: wordt NIET afgespeeld in de preview. Klik om weer aan te zetten."
+        : "Actief in preview. Klik om deze clip te muten (overslaan).";
+    }
+    paintMute(isMuted);
+    muteBtn.addEventListener("pointerdown", function(e) {
+      e.stopPropagation();
+    });
+    muteBtn.addEventListener("pointerup", function(e) {
+      e.stopPropagation();
+    });
+    muteBtn.addEventListener("click", function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const nextMuted = tile.dataset.muted !== "1";
+      tile.dataset.muted = nextMuted ? "1" : "0";
+      tile.classList.toggle("tile-muted", nextMuted);
+      paintMute(nextMuted);
+      const touched = sceneNameOf(tile);
+      if (touched) activeSceneName = touched;
+      setActiveSceneUI(activeSceneName);
+      renumberDOM();
+      scheduleAutoSave(350);
+    });
+
     foot.appendChild(nm);
     foot.appendChild(dr);
+    foot.appendChild(muteBtn);
 
     tile.appendChild(box);
     tile.appendChild(foot);
 
     tile.addEventListener("pointerdown", function(e) {
       if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest(".clip-mute-btn")) return;
       e.preventDefault();
       e.stopPropagation();
       activeDrag = {
@@ -795,34 +1246,40 @@
     title.textContent = isUnassigned ? "📦 Niet ingedeeld" : sc.name;
     left.appendChild(title);
 
-    const dur = clips.reduce((acc, c) => acc + (c.media_type !== "image" ? Number(c.duration_sec || 0) : 0), 0);
-    const meta = document.createElement("span");
-    meta.className = "scene-meta";
-    meta.textContent = clips.length + " clips • " + dur.toFixed(1) + "s";
-    left.appendChild(meta);
+    if (!isUnassigned && sc.notes && String(sc.notes).trim()) {
+      const np = document.createElement("span");
+      np.className = "scene-notes-pill";
+      const cleanNote = String(sc.notes).trim();
+      np.textContent = "📝 " + (cleanNote.length > 56 ? cleanNote.slice(0, 56) + "…" : cleanNote);
+      np.title = cleanNote;
+      left.appendChild(np);
+    }
+
+    if (!isUnassigned) {
+      const ab = document.createElement("span");
+      ab.className = "active-scene-badge";
+      ab.textContent = "✨ ACTIEF IN PREVIEW";
+      left.appendChild(ab);
+    }
 
     head.appendChild(left);
 
-    if (currentArgs.mode !== "scene_clips") {
-      const fBtn = document.createElement("button");
-      fBtn.type = "button";
-      fBtn.className = "focus-btn";
-      fBtn.textContent = "🔍 Open scène";
-      fBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
-      fBtn.addEventListener("click", function(e) {
-        e.stopPropagation();
-        setValue({
-          action: "focus_scene",
-          focus_scene_name: isUnassigned ? "Niet ingedeeld" : sc.name
-        });
-      });
-      head.appendChild(fBtn);
-    }
+    const activeClips = clips.filter(c => !c.preview_muted);
+    const mutedCount = clips.length - activeClips.length;
+    const dur = activeClips.reduce((acc, c) => acc + (c.media_type !== "image" ? Number(c.duration_sec || 0) : 0), 0);
+    const meta = document.createElement("span");
+    meta.className = "scene-meta";
+    meta.textContent = mutedCount > 0
+      ? (activeClips.length + " actief • " + mutedCount + " gemute • " + dur.toFixed(1) + "s")
+      : (activeClips.length + " clips • " + dur.toFixed(1) + "s");
+    head.appendChild(meta);
 
     if (!isUnassigned && currentArgs.mode !== "scene_clips") {
       head.addEventListener("pointerdown", function(e) {
         if (e.button !== 0) return;
-        if (e.target && e.target.closest && e.target.closest(".focus-btn")) return;
+        if (e.target && e.target.closest && e.target.closest("button, input, textarea, select, .desc-icon-btn, .scene-desc-drawer")) {
+          return;
+        }
         e.preventDefault();
         activeDrag = {
           kind: "scene",
@@ -838,6 +1295,9 @@
 
     row.appendChild(head);
 
+    const body = document.createElement("div");
+    body.className = "scene-body";
+
     const grid = document.createElement("div");
     grid.className = "clip-grid" + (clips.length === 0 ? " empty-drop" : "");
     if (clips.length === 0) {
@@ -848,14 +1308,184 @@
     } else {
       clips.forEach((c, cIdx) => grid.appendChild(makeClipTile(c, cIdx)));
     }
-    row.appendChild(grid);
+    body.appendChild(grid);
+
+    if (!isUnassigned && currentArgs.mode !== "scene_clips") {
+      const hasDesc = Boolean((sc.notes && String(sc.notes).trim()) || (sc.mood_tags && String(sc.mood_tags).trim()));
+
+      const rail = document.createElement("div");
+      rail.className = "scene-side-rail";
+
+      const descBtn = document.createElement("button");
+      descBtn.type = "button";
+      descBtn.className = "desc-icon-btn" + (hasDesc ? " has-desc" : "");
+      descBtn.title = hasDesc
+        ? ("Scène-beschrijving bekijken/bewerken: " + (sc.notes || sc.mood_tags))
+        : "Scène-beschrijving & AI-tags toevoegen";
+      descBtn.innerHTML =
+        '<span class="desc-dot"></span>' +
+        '<span class="desc-icon-emoji">📝</span>' +
+        '<span class="desc-icon-lbl">Tekst</span>';
+      descBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+      rail.appendChild(descBtn);
+      body.appendChild(rail);
+      row.appendChild(body);
+
+      const drawer = document.createElement("div");
+      drawer.className = "scene-desc-drawer";
+      drawer.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+
+      const dTitle = document.createElement("div");
+      dTitle.className = "drawer-title";
+      dTitle.textContent = "📝 AI Scène-Beschrijving & Sfeer — " + sc.name;
+      drawer.appendChild(dTitle);
+
+      const dGrid = document.createElement("div");
+      dGrid.className = "drawer-grid";
+
+      const fName = document.createElement("div");
+      fName.className = "drawer-field";
+      const lName = document.createElement("label");
+      lName.textContent = "Scène-naam";
+      const inpName = document.createElement("input");
+      inpName.type = "text";
+      inpName.className = "drawer-input";
+      inpName.value = sc.name || "";
+      fName.appendChild(lName);
+      fName.appendChild(inpName);
+      dGrid.appendChild(fName);
+
+      const fCol = document.createElement("div");
+      fCol.className = "drawer-field";
+      const lCol = document.createElement("label");
+      lCol.textContent = "Kleur";
+      const inpCol = document.createElement("input");
+      inpCol.type = "color";
+      inpCol.className = "drawer-color";
+      inpCol.value = sc.color || "#8b5cf6";
+      fCol.appendChild(lCol);
+      fCol.appendChild(inpCol);
+      dGrid.appendChild(fCol);
+
+      const fEng = document.createElement("div");
+      fEng.className = "drawer-field";
+      const lEng = document.createElement("label");
+      lEng.textContent = "Doel-energie (1–10)";
+      const rWrap = document.createElement("div");
+      rWrap.className = "drawer-range-wrap";
+      const inpEng = document.createElement("input");
+      inpEng.type = "range";
+      inpEng.min = "1";
+      inpEng.max = "10";
+      inpEng.value = String(sc.target_energy || 5);
+      const valEng = document.createElement("span");
+      valEng.className = "drawer-range-val";
+      valEng.textContent = inpEng.value;
+      inpEng.addEventListener("input", function() { valEng.textContent = inpEng.value; });
+      rWrap.appendChild(inpEng);
+      rWrap.appendChild(valEng);
+      fEng.appendChild(lEng);
+      fEng.appendChild(rWrap);
+      dGrid.appendChild(fEng);
+
+      const fTags = document.createElement("div");
+      fTags.className = "drawer-field";
+      const lTags = document.createElement("label");
+      lTags.textContent = "Sfeer / Mood-tags";
+      const inpTags = document.createElement("input");
+      inpTags.type = "text";
+      inpTags.className = "drawer-input";
+      inpTags.placeholder = "mistig, neon, dromerig...";
+      inpTags.value = sc.mood_tags || "";
+      fTags.appendChild(lTags);
+      fTags.appendChild(inpTags);
+      dGrid.appendChild(fTags);
+
+      drawer.appendChild(dGrid);
+
+      const fNotes = document.createElement("div");
+      fNotes.className = "drawer-field";
+      const lNotes = document.createElement("label");
+      lNotes.textContent = "AI Scène-Beschrijving (voor montage-regie & DaVinci Resolve)";
+      const taNotes = document.createElement("textarea");
+      taNotes.className = "drawer-textarea";
+      taNotes.placeholder = "Beschrijf personages, visuele sfeer, camera-stijl en emotionele rol van deze scène...";
+      taNotes.value = sc.notes || "";
+      fNotes.appendChild(lNotes);
+      fNotes.appendChild(taNotes);
+      drawer.appendChild(fNotes);
+
+      const dActs = document.createElement("div");
+      dActs.className = "drawer-actions";
+
+      const clsBtn = document.createElement("button");
+      clsBtn.type = "button";
+      clsBtn.className = "drawer-close-btn";
+      clsBtn.textContent = "✕ Sluiten";
+      clsBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        drawer.classList.remove("open");
+        descBtn.classList.remove("active");
+        requestAnimationFrame(sendHeight);
+        setTimeout(sendHeight, 60);
+      });
+
+      const savBtn = document.createElement("button");
+      savBtn.type = "button";
+      savBtn.className = "drawer-save-btn";
+      savBtn.textContent = "💾 Beschrijving Opslaan";
+      savBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        savBtn.textContent = "⏳ Opslaan...";
+        setValue({
+          action: "save_scene_meta",
+          scene_id: sc.scene_id,
+          name: (inpName.value || "").trim() || sc.name,
+          color: inpCol.value || sc.color || "#8b5cf6",
+          mood_tags: (inpTags.value || "").trim(),
+          target_energy: Number(inpEng.value || 5),
+          notes: (taNotes.value || "").trim()
+        });
+      });
+
+      dActs.appendChild(clsBtn);
+      dActs.appendChild(savBtn);
+      drawer.appendChild(dActs);
+      row.appendChild(drawer);
+
+      descBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        const willOpen = !drawer.classList.contains("open");
+        Array.from(root.querySelectorAll(".scene-desc-drawer.open")).forEach(el => el.classList.remove("open"));
+        Array.from(root.querySelectorAll(".desc-icon-btn.active")).forEach(el => el.classList.remove("active"));
+        if (willOpen) {
+          drawer.classList.add("open");
+          descBtn.classList.add("active");
+          if (!(taNotes.value || "").trim()) {
+            setTimeout(function() { taNotes.focus(); }, 20);
+          }
+        }
+        requestAnimationFrame(sendHeight);
+        setTimeout(sendHeight, 60);
+      });
+    } else {
+      row.appendChild(body);
+    }
+
     return row;
   }
 
   function renderBoard(args) {
+    // A Streamlit re-render while an auto-save is pending: flush the local order first so it is never lost.
+    if (muteSyncTimer !== null && root.childElementCount > 0 && snapshotOrder() !== beforeSnap) {
+      commitLayout();
+      return;
+    }
+    clearMuteTimer();
     cleanupDrag();
     currentArgs = args || {};
-    root.style.setProperty("--tile-w", tileWidthPx(currentArgs.tile_size || "normal"));
+    activeSceneName = currentArgs.active_scene_name || "";
+    root.style.setProperty("--tile-w", tileWidthPx(currentArgs.tile_size || "large"));
     root.innerHTML = "";
 
     const top = document.createElement("div");
@@ -865,7 +1495,8 @@
     leg.className = "legend-row";
     leg.innerHTML =
       '<span class="legend-video">🎬 VIDEO (cyaan — eerst)</span>' +
-      '<span class="legend-still">📷 STILL / FOTO (goud — daarna)</span>';
+      '<span class="legend-still">📷 STILL / FOTO (goud — daarna)</span>' +
+      '<span class="legend-muted">🔇 GEMUTE (uit preview)</span>';
     top.appendChild(leg);
 
     const acts = document.createElement("div");
@@ -888,7 +1519,7 @@
     const svBtn = document.createElement("button");
     svBtn.type = "button";
     svBtn.className = "tool-btn btn-save";
-    svBtn.textContent = "✓ Volgorde Actueel";
+    svBtn.textContent = "✓ Volgorde Opgeslagen";
     svBtn.addEventListener("click", commitLayout);
     acts.appendChild(svBtn);
 
@@ -913,6 +1544,7 @@
       root.appendChild(makeSceneRow({ name: "Niet ingedeeld" }, scenes.length, unassignedClips, true));
     }
 
+    setActiveSceneUI(activeSceneName);
     beforeSnap = snapshotOrder();
     updatePendingUI();
     requestAnimationFrame(sendHeight);

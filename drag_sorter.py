@@ -27,8 +27,9 @@ def _get_component() -> Any:
 def render_drag_board(
     scenes_payload: list[dict[str, Any]],
     clips_by_scene: dict[str, list[dict[str, Any]]],
-    tile_size: str = "normal",
+    tile_size: str = "large",
     key: str = "drag_board",
+    active_scene_name: str = "",
 ) -> dict[str, Any] | None:
     """Render full visual scene & clip drag-and-drop board."""
     comp = _get_component()
@@ -39,6 +40,7 @@ def render_drag_board(
         scenes=scenes_payload,
         clips_by_scene=clips_by_scene,
         tile_size=tile_size,
+        active_scene_name=active_scene_name or "",
         key=key,
         default=None,
     )
@@ -49,7 +51,7 @@ def render_scene_clip_sorter(
     scene_name: str,
     clips_payload: list[dict[str, Any]],
     scene_color: str = "#8b5cf6",
-    tile_size: str = "normal",
+    tile_size: str = "large",
     key: str = "drag_scene_clips",
 ) -> dict[str, Any] | None:
     """Render horizontal drag-and-drop clip sorter for a single focused scene."""

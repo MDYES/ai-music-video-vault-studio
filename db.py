@@ -31,6 +31,7 @@ MEDIA_EXTRA_COLUMNS: dict[str, str] = {
     "dominant_color": "TEXT DEFAULT ''",
     "still_motion_preset": "TEXT DEFAULT 'auto'",
     "analyzed_at": "TEXT DEFAULT ''",
+    "preview_muted": "INTEGER DEFAULT 0",
 }
 
 SCENE_EXTRA_COLUMNS: dict[str, str] = {
@@ -453,9 +454,11 @@ def apply_board_layout(
     conn: sqlite3.Connection,
     ordered_scene_ids: list[str],
     clips_by_scene: dict[str, list[str]],
+    muted_ids: list[str] | set[str] | None = None,
 ) -> None:
-    """Atomically apply visual drag-board scene order (1, 2, 3...) and per-scene clip assignment + order."""
+    """Atomically apply visual drag-board scene order (1, 2, 3...), per-scene clip order, and optional mute flags."""
     now = utc_now_iso()
+    muted_set = set(muted_ids) if muted_ids is not None else None
 
     def _do(cn: sqlite3.Connection) -> None:
         for idx, sid in enumerate(ordered_scene_ids, start=1):
@@ -466,14 +469,45 @@ def apply_board_layout(
         for scene_name, file_ids in clips_by_scene.items():
             clean_lbl = (scene_name or "").strip()
             for pos, fid in enumerate(file_ids, start=1):
-                cn.execute(
-                    "UPDATE media_assets SET scene_label = ?, scene_order = ? WHERE file_id = ?",
-                    (clean_lbl, pos, fid),
-                )
+                if muted_set is not None:
+                    cn.execute(
+                        "UPDATE media_assets SET scene_label = ?, scene_order = ?, preview_muted = ? WHERE file_id = ?",
+                        (clean_lbl, pos, 1 if fid in muted_set else 0, fid),
+                    )
+                else:
+                    cn.execute(
+                        "UPDATE media_assets SET scene_label = ?, scene_order = ? WHERE file_id = ?",
+                        (clean_lbl, pos, fid),
+                    )
         cn.commit()
 
     _run_with_io_retry(conn, _do)
     sync_scenes_json(conn)
+    sync_json_and_sidecar(conn)
+
+
+def set_asset_preview_muted(conn: sqlite3.Connection, file_id: str, muted: bool) -> None:
+    """Persist mute-for-preview toggle for a single asset."""
+    val = 1 if muted else 0
+    _run_with_io_retry(
+        conn,
+        lambda cn: (cn.execute("UPDATE media_assets SET preview_muted = ? WHERE file_id = ?", (val, file_id)), cn.commit()),
+    )
+    sync_json_and_sidecar(conn)
+
+
+def set_assets_preview_muted_batch(conn: sqlite3.Connection, file_ids: list[str], muted: bool) -> None:
+    """Bulk update preview_muted flag for a list of assets."""
+    if not file_ids:
+        return
+    val = 1 if muted else 0
+
+    def _do(cn: sqlite3.Connection) -> None:
+        for fid in file_ids:
+            cn.execute("UPDATE media_assets SET preview_muted = ? WHERE file_id = ?", (val, fid))
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
     sync_json_and_sidecar(conn)
 
 
@@ -573,6 +607,7 @@ def _decode_asset_row(
     d["scene_description"] = (sc.get("notes") or "") if sc else ""
     d["scene_mood_tags"] = (sc.get("mood_tags") or "") if sc else ""
     d["scene_target_energy"] = int(sc["target_energy"]) if sc and sc.get("target_energy") is not None else 5
+    d["preview_muted"] = bool(int(d.get("preview_muted") or 0))
     return d
 
 
@@ -931,6 +966,50 @@ def sort_assets(assets: list[dict[str, Any]], sort_option: str) -> list[dict[str
     return items
 
 
+def order_assets_by_scene_sorter(
+    assets: list[dict[str, Any]],
+    scenes: list[dict[str, Any]],
+    scope_scene: str | None = None,
+    include_unassigned: bool = False,
+    exclude_muted: bool = False,
+) -> list[dict[str, Any]]:
+    """Return assets in exact Scene-Sorter order (Scene 1->2->3... then videos-first + clip #)."""
+    scene_rank = {sc["name"]: idx for idx, sc in enumerate(scenes, start=1)}
+    selected: list[dict[str, Any]] = []
+    for a in assets:
+        lbl = (a.get("scene_label") or "").strip()
+        if scope_scene is not None:
+            if lbl != scope_scene:
+                continue
+        elif not include_unassigned and scenes and lbl not in scene_rank:
+            continue
+        if exclude_muted and bool(a.get("preview_muted")):
+            continue
+        selected.append(a)
+
+    def _sc_ord(a: dict[str, Any]) -> int:
+        try:
+            v = a.get("scene_order")
+            return int(v) if v is not None else 999
+        except (TypeError, ValueError):
+            return 999
+
+    def _key(a: dict[str, Any]) -> tuple:
+        sc_ord = _sc_ord(a)
+        is_manual = 0 if sc_ord < 999 else 1
+        return (
+            scene_rank.get((a.get("scene_label") or "").strip(), 999999),
+            is_manual,
+            sc_ord if sc_ord < 999 else 999,
+            0 if a.get("media_type") != "image" else 1,
+            str(a.get("created_at") or ""),
+            str(a.get("filename") or ""),
+        )
+
+    selected.sort(key=_key)
+    return selected
+
+
 def export_agent_manifest(
     filtered_assets: list[dict[str, Any]],
     sort_option: str,
@@ -985,6 +1064,7 @@ def export_agent_manifest(
                 "scene_description": c.get("scene_description", ""),
                 "scene_mood_tags": c.get("scene_mood_tags", ""),
                 "scene_target_energy": c.get("scene_target_energy", 5),
+                "preview_muted": bool(c.get("preview_muted")),
                 "file_id": c["file_id"],
                 "abs_path": str(v_dir / c["rel_path"]),
                 "media_type": c["media_type"],

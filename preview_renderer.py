@@ -43,6 +43,8 @@ def _render_slot_ffmpeg(
     preset: str,
     vault_dir: Path,
 ) -> Path:
+    # Uniform timescale across all segments so concat -c copy plays/seeks cleanly.
+    ts = max(1000, int(round(float(fps) * 1000)))
     src_path = vault_dir / asset["rel_path"]
     dur = max(0.08, float(slot["duration_sec"]))
     is_still = slot.get("v1_media_type") == "image"
@@ -63,7 +65,9 @@ def _render_slot_ffmpeg(
             "-t", f"{dur:.4f}",
             "-r", f"{fps:.4f}",
             "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
-            "-pix_fmt", "yuv420p", "-an", str(out_path),
+            "-pix_fmt", "yuv420p", "-an",
+            "-video_track_timescale", str(ts),
+            str(out_path),
         ]
     else:
         in_sec = max(0.0, float(slot.get("v1_in_sec") or 0.0))
@@ -83,7 +87,9 @@ def _render_slot_ffmpeg(
             "-vf", ",".join(vf_parts),
             "-r", f"{fps:.4f}",
             "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
-            "-an", str(out_path),
+            "-pix_fmt", "yuv420p", "-an",
+            "-video_track_timescale", str(ts),
+            str(out_path),
         ]
 
     subprocess.run(cmd, check=True)
@@ -127,7 +133,7 @@ def _render_timeline_ffmpeg(
             continue
         key_str = (
             f"{s['v1_file_id']}|{s.get('v1_in_sec',0)}|{s['duration_sec']}|{s.get('v1_speed',1)}|"
-            f"{s.get('v1_still_motion','')}|{s.get('v1_still_subtlety',1)}|{w}x{h}@{fps}|{crf}"
+            f"{s.get('v1_still_motion','')}|{s.get('v1_still_subtlety',1)}|{w}x{h}@{fps}|{crf}|ts1"
         )
         seg_path = config.SEGMENTS_CACHE_DIR / f"seg_{_segment_cache_key(key_str)}.mp4"
         if not seg_path.exists() or seg_path.stat().st_size == 0:
@@ -471,8 +477,12 @@ def render_timeline_preview(
 def select_assets_for_preview(
     ordered_assets: list[dict[str, Any]],
     stills_weight_pct: int = 0,
+    exclude_muted: bool = True,
 ) -> list[dict[str, Any]]:
     """Select video clips and optional stills (0% = video-only, 100% = equal weight with video)."""
+    if exclude_muted:
+        ordered_assets = [a for a in ordered_assets if not bool(a.get("preview_muted"))]
+
     pct = max(0, min(100, int(stills_weight_pct)))
     if pct >= 100:
         return list(ordered_assets)
@@ -504,12 +514,19 @@ def render_storyboard_preview(
     vault_dir: Path | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     stills_weight_pct: int | None = None,
+    exclude_muted: bool = True,
 ) -> Path:
     """Render a quick reel preview directly from sorted storyboard/scene selection (no music needed)."""
+    if exclude_muted:
+        ordered_assets = [a for a in ordered_assets if not bool(a.get("preview_muted"))]
     if stills_weight_pct is not None:
-        ordered_assets = select_assets_for_preview(ordered_assets, stills_weight_pct)
+        ordered_assets = select_assets_for_preview(
+            ordered_assets,
+            stills_weight_pct,
+            exclude_muted=False,
+        )
     if not ordered_assets:
-        raise ValueError("Geen clips beschikbaar voor preview met huidige stills-instelling.")
+        raise ValueError("Geen clips beschikbaar voor preview met huidige stills-instelling (of alles is gemute).")
 
     slots = []
     cur_t = 0.0

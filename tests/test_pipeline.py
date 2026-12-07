@@ -1,0 +1,1026 @@
+"""Comprehensive end-to-end verification suite for AI Video Vault — Alchemist Studio."""
+from __future__ import annotations
+
+import ast
+import importlib
+import json
+import os
+import py_compile
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import av
+from PIL import Image
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from tests.generate_synthetic_vault import create_synthetic_vault  # noqa: E402
+
+
+class TestAlchemistStudioPipeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="vault_test_")
+        cls.vault_dir = Path(cls._tmpdir.name)
+        cls.paths = create_synthetic_vault(cls.vault_dir)
+
+        os.environ["AI_VAULT_DIR"] = str(cls.vault_dir)
+        import config
+        importlib.reload(config)
+        cls.config = config
+        config.ensure_dirs()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmpdir.cleanup()
+
+    def test_01_db_migration_and_helpers(self) -> None:
+        import db
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        self.assertEqual(len(assets), 8)
+
+        # Verify all new columns exist after safe ALTER TABLE migration
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(media_assets)").fetchall()}
+        for expected in (
+            "auto_motion_energy",
+            "motion_curve_json",
+            "best_in_sec",
+            "avg_brightness",
+            "dominant_color",
+            "still_motion_preset",
+        ):
+            self.assertIn(expected, cols)
+
+        # Verify sidecar + catalog.json sync
+        first = assets[0]
+        db.sync_json_and_sidecar(conn, first["file_id"], "Bijgewerkte AI prompt", first["rel_path"])
+        self.assertTrue(self.config.JSON_PATH.exists())
+        sidecar = (self.vault_dir / first["rel_path"]).with_suffix(".txt")
+        self.assertTrue(sidecar.exists())
+        self.assertEqual(sidecar.read_text(encoding="utf-8"), "Bijgewerkte AI prompt")
+
+        # Verify filtering, sorting & agent manifest export
+        vids = db.filter_assets(assets, media_filter="video")
+        self.assertEqual(len(vids), 5)
+        sorted_by_ord = db.sort_assets(assets, db.SORT_OPTIONS[0])
+        self.assertLessEqual(sorted_by_ord[0]["scene_order"], sorted_by_ord[-1]["scene_order"])
+
+        manifest = db.export_agent_manifest(sorted_by_ord, db.SORT_OPTIONS[0])
+        self.assertEqual(manifest["total_clips"], 8)
+        self.assertTrue(self.config.MANIFEST_PATH.exists())
+        conn.close()
+
+    def test_02_still_motion_invariants_and_libavfilter(self) -> None:
+        import still_motion
+
+        for profile in still_motion.PROFILE_KEYS:
+            for subtlety in (0.5, 1.0, 1.5):
+                kfs = still_motion.compute_still_keyframes(profile, duration_sec=4.0, subtlety=subtlety)
+                self.assertGreaterEqual(len(kfs), 2)
+                for kf in kfs:
+                    scale = kf["scale"]
+                    max_shift = max(0.0, (scale - 1.0) * 50.0 * 0.90) + 1e-3
+                    self.assertGreaterEqual(scale, 1.0)
+                    self.assertLessEqual(abs(kf["pos_x"]), max_shift)
+                    self.assertLessEqual(abs(kf["pos_y"]), max_shift)
+
+            # Execute EVERY profile through real PyAV libavfilter zoompan graph
+            zp_args = still_motion.build_zoompan_args(
+                out_w=160, out_h=90, duration_sec=0.5, fps=24.0, profile_name=profile, subtlety=1.0
+            )
+            g = av.filter.Graph()
+            src = g.add_buffer(width=320, height=180, format="rgb24", time_base="1/24")
+            zp = g.add("zoompan", zp_args)
+            fmt = g.add("format", "rgb24")
+            sink = g.add("buffersink")
+            src.link_to(zp)
+            zp.link_to(fmt)
+            fmt.link_to(sink)
+            g.configure()
+
+            vf = av.VideoFrame.from_image(Image.new("RGB", (320, 180), (60, 90, 140)))
+            vf.pts = 0
+            src.push(vf)
+            src.push(None)
+            pulled = []
+            while True:
+                try:
+                    pulled.append(sink.pull())
+                except (av.BlockingIOError, av.EOFError):
+                    break
+            self.assertEqual(len(pulled), 12, f"Profile {profile} rendered {len(pulled)} frames instead of 12")
+
+    def test_03_audio_analyzer_beat_and_ambient(self) -> None:
+        import audio_analyzer
+        import db
+
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+        self.assertAlmostEqual(beat_trk["duration_sec"], 16.0, delta=0.2)
+        self.assertTrue(beat_trk["is_beat_driven"], f"Expected beat-driven track, got {beat_trk['beat_clarity']}")
+        self.assertAlmostEqual(beat_trk["bpm"], 120.0, delta=4.5)
+        self.assertGreaterEqual(len(beat_trk["beats"]), 20)
+        self.assertGreaterEqual(len(beat_trk["sections"]), 3)
+        self.assertTrue(all(0.0 <= p["v"] <= 10.0 for p in beat_trk["energy_curve"]))
+
+        amb_trk = audio_analyzer.analyze_music_track(self.paths["ambient_wav"])
+        self.assertAlmostEqual(amb_trk["duration_sec"], 16.0, delta=0.2)
+        self.assertFalse(amb_trk["is_beat_driven"], f"Ambient drone misclassified as beat-driven ({amb_trk['beat_clarity']})")
+        self.assertGreaterEqual(len(amb_trk["phrases"]), 2)
+
+        conn = db.get_conn()
+        db.save_music_track(conn, beat_trk)
+        db.save_music_track(conn, amb_trk)
+        saved = db.list_music_tracks(conn)
+        self.assertEqual(len(saved), 2)
+        conn.close()
+
+    def test_04_video_and_still_analyzer(self) -> None:
+        import db
+        import video_analyzer
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        by_id = {}
+        for a in assets:
+            res = video_analyzer.analyze_media_asset(self.vault_dir / a["rel_path"], a["media_type"])
+            self.assertNotIn("error", res, f"Analysis error on {a['filename']}: {res}")
+            self.assertRegex(res["dominant_color"], r"^#[0-9a-f]{6}$")
+            self.assertTrue(0.0 <= res["avg_brightness"] <= 1.0)
+            db.update_asset_analysis(conn, a["file_id"], res)
+            by_id[a["file_id"]] = res
+
+        # Fast action video MUST score higher auto_motion_energy than slow calm forest video!
+        self.assertGreater(
+            by_id["vid_03"]["auto_motion_energy"],
+            by_id["vid_01"]["auto_motion_energy"],
+        )
+        conn.close()
+
+    def test_05_edit_engine_all_presets_and_constraints(self) -> None:
+        import audio_analyzer
+        import db
+        import edit_engine
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+        amb_trk = audio_analyzer.analyze_music_track(self.paths["ambient_wav"])
+
+        # Test all 5 presets for frame-exact contiguity and V2 runner-up diversity
+        for preset_key in edit_engine.PRESETS:
+            s = edit_engine.settings_from_preset(preset_key)
+            trk = amb_trk if preset_key == "cinematic_projection" else beat_trk
+            tl = edit_engine.generate_timeline(assets, trk, s)
+            slots = tl["slots"]
+            self.assertGreaterEqual(len(slots), 1)
+            self.assertAlmostEqual(slots[0]["start_sec"], 0.0, places=4)
+            self.assertAlmostEqual(slots[-1]["end_sec"], trk["duration_sec"], delta=0.1)
+            for i in range(len(slots) - 1):
+                self.assertAlmostEqual(slots[i]["end_sec"], slots[i + 1]["start_sec"], places=4)
+            for sl in slots:
+                self.assertNotEqual(sl["v1_file_id"], sl["v2_file_id"])
+
+        # Strobe exploration must produce shorter average cut durations than cinematic projection
+        tl_cine = edit_engine.generate_timeline(
+            assets, beat_trk, edit_engine.settings_from_preset("cinematic_projection")
+        )
+        tl_strobe = edit_engine.generate_timeline(
+            assets, beat_trk, edit_engine.settings_from_preset("psychedelic_strobe")
+        )
+        self.assertLess(tl_strobe["summary"]["avg_cut_sec"], tl_cine["summary"]["avg_cut_sec"])
+        self.assertGreater(tl_strobe["summary"]["strobe_cuts"], 0)
+
+        # Strict story_order_lock=100 must keep scene_order monotonic non-decreasing
+        s_story = edit_engine.EditSettings(story_order_lock=100, music_adherence=60, strobe_bpm_exploration=0)
+        tl_story = edit_engine.generate_timeline(assets, beat_trk, s_story)
+        orders = [sl["v1_scene_order"] for sl in tl_story["slots"]]
+        self.assertEqual(orders, sorted(orders))
+
+        # A/B/C takes + swap_slot_with_v2 + locked slot preservation
+        takes = edit_engine.generate_abc_takes(assets, beat_trk, edit_engine.settings_from_preset("alchemist_auto"))
+        self.assertEqual(set(takes.keys()), {"A", "B", "C"})
+        swapped = edit_engine.swap_slot_with_v2(takes["A"], 0)
+        self.assertEqual(swapped["slots"][0]["v1_file_id"], takes["A"]["slots"][0]["v2_file_id"])
+        self.assertTrue(swapped["slots"][0]["locked"])
+        locked_map = {0: swapped["slots"][0]}
+        regen = edit_engine.generate_timeline(assets, beat_trk, edit_engine.settings_from_preset("beat_locked"), locked_slots=locked_map)
+        self.assertEqual(regen["slots"][0]["v1_file_id"], swapped["slots"][0]["v1_file_id"])
+        conn.close()
+
+    def test_06_fcpxml_exporter_complete(self) -> None:
+        import audio_analyzer
+        import db
+        import edit_engine
+        from exporters.fcpxml_exporter import export_fcpxml
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        assets_by_id = {a["file_id"]: a for a in assets}
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+
+        # Use settings that include dissolves, stills, retimes, V2 runner-ups, V3 flashes, and markers
+        settings = edit_engine.EditSettings(
+            mode="narrative_arc",
+            stills_ratio_target=45,
+            cross_dissolve_calm=85,
+            strobe_bpm_exploration=70,
+            enable_v2_runner_ups=True,
+            enable_v3_flashes=True,
+        )
+        tl = edit_engine.generate_timeline(assets, beat_trk, settings)
+        xml_path = self.config.EXPORTS_DIR / "test_4k_master.fcpxml"
+        export_fcpxml(
+            timeline=tl,
+            track=beat_trk,
+            assets_by_id=assets_by_id,
+            output_path=xml_path,
+            project_name="Test 4K Master",
+            format_key="yt_4k_24",
+            include_v2=True,
+            include_v3=True,
+            include_markers=True,
+            include_beat_markers=True,
+        )
+
+        raw = xml_path.read_text(encoding="utf-8")
+        self.assertTrue(raw.startswith('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>'))
+        root = ET.fromstring(raw.split("<!DOCTYPE fcpxml>\n", 1)[1])
+        self.assertEqual(root.tag, "fcpxml")
+        self.assertEqual(root.attrib["version"], "1.10")
+
+        fmt = root.find("./resources/format")
+        self.assertIsNotNone(fmt)
+        self.assertEqual(fmt.attrib["width"], "3840")
+        self.assertEqual(fmt.attrib["height"], "2160")
+
+        # Verify accented/space filenames are percent-encoded into valid file:// URIs
+        media_reps = [m.attrib["src"] for m in root.findall("./resources/asset/media-rep")]
+        self.assertTrue(all(u.startswith("file:///") and " " not in u for u in media_reps))
+        if any("Neon" in u for u in media_reps):
+            self.assertTrue(any("%20" in u for u in media_reps))
+
+        # Verify spine, V2 disabled clips, A1 audio track, markers, and Ken Burns keyframes
+        spine = root.find("./library/event/project/sequence/spine")
+        self.assertIsNotNone(spine)
+        v2_clips = spine.findall(".//*[@lane='1']")
+        self.assertGreater(len(v2_clips), 0)
+        self.assertTrue(all(c.attrib.get("enabled") == "0" for c in v2_clips))
+        a1_clips = spine.findall(".//*[@lane='-1']")
+        self.assertEqual(len(a1_clips), 1)
+        markers = spine.findall(".//marker")
+        self.assertGreater(len(markers), 0)
+        kfs = spine.findall(".//adjust-transform/param/keyframeAnimation/keyframe")
+        self.assertGreater(len(kfs), 0)
+        conn.close()
+
+    def test_07_preview_renderer_real_mp4(self) -> None:
+        import audio_analyzer
+        import db
+        import edit_engine
+        import preview_renderer
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        assets_by_id = {a["file_id"]: a for a in assets}
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+
+        # Force mix of video + stills + dissolves so PyAV/FFmpeg exercises every code path
+        settings = edit_engine.EditSettings(
+            mode="narrative_arc",
+            stills_ratio_target=45,
+            cross_dissolve_calm=75,
+            pacing_min_sec=1.5,
+            pacing_max_sec=3.0,
+        )
+        tl = edit_engine.generate_timeline(assets, beat_trk, settings)
+        out_mp4 = self.config.CACHE_DIR / "test_timeline_preview.mp4"
+        preview_renderer.render_timeline_preview(
+            tl,
+            beat_trk,
+            assets_by_id,
+            out_mp4,
+            start_sec=0.0,
+            end_sec=6.0,
+            resolution=(320, 180),
+            fps=24.0,
+        )
+        self.assertTrue(out_mp4.exists())
+        self.assertGreater(out_mp4.stat().st_size, 5000)
+
+        with av.open(str(out_mp4)) as container:
+            vstreams = [s for s in container.streams if s.type == "video"]
+            astreams = [s for s in container.streams if s.type == "audio"]
+            self.assertEqual(len(vstreams), 1)
+            self.assertEqual(len(astreams), 1)
+            frames = sum(1 for _ in container.decode(vstreams[0]))
+            self.assertGreater(frames, 48)
+
+        # Also verify Tab 1 storyboard preview (no music needed)
+        sb_mp4 = self.config.CACHE_DIR / "test_storyboard_preview.mp4"
+        preview_renderer.render_storyboard_preview(
+            assets[:3],
+            sb_mp4,
+            clip_sec=1.0,
+            resolution=(320, 180),
+            fps=24.0,
+        )
+        self.assertTrue(sb_mp4.exists())
+        with av.open(str(sb_mp4)) as container:
+            vstreams = [s for s in container.streams if s.type == "video"]
+            self.assertEqual(len(vstreams), 1)
+            frames = sum(1 for _ in container.decode(vstreams[0]))
+            self.assertGreaterEqual(frames, 24)
+        conn.close()
+
+    def test_08_ui_compilation_and_theme(self) -> None:
+        import ui_theme
+
+        self.assertIn("auroraBreath", ui_theme.OBSIDIAN_AURORA_CSS)
+        banner = ui_theme.render_banner("Test Title", "Test Subtitle")
+        self.assertIn("Test Title", banner)
+
+        py_files = [
+            PROJECT_ROOT / "config.py",
+            PROJECT_ROOT / "db.py",
+            PROJECT_ROOT / "still_motion.py",
+            PROJECT_ROOT / "audio_analyzer.py",
+            PROJECT_ROOT / "video_analyzer.py",
+            PROJECT_ROOT / "edit_engine.py",
+            PROJECT_ROOT / "preview_renderer.py",
+            PROJECT_ROOT / "ingest.py",
+            PROJECT_ROOT / "ui_theme.py",
+            PROJECT_ROOT / "drag_sorter.py",
+            PROJECT_ROOT / "studio_ui.py",
+            PROJECT_ROOT / "exporters" / "__init__.py",
+            PROJECT_ROOT / "exporters" / "fcpxml_exporter.py",
+            PROJECT_ROOT / "exporters" / "resolve_bridge.py",
+        ]
+        for f in py_files:
+            py_compile.compile(str(f), doraise=True)
+            ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+
+    def test_09_studio_ui_mock_runtime(self) -> None:
+        """Execute studio_ui.main() across all 5 contextual pages under a lightweight mock Streamlit/Plotly harness."""
+        import types
+
+        class _Ctx:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def __getattr__(self, name):
+                return self
+            def __call__(self, *args, **kwargs):
+                if name := kwargs.get("_return"):
+                    return name
+                return None
+
+        class _MockSt(types.ModuleType):
+            def __init__(self):
+                super().__init__("streamlit")
+                self.session_state = {}
+                self.sidebar = self
+                self.components = types.SimpleNamespace(
+                    v1=types.SimpleNamespace(
+                        declare_component=lambda *a, **kw: (lambda **k: None)
+                    )
+                )
+
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+            def set_page_config(self, **kwargs): pass
+            def markdown(self, *a, **kw): pass
+            def title(self, *a, **kw): pass
+            def subheader(self, *a, **kw): pass
+            def caption(self, *a, **kw): pass
+            def info(self, *a, **kw): pass
+            def success(self, *a, **kw): pass
+            def warning(self, *a, **kw): pass
+            def divider(self, *a, **kw): pass
+            def metric(self, *a, **kw): pass
+            def image(self, *a, **kw): pass
+            def video(self, *a, **kw): pass
+            def audio(self, *a, **kw): pass
+            def plotly_chart(self, *a, **kw): pass
+            def rerun(self): pass
+            def spinner(self, *a, **kw): return _Ctx()
+            def container(self, *a, **kw): return _Ctx()
+            def expander(self, *a, **kw): return _Ctx()
+            def form(self, *a, **kw): return _Ctx()
+            def progress(self, *a, **kw):
+                obj = types.SimpleNamespace(progress=lambda *a, **k: None, empty=lambda: None)
+                return obj
+            def columns(self, spec, **kw):
+                n = spec if isinstance(spec, int) else len(spec)
+                return [self for _ in range(n)]
+            def tabs(self, names):
+                return [self for _ in names]
+            def selectbox(self, label, options, index=0, **kw):
+                opts = list(options)
+                return opts[index] if opts else None
+            def radio(self, label, options, index=0, **kw):
+                opts = list(options)
+                return opts[index] if opts else None
+            def slider(self, label, min_value, max_value, value, *a, **kw):
+                return value
+            def number_input(self, label, min_value=0, max_value=999, value=0, *a, **kw):
+                return value
+            def checkbox(self, label, value=False, **kw):
+                return value
+            def toggle(self, label, value=False, **kw):
+                return value
+            def color_picker(self, label, value="#8b5cf6", **kw):
+                return value
+            def text_input(self, label, value="", **kw):
+                return value
+            def text_area(self, label, value="", **kw):
+                return value
+            def multiselect(self, label, options, default=None, **kw):
+                return list(default) if default is not None else []
+            def toast(self, *a, **kw):
+                pass
+            def button(self, *a, **kw):
+                return False
+            def form_submit_button(self, *a, **kw):
+                return False
+            def download_button(self, *a, **kw):
+                return False
+            def file_uploader(self, *a, **kw):
+                return None
+
+        class _MockFig:
+            def add_vrect(self, *a, **kw): pass
+            def add_trace(self, *a, **kw): pass
+            def add_shape(self, *a, **kw): pass
+            def update_layout(self, *a, **kw): pass
+            def update_xaxes(self, *a, **kw): pass
+            def update_yaxes(self, *a, **kw): pass
+
+        mock_st = _MockSt()
+        mock_plotly = types.ModuleType("plotly")
+        mock_go = types.ModuleType("plotly.graph_objects")
+        mock_go.Figure = lambda *a, **kw: _MockFig()
+        mock_go.Scatter = lambda *a, **kw: ("scatter", kw)
+        mock_plotly.graph_objects = mock_go
+
+        orig_st = sys.modules.get("streamlit")
+        orig_pl = sys.modules.get("plotly")
+        orig_go = sys.modules.get("plotly.graph_objects")
+        sys.modules["streamlit"] = mock_st
+        sys.modules["plotly"] = mock_plotly
+        sys.modules["plotly.graph_objects"] = mock_go
+
+        try:
+            import audio_analyzer
+            import db
+            import drag_sorter
+            import edit_engine
+            import studio_ui
+
+            importlib.reload(drag_sorter)
+            importlib.reload(studio_ui)
+            conn = db.get_conn()
+            assets = db.fetch_assets(conn)
+            beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+            db.save_music_track(conn, beat_trk)
+            conn.close()
+
+            # Pre-seed an active take so all 5 pages exercise full rendering
+            tl = edit_engine.generate_timeline(assets, beat_trk, edit_engine.settings_from_preset("alchemist_auto"))
+            mock_st.session_state["takes"] = {"A": tl}
+            mock_st.session_state["active_take_key"] = "A"
+            mock_st.session_state["active_track_id"] = beat_trk["track_id"]
+
+            for page_key in ("vault", "scene_studio", "music", "director", "export"):
+                mock_st.session_state["active_page"] = page_key
+                studio_ui.main()
+
+            fig_m = studio_ui._plot_music_dynamics(beat_trk)
+            fig_n = studio_ui._plot_nle_timeline(tl, beat_trk)
+            self.assertIsNotNone(fig_m)
+            self.assertIsNotNone(fig_n)
+        finally:
+            for mod_name, orig in (("streamlit", orig_st), ("plotly", orig_pl), ("plotly.graph_objects", orig_go)):
+                if orig is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = orig
+
+    def test_10_ingest_downloads_and_inbox(self) -> None:
+        """Verify bulletproof Downloads + 00_inbox ingest, identical mtime safety, dedup & audio routing."""
+        import shutil
+        import db
+        import ingest
+        from tests.generate_synthetic_vault import _write_test_mp4, _write_test_png, _write_wav_120bpm
+
+        dl_dir = self.vault_dir / "_mock_downloads"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        inbox_sub = self.vault_dir / "00_inbox" / "archief_batch"
+        inbox_sub.mkdir(parents=True, exist_ok=True)
+
+        # 1. Create AI files with IDENTICAL mtime + .txt sidecars (tests zero file_id / dest collisions!)
+        v1 = _write_test_mp4(dl_dir / "kling_20261204_Creation__1618_0.mp4", 2.0, (40, 100, 180), 1.5)
+        (dl_dir / "kling_20261204_Creation__1618_0.txt").write_text("Tracking shot through neon mist @hero", encoding="utf-8")
+
+        v2 = _write_test_mp4(dl_dir / "kling_20261204_Creation__1626_0.mp4", 2.0, (190, 50, 90), 3.0)
+        (dl_dir / "kling_20261204_Creation__1626_0.txt").write_text("Push in close-up @hero", encoding="utf-8")
+
+        p1 = _write_test_png(dl_dir / "kling_20261204_Creation__1618_0.png", (60, 160, 120), high_detail=True)
+        (dl_dir / "kling_20261204_Creation__1618_0.txt").write_text("Still keyframe @hero", encoding="utf-8")
+
+        # Duplicate of v1 in Downloads (same content, different AI filename)
+        v1_dup = dl_dir / "veo_duplicate_clip.mp4"
+        shutil.copyfile(v1, v1_dup)
+        (dl_dir / "veo_duplicate_clip.txt").write_text("Duplicate sidecar", encoding="utf-8")
+
+        # Non-AI file in Downloads MUST be ignored
+        non_ai = _write_test_mp4(dl_dir / "vacation_family_movie.mp4", 1.5, (10, 10, 10), 0.1)
+
+        # Force identical mtime across v1, v2, p1
+        fixed_ts = 1764865000.0
+        for fp in (v1, v2, p1):
+            os.utime(fp, (fixed_ts, fixed_ts))
+
+        # 2. Drop an archive clip + music stem into 00_inbox/archief_batch
+        _write_test_png(inbox_sub / "oud_archief_frame.png", (120, 80, 200))
+        _write_wav_120bpm(inbox_sub / "nieuwe_stem.wav", duration_sec=4.0)
+
+        summary = ingest.run_ingest(downloads_dir=dl_dir, vault_dir=self.vault_dir, notify_mac=False)
+        self.assertEqual(summary["errors"], [])
+        self.assertEqual(summary["ingested"], 4)     # v1, v2, p1, oud_archief_frame
+        self.assertEqual(summary["duplicates"], 1)   # v1_dup removed cleanly
+        self.assertEqual(summary["audio_moved"], 1)  # nieuwe_stem.wav -> 04_audio_stems
+
+        # Verify Downloads cleaned of AI files + sidecars, while non-AI remained untouched
+        self.assertFalse(v1.exists())
+        self.assertFalse(v2.exists())
+        self.assertFalse(p1.exists())
+        self.assertFalse(v1_dup.exists())
+        self.assertFalse((dl_dir / "kling_20261204_Creation__1618_0.txt").exists())
+        self.assertTrue(non_ai.exists())
+
+        # Verify audio stem moved into 04_audio_stems
+        self.assertTrue((self.vault_dir / "04_audio_stems" / "nieuwe_stem.wav").exists())
+
+        # Verify DB enrichment, auto_motion_energy, image resolution & archive description
+        conn = db.get_conn()
+        rows = db.fetch_assets(conn)
+        by_name = {r["filename"]: r for r in rows}
+        arch_rows = [r for r in rows if "oud_archief_frame" in r["filename"]]
+        self.assertEqual(len(arch_rows), 1)
+        self.assertTrue(arch_rows[0]["prompt"].startswith("[Archief-omschrijving:"))
+        self.assertEqual(arch_rows[0]["resolution"], "640x360")
+        self.assertRegex(arch_rows[0]["dominant_color"], r"^#[0-9a-f]{6}$")
+
+        kling_vids = [r for r in rows if r["platform"] == "kling" and r["media_type"] == "video"]
+        self.assertEqual(len(kling_vids), 2)
+        self.assertTrue(all(r["auto_motion_energy"] is not None for r in kling_vids))
+        self.assertTrue(all((self.vault_dir / r["rel_path"]).exists() for r in rows))
+        self.assertTrue(all((self.vault_dir / r["rel_path"]).with_suffix(".txt").exists() for r in kling_vids))
+        conn.close()
+
+    def test_11_scene_collection_and_default_sorting(self) -> None:
+        """Verify first-class scenes collection, cascade rename, higher-level reordering & default sort."""
+        import audio_analyzer
+        import db
+        import edit_engine
+
+        # 1. Verify explicit Streamlit dark theme config exists
+        toml_path = PROJECT_ROOT / ".streamlit" / "config.toml"
+        self.assertTrue(toml_path.exists())
+        self.assertIn('base = "dark"', toml_path.read_text(encoding="utf-8"))
+
+        conn = db.get_conn()
+        scenes = db.list_scenes(conn)
+        scene_names = [s["name"] for s in scenes]
+        # Auto-seeded from synthetic vault's scene_label values
+        self.assertIn("Scène 1 - Bos", scene_names)
+        self.assertIn("Scène 4 - Outro", scene_names)
+
+        # 2. Create a new scene & assign an asset via the 'Add scene' workflow
+        new_sc = db.create_scene(conn, "Proloog - Droom", color="#22d3ee")
+        db.assign_asset_scene(conn, "vid_02", "Proloog - Droom")
+        assets = db.fetch_assets(conn)
+        v2 = next(a for a in assets if a["file_id"] == "vid_02")
+        self.assertEqual(v2["scene_label"], "Proloog - Droom")
+        self.assertEqual(v2["scene_color"], "#22d3ee")
+
+        # 3. Higher-level scene reordering: move 'Proloog - Droom' to position 0 (chapter_order = 10)
+        ordered_ids = [new_sc["scene_id"]] + [s["scene_id"] for s in scenes if s["scene_id"] != new_sc["scene_id"]]
+        db.reorder_scenes(conn, ordered_ids)
+
+        # Default sort option MUST be Scene-Order ("Scène-volgorde (Hoofdstuk → Clip #)")
+        self.assertEqual(db.SORT_OPTIONS[0], "Scène-volgorde (Hoofdstuk → Clip #)")
+        assets_after = db.fetch_assets(conn)
+        sorted_default = db.sort_assets(assets_after, db.SORT_OPTIONS[0])
+        # Even though vid_02 has scene_order=20 > vid_01's 10, moving its chapter first puts vid_02 first!
+        self.assertEqual(sorted_default[0]["file_id"], "vid_02")
+
+        # Numeric clip-number sort (SORT_OPTIONS[1]) keeps pure scene_order priority
+        sorted_numeric = db.sort_assets(assets_after, db.SORT_OPTIONS[1])
+        vid_orders = [a["scene_order"] for a in sorted_numeric]
+        self.assertEqual(vid_orders, sorted(vid_orders))
+
+        # 4. Rename scene cascades cleanly to media_assets
+        db.rename_scene(conn, new_sc["scene_id"], "Proloog - Ontwaken")
+        assets_renamed = db.fetch_assets(conn)
+        self.assertEqual(next(a for a in assets_renamed if a["file_id"] == "vid_02")["scene_label"], "Proloog - Ontwaken")
+
+        # 5. Scene filter helper
+        only_pro = db.filter_assets(assets_renamed, scene_filter="Proloog - Ontwaken")
+        self.assertEqual([a["file_id"] for a in only_pro], ["vid_02"])
+
+        # 6. edit_engine strictly respects higher-level chapter order when story_order_lock=100
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+        tl = edit_engine.generate_timeline(
+            assets_renamed,
+            beat_trk,
+            edit_engine.EditSettings(story_order_lock=100, music_adherence=60, strobe_bpm_exploration=0),
+        )
+        self.assertEqual(tl["slots"][0]["v1_file_id"], "vid_02")
+        conn.close()
+
+    def test_12_scene_ai_descriptions_and_persistent_settings(self) -> None:
+        """Verify iCloud-safe SQLite PRAGMAs, scene AI descriptions across JSON/manifest, and dual studio settings persistence."""
+        import json
+        import audio_analyzer
+        import config
+        import db
+
+        # 1. PRAGMA temp_store == 2 (MEMORY) & journal_mode == 'memory' + 20 rapid open/query/close cycles
+        conn = db.get_conn()
+        temp_store = conn.execute("PRAGMA temp_store").fetchone()[0]
+        journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        self.assertEqual(temp_store, 2)
+        self.assertEqual(journal_mode, "memory")
+
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+        db.save_music_track(conn, beat_trk)
+        conn.close()
+
+        for _ in range(20):
+            c = db.get_conn()
+            trks = db.list_music_tracks(c)
+            ast = db.fetch_assets(c)
+            scs = db.list_scenes(c)
+            c.close()
+            self.assertGreaterEqual(len(trks), 1)
+            self.assertGreaterEqual(len(ast), 1)
+
+        # 2. AI descriptions, mood_tags, target_energy -> DB, scenes.json, fetch_assets, agent_selection.json
+        conn = db.get_conn()
+        sc = db.create_scene(
+            conn,
+            "Bos Opening",
+            color="#10b981",
+            notes="Mystieke openingswandeling door regenachtig oerbos",
+            mood_tags="mistig, 70s_film, organisch",
+            target_energy=4,
+        )
+        db.update_scene_details(
+            conn,
+            sc["scene_id"],
+            notes="Vernieuwde AI-regie: traag ritme in de mist vóór de eerste beat-drop",
+            mood_tags="mistig, regen, kalm",
+            target_energy=3,
+        )
+        assets = db.fetch_assets(conn)
+        target_vid = assets[0]
+        db.assign_asset_scene(conn, target_vid["file_id"], "Bos Opening")
+
+        scenes_after = db.list_scenes(conn)
+        self.assertTrue(config.SCENES_JSON_PATH.exists())
+        scenes_json = json.loads(config.SCENES_JSON_PATH.read_text(encoding="utf-8"))
+        matched_j = [s for s in scenes_json if s["name"] == "Bos Opening"]
+        self.assertEqual(len(matched_j), 1)
+        self.assertIn("beat-drop", matched_j[0]["notes"])
+        self.assertEqual(matched_j[0]["mood_tags"], "mistig, regen, kalm")
+        self.assertEqual(int(matched_j[0]["target_energy"]), 3)
+
+        assets_after = db.fetch_assets(conn)
+        reloaded_vid = next(a for a in assets_after if a["file_id"] == target_vid["file_id"])
+        self.assertIn("beat-drop", reloaded_vid.get("scene_description", ""))
+        self.assertEqual(reloaded_vid.get("scene_mood_tags"), "mistig, regen, kalm")
+        self.assertEqual(int(reloaded_vid.get("scene_target_energy", 0)), 3)
+
+        manifest = db.export_agent_manifest(assets_after, db.SORT_OPTIONS[0], scenes=scenes_after)
+        self.assertIn("scenes", manifest)
+        self.assertTrue(any(s["name"] == "Bos Opening" and "beat-drop" in s["description"] for s in manifest["scenes"]))
+        m_clip = next(c for c in manifest["clips"] if c["file_id"] == target_vid["file_id"])
+        self.assertIn("beat-drop", m_clip["scene_description"])
+
+        # 3. Persistent studio settings -> SQLite + studio_settings.json + fallback hydration when SQLite empty
+        payload = {
+            "active_preset": "psychedelic_trip",
+            "cols_per_row": 4,
+            "export_format_key": "yt_4k_25",
+            "project_name": "Kosmisch_Bos_Master",
+            "active_scene_name": "Bos Opening",
+            "settings_dict": {"music_adherence": 92, "strobe_bpm_exploration": 65},
+        }
+        stamp = db.save_studio_settings(conn, payload)
+        self.assertTrue(bool(stamp))
+        self.assertTrue(config.SETTINGS_JSON_PATH.exists())
+        conn.close()
+
+        conn2 = db.get_conn()
+        loaded = db.load_studio_settings(conn2)
+        self.assertEqual(loaded["active_preset"], "psychedelic_trip")
+        self.assertEqual(loaded["cols_per_row"], 4)
+        self.assertEqual(loaded["settings_dict"]["music_adherence"], 92)
+
+        # Simulate code update / fresh DB table cleared while studio_settings.json survives
+        conn2.execute("DELETE FROM studio_settings")
+        conn2.commit()
+        hydrated = db.load_studio_settings(conn2)
+        self.assertEqual(hydrated["project_name"], "Kosmisch_Bos_Master")
+        self.assertEqual(hydrated["export_format_key"], "yt_4k_25")
+        conn2.close()
+
+    def test_13_drag_board_stills_mix_and_thumbs(self) -> None:
+        """Verify drag-board atomic layout (1,2,3 numbering), 0%..100% stills mix, cached thumbs, and DnD HTML component."""
+        import json
+        import audio_analyzer
+        import config
+        import db
+        import edit_engine
+        import preview_renderer
+        import video_analyzer
+
+        # 1. Atomic drag-and-drop board layout (1, 2, 3 numbering + cross-scene move)
+        conn = db.get_conn()
+        scenes = db.list_scenes(conn)
+        self.assertGreaterEqual(len(scenes), 2)
+        rev_ids = [s["scene_id"] for s in reversed(scenes)]
+        assets = db.fetch_assets(conn)
+        target_clip = assets[0]["file_id"]
+        second_clip = assets[1]["file_id"]
+        first_scene_name = scenes[-1]["name"]
+        second_scene_name = scenes[0]["name"]
+
+        db.apply_board_layout(
+            conn,
+            rev_ids,
+            {
+                first_scene_name: [target_clip, second_clip],
+                second_scene_name: [],
+            },
+        )
+        reordered_scenes = db.list_scenes(conn)
+        self.assertEqual([s["scene_id"] for s in reordered_scenes], rev_ids)
+        self.assertEqual([int(s["sort_order"]) for s in reordered_scenes], list(range(1, len(reordered_scenes) + 1)))
+
+        refreshed = {a["file_id"]: a for a in db.fetch_assets(conn)}
+        self.assertEqual(refreshed[target_clip]["scene_label"], first_scene_name)
+        self.assertEqual(int(refreshed[target_clip]["scene_order"]), 1)
+        self.assertEqual(refreshed[second_clip]["scene_label"], first_scene_name)
+        self.assertEqual(int(refreshed[second_clip]["scene_order"]), 2)
+        self.assertTrue(config.SCENES_JSON_PATH.exists())
+        self.assertTrue(config.JSON_PATH.exists())
+
+        # Default sort MUST always place movie clips before stills/images inside the same scene
+        v_item = next(a for a in refreshed.values() if a["media_type"] == "video")
+        i_item = next(a for a in refreshed.values() if a["media_type"] == "image")
+        db.apply_board_layout(conn, rev_ids, {first_scene_name: [i_item["file_id"], v_item["file_id"]]})
+        default_sorted = db.sort_assets(db.fetch_assets(conn), db.SORT_OPTIONS[0])
+        in_first_sc = [a for a in default_sorted if a["scene_label"] == first_scene_name]
+        types_order = [0 if a["media_type"] != "image" else 1 for a in in_first_sc]
+        self.assertEqual(types_order, sorted(types_order))
+        fids_in_sc = [a["file_id"] for a in in_first_sc]
+        self.assertLess(fids_in_sc.index(v_item["file_id"]), fids_in_sc.index(i_item["file_id"]))
+        conn.close()
+
+        # 2. Preview Stills-Mix selector: 0% = 0 stills, 50% = partial stills, 100% = all stills
+        all_list = list(refreshed.values())
+        only_vids = preview_renderer.select_assets_for_preview(all_list, 0)
+        self.assertGreater(len(only_vids), 0)
+        self.assertEqual(sum(1 for a in only_vids if a["media_type"] == "image"), 0)
+
+        half_mix = preview_renderer.select_assets_for_preview(all_list, 50)
+        half_imgs = sum(1 for a in half_mix if a["media_type"] == "image")
+        total_imgs = sum(1 for a in all_list if a["media_type"] == "image")
+        self.assertGreaterEqual(half_imgs, 1)
+        self.assertLessEqual(half_imgs, total_imgs)
+
+        full_mix = preview_renderer.select_assets_for_preview(all_list, 100)
+        self.assertEqual(len(full_mix), len(all_list))
+
+        # 3. EditEngine: default preset stills_ratio_target == 0 uses 0 stills; 100 mixes videos & stills equally
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+        default_s = edit_engine.settings_from_preset("alchemist_auto")
+        self.assertEqual(default_s.stills_ratio_target, 0)
+        tl_zero = edit_engine.generate_timeline(all_list, beat_trk, default_s)
+        self.assertEqual(sum(1 for sl in tl_zero["slots"] if sl["v1_media_type"] == "image"), 0)
+
+        tl_eq = edit_engine.generate_timeline(
+            all_list,
+            beat_trk,
+            edit_engine.EditSettings(stills_ratio_target=100, pacing_min_sec=0.8, pacing_max_sec=1.6),
+        )
+        eq_imgs = sum(1 for sl in tl_eq["slots"] if sl["v1_media_type"] == "image")
+        eq_vids = sum(1 for sl in tl_eq["slots"] if sl["v1_media_type"] != "image")
+        self.assertGreater(eq_imgs, 0)
+        self.assertGreater(eq_vids, 0)
+
+        # 4. Cached 16:9 JPEG base64 thumbnails (video + still), cache reuse, & non-cv2 fallback
+        sample_vid = next(a for a in all_list if a["media_type"] == "video")
+        sample_img = next(a for a in all_list if a["media_type"] == "image")
+        b64_v1 = video_analyzer.get_or_create_thumbnail_b64(
+            self.vault_dir / sample_vid["rel_path"], "video", sample_vid["file_id"]
+        )
+        b64_v2 = video_analyzer.get_or_create_thumbnail_b64(
+            self.vault_dir / sample_vid["rel_path"], "video", sample_vid["file_id"]
+        )
+        b64_i1 = video_analyzer.get_or_create_thumbnail_b64(
+            self.vault_dir / sample_img["rel_path"], "image", sample_img["file_id"]
+        )
+        self.assertTrue(b64_v1.startswith("data:image/jpeg;base64,"))
+        self.assertEqual(b64_v1, b64_v2)
+        self.assertTrue(b64_i1.startswith("data:image/jpeg;base64,"))
+        self.assertTrue((config.THUMBS_CACHE_DIR / f"{sample_vid['file_id']}.jpg").exists())
+        self.assertTrue((config.THUMBS_CACHE_DIR / f"{sample_img['file_id']}.jpg").exists())
+
+        orig_cv2 = video_analyzer.HAS_CV2
+        try:
+            video_analyzer.HAS_CV2 = False
+            b64_nocv2 = video_analyzer.get_or_create_thumbnail_b64(
+                self.vault_dir / sample_vid["rel_path"], "video", f"{sample_vid['file_id']}_pyav"
+            )
+            self.assertTrue(b64_nocv2.startswith("data:image/jpeg;base64,"))
+        finally:
+            video_analyzer.HAS_CV2 = orig_cv2
+
+        # 5. Native drag-and-drop Streamlit HTML component protocol & Pointer Events markers
+        comp_html = PROJECT_ROOT / "components" / "drag_sorter" / "index.html"
+        self.assertTrue(comp_html.exists())
+        html_txt = comp_html.read_text(encoding="utf-8")
+        for needle in (
+            "streamlit:componentReady",
+            "streamlit:render",
+            "streamlit:setComponentValue",
+            "streamlit:setFrameHeight",
+            "pointerdown",
+            "pointermove",
+            "pointerup",
+            "pointercancel",
+            "tile-video",
+            "tile-still",
+            "beforeSnap = afterSnap;",
+        ):
+            self.assertIn(needle, html_txt)
+
+    def test_14_scene_order_preview_mute_and_inline_desc(self) -> None:
+        """Verify clip preview muting, strict Scene-Sorter preview ordering, MP4 render, and inline description icon UI."""
+        import config
+        import db
+        import preview_renderer
+
+        conn = db.get_conn()
+        scenes = db.list_scenes(conn)
+        self.assertGreaterEqual(len(scenes), 2)
+        assets = db.fetch_assets(conn)
+        vids = [a for a in assets if a["media_type"] != "image"]
+        self.assertGreaterEqual(len(vids), 3)
+
+        # Put scenes in explicit order [scA, scB, ...], assign vids[2] first in scA, vids[0] second (muted), vids[1] in scB
+        sc_a, sc_b = scenes[0], scenes[1]
+        ordered_sids = [sc_a["scene_id"], sc_b["scene_id"]] + [s["scene_id"] for s in scenes[2:]]
+        db.apply_board_layout(
+            conn,
+            ordered_sids,
+            {
+                sc_a["name"]: [vids[2]["file_id"], vids[0]["file_id"]],
+                sc_b["name"]: [vids[1]["file_id"]],
+            },
+            muted_ids=[vids[0]["file_id"]],
+        )
+
+        refreshed = {a["file_id"]: a for a in db.fetch_assets(conn)}
+        self.assertTrue(refreshed[vids[0]["file_id"]]["preview_muted"])
+        self.assertFalse(refreshed[vids[2]["file_id"]]["preview_muted"])
+        self.assertFalse(refreshed[vids[1]["file_id"]]["preview_muted"])
+
+        # Check persisted in catalog.json
+        cat_json = json.loads(config.JSON_PATH.read_text(encoding="utf-8"))
+        cat_map = {c["file_id"]: c for c in cat_json}
+        self.assertEqual(int(cat_map[vids[0]["file_id"]]["preview_muted"]), 1)
+
+        # Flip single clip mute toggle & batch unmute
+        db.set_asset_preview_muted(conn, vids[2]["file_id"], True)
+        db.set_assets_preview_muted_batch(conn, [vids[2]["file_id"]], False)
+
+        fresh_scenes = db.list_scenes(conn)
+        fresh_assets = db.fetch_assets(conn)
+        ordered_active = db.order_assets_by_scene_sorter(
+            fresh_assets,
+            fresh_scenes,
+            include_unassigned=False,
+            exclude_muted=True,
+        )
+        ordered_ids = [a["file_id"] for a in ordered_active]
+        # Muted vids[0] must be excluded; vids[2] (in sc_a) must strictly precede vids[1] (in sc_b)
+        self.assertNotIn(vids[0]["file_id"], ordered_ids)
+        self.assertLess(ordered_ids.index(vids[2]["file_id"]), ordered_ids.index(vids[1]["file_id"]))
+
+        # Reverse scene order to [sc_b, sc_a, ...] and verify preview order flips automatically
+        flipped_sids = [sc_b["scene_id"], sc_a["scene_id"]] + [s["scene_id"] for s in scenes[2:]]
+        db.reorder_scenes(conn, flipped_sids)
+        conn.close()
+
+        conn2 = db.get_conn()
+        flipped_ordered = db.order_assets_by_scene_sorter(
+            db.fetch_assets(conn2),
+            db.list_scenes(conn2),
+            include_unassigned=False,
+            exclude_muted=True,
+        )
+        conn2.close()
+        flipped_ids = [a["file_id"] for a in flipped_ordered]
+        self.assertNotIn(vids[0]["file_id"], flipped_ids)
+        self.assertLess(flipped_ids.index(vids[1]["file_id"]), flipped_ids.index(vids[2]["file_id"]))
+
+        # Preview selection & actual MP4 render skip muted clips cleanly
+        pool = preview_renderer.select_assets_for_preview(
+            [refreshed[vids[2]["file_id"]], refreshed[vids[0]["file_id"]], refreshed[vids[1]["file_id"]]],
+            stills_weight_pct=0,
+            exclude_muted=True,
+        )
+        self.assertEqual([a["file_id"] for a in pool], [vids[2]["file_id"], vids[1]["file_id"]])
+        out_mp4 = config.CACHE_DIR / "test14_ordered_preview.mp4"
+        preview_renderer.render_storyboard_preview(pool, out_mp4, clip_sec=0.8, exclude_muted=True)
+        self.assertTrue(out_mp4.exists())
+        self.assertGreater(out_mp4.stat().st_size, 1500)
+
+        # Component HTML & UI markers for inline 📝 drawer, 🔇 mute button, and separate Preview Module
+        html_txt = (PROJECT_ROOT / "components" / "drag_sorter" / "index.html").read_text(encoding="utf-8")
+        for needle in (
+            "desc-icon-btn",
+            "scene-desc-drawer",
+            "save_scene_meta",
+            "clip-mute-btn",
+            "tile-muted",
+            "muted_ids",
+        ):
+            self.assertIn(needle, html_txt)
+
+        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        self.assertIn("_render_preview_queue_html", ui_txt)
+        self.assertIn("Preview Module", ui_txt)
+
+        # Manual sorter order is preserved exactly (even a still placed BEFORE a video),
+        # while unordered (999) clips keep the videos-first default.
+        conn3 = db.get_conn()
+        all3 = db.fetch_assets(conn3)
+        stills3 = [a for a in all3 if a["media_type"] == "image"]
+        vids3 = [a for a in all3 if a["media_type"] != "image"]
+        scenes3 = db.list_scenes(conn3)
+        if stills3 and len(vids3) >= 2:
+            sc_first = scenes3[0]
+            manual = [stills3[0]["file_id"], vids3[1]["file_id"], vids3[0]["file_id"]]
+            db.apply_board_layout(
+                conn3,
+                [s["scene_id"] for s in scenes3],
+                {sc_first["name"]: manual},
+                muted_ids=[],
+            )
+            got = db.order_assets_by_scene_sorter(
+                db.fetch_assets(conn3), db.list_scenes(conn3), scope_scene=sc_first["name"]
+            )
+            got_ids = [a["file_id"] for a in got]
+            self.assertEqual(got_ids[: len(manual)], manual)
+
+        synthetic = [
+            {"file_id": "s1", "media_type": "image", "scene_label": "X", "scene_order": None, "created_at": "1", "filename": "a"},
+            {"file_id": "v1", "media_type": "video", "scene_label": "X", "scene_order": None, "created_at": "2", "filename": "b"},
+            {"file_id": "s0", "media_type": "image", "scene_label": "X", "scene_order": 1, "created_at": "3", "filename": "c"},
+            {"file_id": "v0", "media_type": "video", "scene_label": "X", "scene_order": 2, "created_at": "4", "filename": "d"},
+        ]
+        syn_ids = [a["file_id"] for a in db.order_assets_by_scene_sorter(synthetic, [{"name": "X"}])]
+        self.assertEqual(syn_ids, ["s0", "v0", "v1", "s1"])
+        conn3.close()
+
+        for needle in ("scene-active", "ACTIEF IN PREVIEW", "select_scene", "scheduleAutoSave", "active_scene_name", "192px"):
+            self.assertIn(needle, html_txt)
+        self.assertNotIn("pointer-events: none;\n  }\n\n  .thumb-box img", html_txt)
+
+        self.assertIn('"board_tile_size": "large"', ui_txt)
+        self.assertIn("Clips Muten in deze Preview", ui_txt)
+        self.assertIn("st.multiselect(", ui_txt)
+        self.assertIn("Actieve scène", ui_txt)
+
+        ds_txt = (PROJECT_ROOT / "drag_sorter.py").read_text(encoding="utf-8")
+        self.assertIn('tile_size: str = "large"', ds_txt)
+        self.assertIn("active_scene_name", ds_txt)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -139,17 +139,11 @@ input:focus, textarea:focus,
     color: #ffffff !important;
 }
 
-/* Uniform 16:9 media heights inside Storyboard cards; full cinema size outside cards */
-[data-testid="stVerticalBlockBorderWrapper"] [data-testid="stImage"] img {
-    height: 205px !important;
-    width: 100% !important;
-    object-fit: cover !important;
-    border-radius: 9px;
-    background-color: #0e0c18;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-[data-testid="stVerticalBlockBorderWrapper"] video {
+/* Uniform 16:9 media heights ONLY inside Storyboard grid cards; Preview players keep full cinema size */
+[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-video) [data-testid="stImage"] img,
+[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-still) [data-testid="stImage"] img,
+[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-video) video,
+[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-still) video {
     height: 205px !important;
     width: 100% !important;
     object-fit: cover !important;
@@ -159,7 +153,7 @@ input:focus, textarea:focus,
 }
 
 video {
-    max-height: 460px;
+    max-height: 480px;
     border-radius: 10px;
     background-color: #0e0c18;
 }
@@ -375,8 +369,18 @@ button[kind="primary"]:hover {
     background: linear-gradient(180deg, rgba(6, 182, 212, 0.10) 0%, rgba(16, 22, 40, 0.92) 100%) !important;
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-preview) {
-    border-left: 5px solid #f59e0b !important;
-    background: linear-gradient(180deg, rgba(245, 158, 11, 0.10) 0%, rgba(26, 20, 34, 0.92) 100%) !important;
+    border: 1.5px solid rgba(245, 158, 11, 0.55) !important;
+    border-left: 6px solid #f59e0b !important;
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.14) 0%, rgba(22, 16, 32, 0.96) 100%) !important;
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.52), 0 0 22px rgba(245, 158, 11, 0.14) !important;
+}
+[data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-preview) video {
+    height: auto !important;
+    max-height: 480px !important;
+    width: 100% !important;
+    object-fit: contain !important;
+    border-radius: 10px;
+    border: 1px solid rgba(245, 158, 11, 0.42);
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-music) {
     border-left: 5px solid #ec4899 !important;
@@ -445,6 +449,59 @@ button[kind="primary"]:hover {
     border-color: #fde68a !important;
     color: #ffffff !important;
     font-weight: 700;
+}
+
+.pill-muted {
+    background: rgba(185, 28, 28, 0.85) !important;
+    border-color: #fca5a5 !important;
+    color: #ffffff !important;
+    font-weight: 700;
+}
+
+/* Preview playback queue strip inside Preview Module */
+.preview-queue-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 11px;
+    margin: 8px 0 10px 0;
+    background: rgba(12, 10, 24, 0.76);
+    border: 1px solid rgba(245, 158, 11, 0.34);
+    border-radius: 10px;
+}
+
+.pq-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    background: rgba(8, 145, 178, 0.24);
+    border: 1px solid rgba(34, 211, 238, 0.55);
+    color: #ecfeff !important;
+}
+
+.pq-chip-still {
+    background: rgba(217, 119, 6, 0.24);
+    border: 1px dashed rgba(245, 158, 11, 0.65);
+    color: #fef3c7 !important;
+}
+
+.pq-arrow {
+    color: #fbbf24 !important;
+    font-size: 0.82rem;
+    font-weight: 700;
+}
+
+.pq-scene-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255, 255, 255, 0.55);
 }
 
 .card-zone-label {

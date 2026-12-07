@@ -1,0 +1,101 @@
+#!/bin/bash
+set -euo pipefail
+
+# Veilige installer voor Marc's macOS AI Video Vault
+VAULT_DIR="${AI_VAULT_DIR:-/Users/marc/Documents/ai_music_video_vault}"
+CATALOG_DIR="$VAULT_DIR/_catalog"
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+STAMP="$(date +%Y%m%d_%H%M%S)"
+
+echo "🌀 Installeren van AI Video Vault — Alchemist Studio"
+echo "   Bron:  $SRC_DIR"
+echo "   Doel:  $CATALOG_DIR"
+
+mkdir -p \
+    "$VAULT_DIR/00_inbox" \
+    "$VAULT_DIR/01_references/characters" \
+    "$VAULT_DIR/01_references/environments" \
+    "$VAULT_DIR/01_references/style_looks" \
+    "$VAULT_DIR/02_stills_keyframes" \
+    "$VAULT_DIR/03_video_clips/uncategorized_broll" \
+    "$VAULT_DIR/04_audio_stems" \
+    "$VAULT_DIR/05_exports" \
+    "$CATALOG_DIR/exporters" \
+    "$CATALOG_DIR/.streamlit" \
+    "$CATALOG_DIR/components/drag_sorter" \
+    "$CATALOG_DIR/projects" \
+    "$CATALOG_DIR/cache/segments" \
+    "$CATALOG_DIR/cache/thumbs"
+
+# Maak altijd eerst een veilige backup van bestaande studio_ui.py, ingest.py, catalog.db en gebruikersinstellingen
+BACKUP_DIR="$CATALOG_DIR/_backups/$STAMP"
+if [ -f "$CATALOG_DIR/studio_ui.py" ] || [ -f "$CATALOG_DIR/ingest.py" ] || [ -f "$CATALOG_DIR/catalog.db" ] || [ -f "$CATALOG_DIR/scenes.json" ] || [ -f "$CATALOG_DIR/studio_settings.json" ]; then
+    mkdir -p "$BACKUP_DIR"
+    [ -f "$CATALOG_DIR/studio_ui.py" ] && cp "$CATALOG_DIR/studio_ui.py" "$BACKUP_DIR/studio_ui.py.bak"
+    [ -f "$CATALOG_DIR/ingest.py" ] && cp "$CATALOG_DIR/ingest.py" "$BACKUP_DIR/ingest.py.bak"
+    [ -f "$CATALOG_DIR/catalog.db" ] && cp "$CATALOG_DIR/catalog.db" "$BACKUP_DIR/catalog.db.bak"
+    [ -f "$CATALOG_DIR/scenes.json" ] && cp "$CATALOG_DIR/scenes.json" "$BACKUP_DIR/scenes.json.bak"
+    [ -f "$CATALOG_DIR/studio_settings.json" ] && cp "$CATALOG_DIR/studio_settings.json" "$BACKUP_DIR/studio_settings.json.bak"
+    echo "💾 Backup gemaakt in: $BACKUP_DIR"
+fi
+
+# Kopieer alle studio-modules naar _catalog
+for f in config.py db.py still_motion.py audio_analyzer.py video_analyzer.py edit_engine.py preview_renderer.py ingest.py ui_theme.py drag_sorter.py studio_ui.py requirements.txt README.md; do
+    cp "$SRC_DIR/$f" "$CATALOG_DIR/$f"
+done
+
+cp "$SRC_DIR/exporters/__init__.py" "$CATALOG_DIR/exporters/__init__.py"
+cp "$SRC_DIR/exporters/fcpxml_exporter.py" "$CATALOG_DIR/exporters/fcpxml_exporter.py"
+cp "$SRC_DIR/exporters/resolve_bridge.py" "$CATALOG_DIR/exporters/resolve_bridge.py"
+cp "$SRC_DIR/.streamlit/config.toml" "$CATALOG_DIR/.streamlit/config.toml"
+cp "$SRC_DIR/components/drag_sorter/index.html" "$CATALOG_DIR/components/drag_sorter/index.html"
+
+# Installeer Open_Video-Vault.command zowel in de vault-hoofdmap als in _catalog (en update eventuele Desktop-kopie)
+cp "$SRC_DIR/Open_Video-Vault.command" "$VAULT_DIR/Open_Video-Vault.command"
+cp "$SRC_DIR/Open_Video-Vault.command" "$CATALOG_DIR/Open_Video-Vault.command"
+chmod +x "$VAULT_DIR/Open_Video-Vault.command" "$CATALOG_DIR/Open_Video-Vault.command"
+if [ -f "$HOME/Desktop/Open_Video-Vault.command" ]; then
+    cp "$SRC_DIR/Open_Video-Vault.command" "$HOME/Desktop/Open_Video-Vault.command"
+    chmod +x "$HOME/Desktop/Open_Video-Vault.command"
+fi
+
+SKIP_PIP=0
+REINSTALL_PIP=0
+for arg in "$@"; do
+    if [ "$arg" = "--skip-pip" ]; then
+        SKIP_PIP=1
+    elif [ "$arg" = "--reinstall-pip" ]; then
+        REINSTALL_PIP=1
+    fi
+done
+
+# Maak Python virtualenv & installeer dependencies via expliciet VENV_PY
+if [ "$SKIP_PIP" -eq 0 ]; then
+    export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+    VENV_PY="$CATALOG_DIR/.venv/bin/python3"
+    if [ ! -x "$VENV_PY" ]; then
+        echo "🐍 Python virtualenv aanmaken in $CATALOG_DIR/.venv..."
+        python3 -m venv "$CATALOG_DIR/.venv"
+    fi
+
+    # shellcheck disable=SC1091
+    source "$CATALOG_DIR/.venv/bin/activate"
+    if [ "$REINSTALL_PIP" -eq 1 ] || ! "$VENV_PY" -c "import streamlit, plotly, librosa, cv2, av" >/dev/null 2>&1; then
+        echo "📦 Packages installeren/bijwerken..."
+        "$VENV_PY" -m pip install --upgrade pip
+        "$VENV_PY" -m pip install -r "$CATALOG_DIR/requirements.txt"
+    else
+        echo "⚡ Alle Python-packages al aanwezig in .venv — update in 2 seconden klaar!"
+    fi
+
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        echo "ℹ️  Let op: ffmpeg staat nog niet op PATH. Voor de snelste previews op Mac: brew install ffmpeg"
+    else
+        echo "✅ ffmpeg gevonden: $(command -v ffmpeg)"
+    fi
+fi
+
+echo ""
+echo "✅ Installatie voltooid!"
+echo "👉 Dubbelklik nu in Finder op: $VAULT_DIR/Open_Video-Vault.command"
+echo "   (Je kunt Open_Video-Vault.command ook naar je Dock of Bureaublad slepen.)"
