@@ -1774,6 +1774,13 @@ def _render_tab_scene_studio(
             else:
                 st.info(msg_r)
 
+        hf_rt = detect_hyperframes_runtime()
+        if not hf_rt.get("ready"):
+            st.caption(
+                "ℹ️ HyperFrames Studio/CLI gebruikt Node.js 22+ — draai eenmalig 'brew install node' "
+                "(of ./install_to_mac_vault.sh). '▶ Render MP4 Preview' werkt altijd direct zonder Node."
+            )
+
         hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
         if hf_url:
             st.caption(f"⚡ Actieve HyperFrames Studio URL: {hf_url}")
@@ -2511,7 +2518,7 @@ def _render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] |
                 hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
                 if hf_url:
                     st.markdown(f"HyperFrames Studio URL: [{hf_url}]({hf_url})")
-                st.code(f'npx @heygen/hyperframes@latest studio "{hf_dir}"', language="bash")
+                st.code(f'cd "{hf_dir}" && npx hyperframes preview', language="bash")
                 st.caption(f"Open `{Path(hf_dir) / 'index.html'}` of werk frame-voor-frame in HyperFrames Studio.")
 
     with c2:

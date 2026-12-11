@@ -470,54 +470,187 @@ def export_hyperframes_project(
     }
 
 
-def detect_hyperframes_runtime() -> dict[str, Any]:
-    """Check whether Node.js (>=22), npx, and ffmpeg are available for HyperFrames CLI."""
-    node_bin = shutil.which("node") or ""
-    npx_bin = shutil.which("npx") or ""
-    ffmpeg_bin = shutil.which("ffmpeg") or ""
-    if not ffmpeg_bin:
-        for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
-            if Path(cand).exists():
-                ffmpeg_bin = cand
-                break
+def _candidate_node_bins() -> list[Path]:
+    """Return candidate Node.js binary paths ordered by standard macOS/Linux locations."""
+    home = Path.home()
+    dirs: list[Path] = []
+    which_node = shutil.which("node")
+    if which_node:
+        dirs.append(Path(which_node).parent)
+    dirs.extend(
+        [
+            Path("/opt/homebrew/bin"),
+            Path("/opt/homebrew/opt/node/bin"),
+            Path("/opt/homebrew/opt/node@22/bin"),
+            Path("/opt/homebrew/opt/node@24/bin"),
+            Path("/usr/local/bin"),
+            Path("/usr/local/opt/node/bin"),
+            Path("/usr/local/opt/node@22/bin"),
+            Path("/usr/local/opt/node@24/bin"),
+            home / ".volta" / "bin",
+            home / ".local" / "share" / "fnm" / "aliases" / "default" / "bin",
+            home / "Library" / "Application Support" / "fnm" / "aliases" / "default" / "bin",
+            home / ".asdf" / "shims",
+            home / ".local" / "share" / "mise" / "shims",
+        ]
+    )
+    nvm_base = home / ".nvm" / "versions" / "node"
+    if nvm_base.is_dir():
+        dirs.extend(sorted(nvm_base.glob("v*/bin"), reverse=True))
+    mise_node_base = home / ".local" / "share" / "mise" / "installs" / "node"
+    if mise_node_base.is_dir():
+        dirs.extend(sorted(mise_node_base.glob("*/bin"), reverse=True))
+    fnm_base = home / ".local" / "share" / "fnm" / "node-versions"
+    if fnm_base.is_dir():
+        dirs.extend(sorted(fnm_base.glob("*/installation/bin"), reverse=True))
+    fnm_mac_base = home / "Library" / "Application Support" / "fnm" / "node-versions"
+    if fnm_mac_base.is_dir():
+        dirs.extend(sorted(fnm_mac_base.glob("*/installation/bin"), reverse=True))
+    dirs.extend([Path("/usr/bin"), Path("/bin")])
 
+    seen: set[str] = set()
+    bins: list[Path] = []
+    for d in dirs:
+        cand = d / "node"
+        key = str(cand)
+        if key not in seen and cand.is_file():
+            seen.add(key)
+            bins.append(cand)
+    return bins
+
+
+def _probe_node_version(node_bin: Path) -> tuple[int, str]:
+    """Return (major_version, version_string) for a Node.js binary."""
+    try:
+        proc = subprocess.run([str(node_bin), "-v"], capture_output=True, text=True, timeout=5, check=False)
+        node_ver = (proc.stdout or "").strip()
+        m = re.match(r"v?(\d+)", node_ver)
+        return (int(m.group(1)) if m else 0), node_ver
+    except Exception:
+        return 0, ""
+
+
+def _find_binary_near(primary_dir: Path | None, name: str) -> str:
+    """Find an executable near a selected Node bin dir, on PATH, or in standard Mac/Linux dirs."""
+    if primary_dir is not None:
+        sibling = primary_dir / name
+        if sibling.is_file():
+            return str(sibling)
+    on_path = shutil.which(name)
+    if on_path:
+        return on_path
+    home = Path.home()
+    for d in (
+        Path("/opt/homebrew/bin"),
+        Path("/opt/homebrew/opt/node/bin"),
+        Path("/opt/homebrew/opt/node@22/bin"),
+        Path("/opt/homebrew/opt/node@24/bin"),
+        Path("/usr/local/bin"),
+        Path("/usr/local/opt/node/bin"),
+        Path("/usr/local/opt/node@22/bin"),
+        home / ".volta" / "bin",
+        home / ".asdf" / "shims",
+        home / ".local" / "share" / "mise" / "shims",
+        Path("/usr/bin"),
+        Path("/bin"),
+    ):
+        cand = d / name
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _build_runtime_env(rt: dict[str, Any]) -> dict[str, str]:
+    """Return subprocess environment with detected Node/npx/HyperFrames/FFmpeg bin dirs prepended to PATH."""
+    import os
+
+    env = os.environ.copy()
+    prefix_dirs: list[str] = []
+    for key in ("node_bin", "npx_bin", "hyperframes_bin", "ffmpeg_bin"):
+        val = str(rt.get(key) or "").strip()
+        if val:
+            parent = str(Path(val).parent)
+            if parent not in prefix_dirs:
+                prefix_dirs.append(parent)
+    for extra in ("/opt/homebrew/bin", "/usr/local/bin"):
+        if extra not in prefix_dirs and Path(extra).is_dir():
+            prefix_dirs.append(extra)
+    existing_path = env.get("PATH", "")
+    merged = prefix_dirs + ([p for p in existing_path.split(os.pathsep) if p] if existing_path else [])
+    deduped: list[str] = []
+    for entry in merged:
+        if entry not in deduped:
+            deduped.append(entry)
+    env["PATH"] = os.pathsep.join(deduped)
+    return env
+
+
+def detect_hyperframes_runtime() -> dict[str, Any]:
+    """Check whether Node.js (>=22), npx/hyperframes, and ffmpeg are available for HyperFrames CLI."""
+    node_bin = ""
     node_major = 0
     node_ver = ""
-    if node_bin:
-        try:
-            proc = subprocess.run([node_bin, "-v"], capture_output=True, text=True, timeout=5, check=False)
-            node_ver = (proc.stdout or "").strip()
-            m = re.match(r"v?(\d+)", node_ver)
-            if m:
-                node_major = int(m.group(1))
-        except Exception:
-            pass
 
-    ready = bool(npx_bin and node_major >= 22)
+    best_any: tuple[int, str, str] = (-1, "", "")
+    for cand in _candidate_node_bins():
+        major, ver = _probe_node_version(cand)
+        if major >= 22:
+            node_bin = str(cand)
+            node_major = major
+            node_ver = ver
+            break
+        if major > best_any[0] or (best_any[0] < 0 and cand.is_file()):
+            best_any = (major, ver, str(cand))
+
+    if not node_bin and best_any[2]:
+        node_major = max(0, best_any[0])
+        node_ver = best_any[1]
+        node_bin = best_any[2]
+
+    primary_dir = Path(node_bin).parent if node_bin else None
+    npx_bin = _find_binary_near(primary_dir, "npx")
+    hyperframes_bin = _find_binary_near(primary_dir, "hyperframes")
+    ffmpeg_bin = _find_binary_near(None, "ffmpeg")
+
+    ready = bool((npx_bin or hyperframes_bin) and node_major >= 22)
     return {
         "ready": ready,
         "node_bin": node_bin,
         "node_version": node_ver,
         "node_major": node_major,
         "npx_bin": npx_bin,
+        "hyperframes_bin": hyperframes_bin,
         "ffmpeg_bin": ffmpeg_bin,
     }
 
 
+def _hyperframes_cmd_base(rt: dict[str, Any]) -> list[str]:
+    """Build base CLI invocation list using installed hyperframes binary or npx."""
+    if rt.get("hyperframes_bin"):
+        return [str(rt["hyperframes_bin"])]
+    return [str(rt["npx_bin"]), "--yes", "hyperframes"]
+
+
 def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool, str]:
-    """Launch official `npx hyperframes preview --background` against `project_dir`."""
+    """Launch official `npx hyperframes preview` against `project_dir`."""
+    import time
+
     rt = detect_hyperframes_runtime()
-    if not rt["npx_bin"] or rt["node_major"] < 22:
+    if not rt["ready"]:
+        found = f" (gevonden Node {rt['node_version']})" if rt.get("node_version") else ""
         return (
             False,
-            "HyperFrames CLI vereist Node.js 22+ (installeer op Mac via: brew install node). "
+            f"HyperFrames CLI vereist Node.js 22+{found} — installeer op Mac via: brew install node. "
             f"Projectbestanden staan al wel klaar in: {project_dir}",
         )
     p_dir = Path(project_dir).expanduser().resolve()
+    env = _build_runtime_env(rt)
+    cmd_base = _hyperframes_cmd_base(rt)
     try:
         proc = subprocess.run(
-            [rt["npx_bin"], "--yes", "hyperframes", "preview", "--background", "--port", str(int(port))],
+            [*cmd_base, "preview", "--background", "--port", str(int(port))],
             cwd=str(p_dir),
+            env=env,
             capture_output=True,
             text=True,
             timeout=45,
@@ -529,6 +662,33 @@ def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool
             return True, m.group(0)
         if proc.returncode == 0:
             return True, f"http://localhost:{int(port)}/#project/{p_dir.name}"
+
+        lower = combined.lower()
+        if proc.returncode == 2 or any(tok in lower for tok in ("unknown option", "unknown flag", "--background")):
+            for extra_args in (["--port", str(int(port))], []):
+                bg_proc = subprocess.Popen(
+                    [*cmd_base, "preview", *extra_args],
+                    cwd=str(p_dir),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                time.sleep(1.5)
+                if bg_proc.poll() is None:
+                    active_port = int(port) if extra_args else 3173
+                    return True, f"http://localhost:{active_port}/#project/{p_dir.name}"
+                err_txt = ""
+                if bg_proc.stderr is not None:
+                    try:
+                        err_txt = bg_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                    except Exception:
+                        pass
+                if extra_args and any(tok in err_txt.lower() for tok in ("unknown option", "unknown flag", "--port")):
+                    continue
+                if err_txt:
+                    combined = err_txt
+                    break
         return False, f"HyperFrames Studio startfout: {combined[:280]}"
     except Exception as exc:
         return False, f"Kon HyperFrames CLI niet starten: {exc}"
@@ -537,23 +697,31 @@ def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool
 def render_with_hyperframes_cli(
     project_dir: Path,
     output_mp4: Path,
-    quality: str = "looks",
+    quality: str | None = None,
 ) -> tuple[bool, str]:
     """Render deterministic MP4 from a HyperFrames project using `npx hyperframes render`."""
     rt = detect_hyperframes_runtime()
-    if not rt["npx_bin"] or rt["node_major"] < 22:
+    if not rt["ready"] or not rt["ffmpeg_bin"]:
+        missing: list[str] = []
+        if not rt["ready"]:
+            missing.append("Node.js 22+ (`brew install node`)")
+        if not rt["ffmpeg_bin"]:
+            missing.append("FFmpeg (`brew install ffmpeg`)")
         return (
             False,
-            "HyperFrames render vereist Node.js 22+ & FFmpeg (brew install node ffmpeg).",
+            "HyperFrames render vereist " + " & ".join(missing) + ".",
         )
     p_dir = Path(project_dir).expanduser().resolve()
     out_p = Path(output_mp4).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    q = quality if quality in ("draft", "looks", "delivery") else "looks"
+    cmd = [*_hyperframes_cmd_base(rt), "render", "--output", str(out_p)]
+    if quality in ("draft", "standard", "high"):
+        cmd.extend(["--quality", quality])
     try:
         proc = subprocess.run(
-            [rt["npx_bin"], "--yes", "hyperframes", "render", "--output", str(out_p), "--quality", q],
+            cmd,
             cwd=str(p_dir),
+            env=_build_runtime_env(rt),
             capture_output=True,
             text=True,
             timeout=600,

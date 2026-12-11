@@ -2024,12 +2024,74 @@ console.log("NLE_JS_SMOKE_OK");
         inst_txt = (PROJECT_ROOT / "install_to_mac_vault.sh").read_text(encoding="utf-8")
         self.assertIn("lsof -ti", cmd_txt)
         self.assertIn("studio_ui.py", cmd_txt)
+        self.assertIn("/opt/homebrew/opt/node", cmd_txt)
         self.assertIn("lsof -ti", inst_txt)
         self.assertIn("studio_ui.py", inst_txt)
+        self.assertIn("brew install node", inst_txt)
 
         ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
         self.assertIn("_cloud_sync_feedback", ui_txt)
         self.assertNotIn('with st.expander("☁️ Auto-Sync (Kling & Google Flow)", expanded=False):', ui_txt)
+        self.assertIn("npx hyperframes preview", ui_txt)
+        self.assertNotIn("@heygen/hyperframes@latest studio", ui_txt)
+
+        import hyperframes_bridge
+        from unittest import mock
+
+        rt = hyperframes_bridge.detect_hyperframes_runtime()
+        self.assertIn("hyperframes_bin", rt)
+        self.assertTrue(rt["ready"])
+        self.assertGreaterEqual(rt["node_major"], 22)
+        env = hyperframes_bridge._build_runtime_env(rt)
+        self.assertIn(str(Path(rt["node_bin"]).parent), env["PATH"].split(os.pathsep))
+
+        fake_rt = {
+            "ready": True,
+            "node_bin": "/opt/homebrew/opt/node@22/bin/node",
+            "node_version": "v22.23.5",
+            "node_major": 22,
+            "npx_bin": "/opt/homebrew/opt/node@22/bin/npx",
+            "hyperframes_bin": "",
+            "ffmpeg_bin": "/opt/homebrew/bin/ffmpeg",
+        }
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_proj = Path(td) / "hf_cli_test"
+            tmp_proj.mkdir(parents=True, exist_ok=True)
+            tmp_out = Path(td) / "hf_out.mp4"
+
+            def fake_render_run(cmd, **kwargs):
+                Path(cmd[cmd.index("--output") + 1]).write_bytes(b"mp4bytes")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(hyperframes_bridge, "detect_hyperframes_runtime", return_value=fake_rt):
+                with mock.patch.object(hyperframes_bridge.subprocess, "run", side_effect=fake_render_run) as m_run:
+                    ok_def, _ = hyperframes_bridge.render_with_hyperframes_cli(tmp_proj, tmp_out, quality="looks")
+                    self.assertTrue(ok_def)
+                    called_cmd = m_run.call_args.args[0]
+                    self.assertNotIn("--quality", called_cmd)
+                    self.assertIn("/opt/homebrew/opt/node@22/bin", m_run.call_args.kwargs["env"]["PATH"])
+
+                    ok_std, _ = hyperframes_bridge.render_with_hyperframes_cli(tmp_proj, tmp_out, quality="standard")
+                    self.assertTrue(ok_std)
+                    self.assertIn("--quality", m_run.call_args.args[0])
+                    self.assertIn("standard", m_run.call_args.args[0])
+
+                # Also verify launch_hyperframes_studio detached Popen fallback when --background is unsupported
+                bg_proc = mock.MagicMock()
+                bg_proc.poll.return_value = None
+                with mock.patch.object(
+                    hyperframes_bridge.subprocess,
+                    "run",
+                    return_value=mock.MagicMock(returncode=2, stdout="", stderr="unknown option '--background'"),
+                ):
+                    with mock.patch.object(hyperframes_bridge.subprocess, "Popen", return_value=bg_proc) as m_popen:
+                        ok_launch, launch_url = hyperframes_bridge.launch_hyperframes_studio(tmp_proj, port=3199)
+                        self.assertTrue(ok_launch)
+                        self.assertIn("http://localhost:3199/", launch_url)
+                        self.assertTrue(m_popen.called)
+                        self.assertNotIn("--background", m_popen.call_args.args[0])
 
 
 if __name__ == "__main__":

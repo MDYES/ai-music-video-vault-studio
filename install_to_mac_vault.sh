@@ -92,15 +92,37 @@ if [ "$SKIP_PIP" -eq 0 ]; then
         echo "⚡ Alle Python-packages al aanwezig in .venv — update in 2 seconden klaar!"
     fi
 
+    export PATH="/opt/homebrew/bin:/opt/homebrew/opt/node/bin:/opt/homebrew/opt/node@22/bin:/usr/local/bin:/usr/local/opt/node/bin:/usr/local/opt/node@22/bin:$HOME/.volta/bin:$PATH"
+    if [ -d "$HOME/.nvm/versions/node" ]; then
+        for _nvm_bin in "$HOME/.nvm/versions/node"/v*/bin; do
+            [ -d "$_nvm_bin" ] && export PATH="$_nvm_bin:$PATH"
+        done
+    fi
+    if ! command -v ffmpeg >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
+        echo "🍺 FFmpeg ontbreekt — installeren via Homebrew..."
+        brew install ffmpeg || true
+    fi
     if ! command -v ffmpeg >/dev/null 2>&1; then
         echo "ℹ️  Let op: ffmpeg staat nog niet op PATH. Voor de snelste previews op Mac: brew install ffmpeg"
     else
         echo "✅ ffmpeg gevonden: $(command -v ffmpeg)"
     fi
-    if command -v node >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then
-        echo "🟢 Node ($(node -v 2>/dev/null || echo 'aanwezig')) + npx gevonden voor HyperFrames Studio/CLI."
+    NODE_MAJOR=0
+    if command -v node >/dev/null 2>&1; then
+        NODE_MAJOR=$(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+    fi
+    if [ "${NODE_MAJOR:-0}" -lt 22 ] && command -v brew >/dev/null 2>&1; then
+        echo "🍺 Node.js 22+ ontbreekt (nodig voor HyperFrames Studio/CLI) — installeren via Homebrew..."
+        brew install node || true
+        hash -r 2>/dev/null || true
+        if command -v node >/dev/null 2>&1; then
+            NODE_MAJOR=$(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+        fi
+    fi
+    if [ "${NODE_MAJOR:-0}" -ge 22 ] && command -v npx >/dev/null 2>&1; then
+        echo "🟢 Node ($(node -v 2>/dev/null || echo '22+')) + npx gevonden voor HyperFrames Studio/CLI."
     else
-        echo "ℹ️  Optioneel voor HyperFrames Studio/CLI: installeer Node.js 22+ (npx) via https://nodejs.org"
+        echo "ℹ️  Optioneel voor HyperFrames Studio/CLI: installeer Node.js 22+ (bijv. via 'brew install node' of https://nodejs.org)"
     fi
 fi
 

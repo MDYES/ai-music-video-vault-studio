@@ -1,8 +1,13 @@
 #!/bin/bash
 set -e
 
-# Ensure Homebrew (Apple Silicon & Intel) and standard paths are available when double-clicked from Finder
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+# Ensure Homebrew (Apple Silicon & Intel, incl. Node 22+), Volta, nvm and standard paths are available when double-clicked from Finder
+export PATH="/opt/homebrew/bin:/opt/homebrew/opt/node/bin:/opt/homebrew/opt/node@22/bin:/usr/local/bin:/usr/local/opt/node/bin:/usr/local/opt/node@22/bin:$HOME/.volta/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+if [ -d "$HOME/.nvm/versions/node" ]; then
+    for _nvm_bin in "$HOME/.nvm/versions/node"/v*/bin; do
+        [ -d "$_nvm_bin" ] && export PATH="$_nvm_bin:$PATH"
+    done
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DEFAULT_VAULT="/Users/marc/Documents/ai_music_video_vault"
