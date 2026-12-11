@@ -1557,7 +1557,7 @@
     flex-direction: column;
     gap: 10px;
     width: 100%;
-    color: #f5f5f5;
+    color: #f4f4f5;
   }
 
   .nle-topbar {
@@ -1566,10 +1566,10 @@
     justify-content: space-between;
     gap: 8px;
     flex-wrap: wrap;
-    background: #141414;
-    border: 1px solid #2a2a2a;
+    background: #111114;
+    border: 1px solid #222228;
     border-radius: 10px;
-    padding: 7px 10px;
+    padding: 7px 11px;
   }
 
   .nle-scene-pills {
@@ -1588,15 +1588,15 @@
     align-items: center;
     gap: 6px;
     padding: 5px 10px;
-    border-radius: 7px;
-    border: 1px solid #2a2a2a;
-    background: #1a1a1a;
-    color: #d4d4d4;
+    border-radius: 6px;
+    border: 1px solid #25252c;
+    background: #17171c;
+    color: #d4d4d8;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: all 0.14s ease;
+    transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
   }
 
   .nle-pill:hover {
@@ -1605,23 +1605,24 @@
   }
 
   .nle-pill.active {
-    background: #0d2129;
-    border: 1.5px solid #22d3ee;
+    background: #0c1f27;
+    border: 1px solid #22d3ee;
     color: #ffffff;
-    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.15);
+    font-weight: 600;
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.22);
   }
 
   .nle-pill-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
   }
 
   .nle-pill-cnt {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10px;
-    color: #a0a0a0;
+    color: #a1a1aa;
   }
 
   .nle-top-actions {
@@ -1633,10 +1634,10 @@
 
   .nle-btn-ghost {
     appearance: none;
-    border: 1px solid #2a2a2a;
-    background: #1a1a1a;
-    color: #e5e5e5;
-    border-radius: 7px;
+    border: 1px solid #25252c;
+    background: #17171c;
+    color: #e4e4e7;
+    border-radius: 6px;
     padding: 5px 10px;
     font-size: 11px;
     font-weight: 600;
@@ -1651,21 +1652,21 @@
   }
 
   .nle-btn-ghost.on {
-    background: #0d2129;
+    background: #0c1f27;
     border-color: #22d3ee;
     color: #67e8f9;
   }
 
   .nle-main-grid {
     display: grid;
-    grid-template-columns: minmax(310px, 1.15fr) minmax(320px, 1fr);
+    grid-template-columns: minmax(340px, 1.25fr) minmax(320px, 1fr);
     gap: 12px;
     align-items: start;
   }
 
   .nle-bin-panel {
-    background: #141414;
-    border: 1px solid #2a2a2a;
+    background: #111114;
+    border: 1px solid #222228;
     border-radius: 10px;
     padding: 10px;
     display: flex;
@@ -1674,7 +1675,7 @@
   }
 
   .nle-bin-scroll {
-    max-height: 540px;
+    max-height: 560px;
     overflow-y: auto;
     padding-right: 4px;
     display: flex;
@@ -1686,28 +1687,191 @@
     display: none !important;
   }
 
-  .nle-bin-panel .scene-row {
-    background: #0f0f0f;
-    border: 1px solid #262626;
-    border-left-width: 3px;
-    padding: 8px;
+  .nle-scene-row {
+    background: #0c0c0f;
+    border: 1px solid #222228;
+    border-left: 3px solid #22d3ee;
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+
+  .nle-scene-row.scene-active {
+    border-color: rgba(34, 211, 238, 0.45);
+    background: #0d1216;
+    box-shadow: none;
+  }
+
+  .nle-scene-row .scene-header {
+    margin-bottom: 7px;
+    min-height: 28px;
+  }
+
+  .nle-scene-row .drag-grip {
+    font-size: 13px;
+    color: #71717a;
+    background: transparent;
+    border: 1px solid #27272f;
+    padding: 2px 5px;
+    border-radius: 5px;
+  }
+
+  .nle-scene-row .num-badge {
+    min-width: 22px;
+    height: 22px;
+    padding: 0 5px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-family: 'IBM Plex Mono', monospace;
+    background: #1e1e26;
+    border: 1px solid #2e2e38;
+    color: #e4e4e7;
+    box-shadow: none;
+  }
+
+  .nle-scene-row .scene-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: #fafafa;
+  }
+
+  .nle-scene-row .scene-meta {
+    background: transparent;
+    border: 1px solid #222228;
+    color: #a1a1aa;
+    font-size: 10.5px;
+    padding: 2px 7px;
+  }
+
+  .nle-desc-toggle {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid #27272f;
+    background: #17171c;
+    color: #d4d4d8;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .nle-desc-toggle:hover,
+  .nle-desc-toggle.active {
+    border-color: #22d3ee;
+    color: #67e8f9;
+    background: #0c1f27;
+  }
+
+  .nle-desc-toggle.has-desc::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #22d3ee;
+    display: inline-block;
   }
 
   .nle-bin-panel .clip-grid {
-    grid-template-columns: repeat(auto-fill, minmax(146px, 1fr));
-    gap: 8px;
-    padding: 6px;
+    display: grid !important;
+    grid-template-columns: repeat(auto-fill, minmax(var(--nle-tile-min, 152px), 1fr));
+    gap: 9px;
+    padding: 8px;
+    background: #08080a;
+    border: 1px solid #1b1b20;
+    border-radius: 8px;
+  }
+
+  .nle-bin-panel .clip-tile {
+    width: 100% !important;
+    border-radius: 7px;
+    background: #141418;
+    border: 1.5px solid #27272f;
+    box-shadow: none;
+  }
+
+  .nle-bin-panel .clip-tile.tile-video {
+    background: #12151a;
+    border-color: #272a33;
+  }
+
+  .nle-bin-panel .clip-tile.tile-still {
+    background: #17140e;
+    border: 1.5px dashed rgba(245, 158, 11, 0.55);
   }
 
   .nle-bin-panel .clip-tile.tile-active {
-    border: 2px solid #22d3ee !important;
+    border: 2.5px solid #22d3ee !important;
     box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.22) !important;
-    background: #0d2129 !important;
+    background: #0c1e26 !important;
+    opacity: 1 !important;
+  }
+
+  .nle-bin-panel .clip-num {
+    top: 5px;
+    left: 5px;
+    min-width: 20px;
+    height: 19px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(9, 9, 11, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    box-shadow: none;
+  }
+
+  .nle-bin-panel .clip-tile.tile-active .clip-num {
+    background: #22d3ee;
+    border-color: #22d3ee;
+    color: #04131a;
+  }
+
+  .nle-tile-dur {
+    position: absolute;
+    bottom: 5px;
+    right: 5px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(9, 9, 11, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #e4e4e7;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 9.5px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+
+  .nle-tile-dur.is-still {
+    background: rgba(146, 64, 14, 0.90);
+    border-color: rgba(245, 158, 11, 0.65);
+    color: #fef3c7;
+  }
+
+  .nle-bin-panel .clip-foot {
+    padding: 5px 7px;
+    background: #141418 !important;
+    border-top: 1px solid #222228 !important;
+    gap: 5px;
+  }
+
+  .nle-bin-panel .clip-tile.tile-active .clip-foot {
+    background: #0c212a !important;
+    border-top-color: rgba(34, 211, 238, 0.45) !important;
+  }
+
+  .nle-bin-panel .clip-mute-btn {
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 9.5px;
+    box-shadow: none;
   }
 
   .nle-monitor-panel {
-    background: #141414;
-    border: 1px solid #2a2a2a;
+    background: #111114;
+    border: 1px solid #222228;
     border-radius: 10px;
     overflow: hidden;
     display: flex;
@@ -1722,15 +1886,15 @@
     justify-content: space-between;
     gap: 8px;
     padding: 8px 12px;
-    background: #101010;
-    border-bottom: 1px solid #2a2a2a;
+    background: #0d0d10;
+    border-bottom: 1px solid #222228;
   }
 
   .nle-mode-tabs {
     display: inline-flex;
-    background: #1a1a1a;
-    border: 1px solid #2a2a2a;
-    border-radius: 7px;
+    background: #17171c;
+    border: 1px solid #25252c;
+    border-radius: 6px;
     padding: 2px;
     gap: 2px;
   }
@@ -1739,8 +1903,8 @@
     appearance: none;
     border: none;
     background: transparent;
-    color: #a0a0a0;
-    border-radius: 5px;
+    color: #a1a1aa;
+    border-radius: 4px;
     padding: 4px 9px;
     font-size: 11px;
     font-weight: 600;
@@ -1754,7 +1918,7 @@
   }
 
   .nle-timecode {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
     font-weight: 600;
     color: #22d3ee;
@@ -1765,7 +1929,7 @@
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
-    background: #050505;
+    background: #050507;
     overflow: hidden;
     display: flex;
     align-items: center;
@@ -1779,7 +1943,7 @@
     height: 100%;
     object-fit: contain;
     display: block;
-    background: #050505;
+    background: #050507;
   }
 
   .nle-stage-badge {
@@ -1787,10 +1951,10 @@
     top: 8px;
     left: 10px;
     padding: 3px 8px;
-    border-radius: 6px;
-    background: rgba(10, 10, 10, 0.82);
-    border: 1px solid rgba(34, 211, 238, 0.55);
-    color: #f5f5f5;
+    border-radius: 5px;
+    background: rgba(9, 9, 11, 0.84);
+    border: 1px solid rgba(34, 211, 238, 0.50);
+    color: #f4f4f5;
     font-size: 11px;
     font-weight: 600;
     pointer-events: none;
@@ -1803,13 +1967,13 @@
 
   .nle-stage-play-ov {
     position: absolute;
-    width: 48px;
-    height: 48px;
+    width: 46px;
+    height: 46px;
     border-radius: 50%;
-    background: rgba(10, 10, 10, 0.78);
+    background: rgba(9, 9, 11, 0.80);
     border: 1.5px solid #22d3ee;
     color: #ffffff;
-    font-size: 18px;
+    font-size: 17px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1826,16 +1990,16 @@
     align-items: center;
     gap: 8px;
     padding: 8px 12px;
-    background: #101010;
-    border-top: 1px solid #242424;
-    border-bottom: 1px solid #242424;
+    background: #0d0d10;
+    border-top: 1px solid #222228;
+    border-bottom: 1px solid #222228;
   }
 
   .nle-tr-btn {
     appearance: none;
-    border: 1px solid #2a2a2a;
-    background: #1a1a1a;
-    color: #f5f5f5;
+    border: 1px solid #27272f;
+    background: #17171c;
+    color: #f4f4f5;
     border-radius: 6px;
     padding: 4px 9px;
     font-size: 11px;
@@ -1879,7 +2043,7 @@
 
   .nle-insp-title {
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 600;
     color: #ffffff;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1892,17 +2056,17 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10px;
-    color: #a0a0a0;
+    color: #a1a1aa;
   }
 
   .nle-meta-chip {
-    background: #1a1a1a;
-    border: 1px solid #2a2a2a;
-    border-radius: 5px;
+    background: #17171c;
+    border: 1px solid #25252c;
+    border-radius: 4px;
     padding: 2px 6px;
-    color: #d4d4d4;
+    color: #d4d4d8;
   }
 
   .nle-prompt-wrap {
@@ -1913,13 +2077,13 @@
 
   .nle-prompt-input {
     width: 100%;
-    min-height: 58px;
+    min-height: 54px;
     resize: vertical;
-    background: #0c0c0c;
-    border: 1px solid #2a2a2a;
-    border-radius: 7px;
+    background: #09090b;
+    border: 1px solid #25252c;
+    border-radius: 6px;
     padding: 7px 9px;
-    color: #f5f5f5;
+    color: #f4f4f5;
     font-family: inherit;
     font-size: 12px;
     line-height: 1.4;
@@ -1935,9 +2099,9 @@
   .nle-prompt-save {
     align-self: flex-end;
     appearance: none;
-    border: 1px solid #2a2a2a;
-    background: #1a1a1a;
-    color: #d4d4d4;
+    border: 1px solid #27272f;
+    background: #17171c;
+    color: #d4d4d8;
     border-radius: 6px;
     padding: 4px 10px;
     font-size: 11px;
@@ -1953,8 +2117,8 @@
   }
 
   .nle-timeline-panel {
-    background: #141414;
-    border: 1px solid #2a2a2a;
+    background: #111114;
+    border: 1px solid #222228;
     border-radius: 10px;
     padding: 8px 10px;
     display: flex;
@@ -1966,9 +2130,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
-    color: #a0a0a0;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    color: #a1a1aa;
   }
 
   .nle-tl-track {
@@ -1977,9 +2141,9 @@
     align-items: stretch;
     gap: 4px;
     overflow-x: auto;
-    padding: 8px 6px 10px 6px;
-    background: #0a0a0a;
-    border: 1px solid #222222;
+    padding: 8px 6px 9px 6px;
+    background: #08080a;
+    border: 1px solid #1c1c22;
     border-radius: 8px;
     min-height: 62px;
   }
@@ -1987,9 +2151,9 @@
   .nle-tl-block {
     position: relative;
     flex-shrink: 0;
-    min-width: 78px;
-    background: #18181b;
-    border: 1px solid #2e2e34;
+    min-width: 86px;
+    background: #15151a;
+    border: 1px solid #2a2a32;
     border-top: 3px solid #22d3ee;
     border-radius: 6px;
     padding: 5px 7px;
@@ -1998,6 +2162,7 @@
     justify-content: space-between;
     cursor: pointer;
     user-select: none;
+    overflow: hidden;
     transition: border-color 0.12s ease, background 0.12s ease;
   }
 
@@ -2006,30 +2171,49 @@
   }
 
   .nle-tl-block.tl-muted {
-    opacity: 0.42;
+    opacity: 0.40;
     border-style: dashed;
     background: #161012;
   }
 
   .nle-tl-block.tl-active {
     border: 2px solid #22d3ee !important;
-    background: #0e242c;
-    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.22);
+    background: #0c212a;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.20);
+  }
+
+  .nle-tl-thumb {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0.18;
+    pointer-events: none;
+  }
+
+  .nle-tl-block.tl-active .nle-tl-thumb {
+    opacity: 0.28;
   }
 
   .nle-tl-row1 {
+    position: relative;
+    z-index: 1;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 4px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10px;
-    color: #e5e5e5;
+    color: #f4f4f5;
+    font-weight: 600;
   }
 
   .nle-tl-name {
+    position: relative;
+    z-index: 1;
     font-size: 10px;
-    color: #a3a3a3;
+    color: #a1a1aa;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2426,10 +2610,11 @@
         }
       } else if (drag.kind === "scene" && drag.dropTarget.type === "scene") {
         const targetRow = drag.dropTarget.el;
+        const parentEl = targetRow.parentElement || root;
         if (drag.dropTarget.pos === "before") {
-          root.insertBefore(drag.el, targetRow);
+          parentEl.insertBefore(drag.el, targetRow);
         } else {
-          root.insertBefore(drag.el, targetRow.nextSibling);
+          parentEl.insertBefore(drag.el, targetRow.nextSibling);
         }
       }
     }
@@ -3546,12 +3731,451 @@
   let nleKeyHookInstalled = false;
   let nleMonitorMuted = false;
 
+  function makeNleClipTile(clip, idx) {
+    const isStill = clip.media_type === "image";
+    const isMuted = Boolean(clip.preview_muted);
+    const isActive = Boolean(activeFileId) && clip.file_id === activeFileId;
+    const tile = document.createElement("div");
+    tile.className =
+      "clip-tile nle-clip-tile " +
+      (isStill ? "tile-still" : "tile-video") +
+      (isMuted ? " tile-muted" : "") +
+      (isActive ? " tile-active" : "");
+    tile.dataset.fileId = clip.file_id;
+    tile.dataset.mediaType = clip.media_type || "video";
+    tile.dataset.durationSec = String(clip.duration_sec || 0);
+    tile.dataset.muted = isMuted ? "1" : "0";
+    const tipParts = [(isStill ? "[STILL] " : "[VIDEO] ") + (clip.filename || "")];
+    if (clip.prompt) tipParts.push(clip.prompt.slice(0, 140));
+    tile.title = tipParts.join(" — ");
+
+    const box = document.createElement("div");
+    box.className = "thumb-box";
+    if (clip.thumb) {
+      const img = document.createElement("img");
+      img.src = clip.thumb;
+      img.alt = clip.filename || "";
+      img.draggable = false;
+      img.onload = sendHeight;
+      box.appendChild(img);
+    } else {
+      const fb = document.createElement("div");
+      fb.className = "thumb-fallback";
+      const bgCol = clip.dominant_color || (isStill ? "#451a03" : "#083344");
+      fb.style.background = "linear-gradient(135deg, " + bgCol + ", #09090b)";
+      fb.textContent = isStill ? "📷" : "🎬";
+      box.appendChild(fb);
+    }
+
+    const num = document.createElement("span");
+    num.className = "clip-num";
+    num.textContent = String(idx + 1);
+    box.appendChild(num);
+
+    const durBadge = document.createElement("span");
+    durBadge.className = "nle-tile-dur" + (isStill ? " is-still" : "");
+    durBadge.textContent = isStill ? "STILL" : (Number(clip.duration_sec || 0).toFixed(1) + "s");
+    box.appendChild(durBadge);
+
+    const mutedOv = document.createElement("span");
+    mutedOv.className = "muted-overlay";
+    mutedOv.textContent = "🔇 MUTE";
+    box.appendChild(mutedOv);
+
+    const foot = document.createElement("div");
+    foot.className = "clip-foot";
+    const nm = document.createElement("span");
+    nm.className = "clip-name";
+    nm.textContent = clip.filename || clip.file_id;
+
+    const muteBtn = document.createElement("button");
+    muteBtn.type = "button";
+    muteBtn.className = "clip-mute-btn";
+    function paintMute(m) {
+      muteBtn.innerHTML = '<span class="led-dot"></span><span>' + (m ? "MUTE" : "AAN") + "</span>";
+      muteBtn.title = m ? "Gemute (klik om aan te zetten)" : "Actief (klik om te muten)";
+    }
+    paintMute(isMuted);
+    muteBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+    muteBtn.addEventListener("pointerup", function(e) { e.stopPropagation(); });
+    muteBtn.addEventListener("click", function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const orderClean = snapshotOrder() === beforeSnap;
+      const nextMuted = tile.dataset.muted !== "1";
+      tile.dataset.muted = nextMuted ? "1" : "0";
+      tile.classList.toggle("tile-muted", nextMuted);
+      paintMute(nextMuted);
+      const touched = sceneNameOf(tile);
+      if (touched) activeSceneName = touched;
+      setActiveSceneUI(activeSceneName);
+      renumberDOM();
+      if (typeof window.__nleOnClipMute === "function") {
+        window.__nleOnClipMute(clip.file_id, nextMuted);
+      }
+      if (orderClean) {
+        clearMuteTimer();
+        beforeSnap = snapshotOrder();
+        updatePendingUI();
+        setValue({
+          action: "toggle_clip_mute",
+          file_id: clip.file_id,
+          muted: nextMuted,
+          active_scene_name: activeSceneName
+        });
+      } else {
+        commitLayout();
+      }
+    });
+
+    foot.appendChild(nm);
+    foot.appendChild(muteBtn);
+    tile.appendChild(box);
+    tile.appendChild(foot);
+
+    tile.addEventListener("pointerdown", function(e) {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest(".clip-mute-btn")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      activeDrag = {
+        kind: "clip",
+        el: tile,
+        startX: e.clientX,
+        startY: e.clientY,
+        started: false,
+        ghost: null,
+        dropTarget: null
+      };
+    });
+
+    return tile;
+  }
+
+  function makeNleSceneRow(sc, sIdx, clips, isUnassigned) {
+    const row = document.createElement("div");
+    row.className = "scene-row nle-scene-row" + (isUnassigned ? " unassigned" : "");
+    if (!isUnassigned && sc.scene_id) {
+      row.dataset.sceneId = sc.scene_id;
+    }
+    row.dataset.sceneName = isUnassigned ? "" : sc.name;
+    if (!isUnassigned && sc.color) {
+      row.style.borderLeftColor = sc.color;
+    }
+
+    const head = document.createElement("div");
+    head.className = "scene-header";
+
+    const left = document.createElement("div");
+    left.className = "scene-left";
+
+    if (!isUnassigned) {
+      const grip = document.createElement("span");
+      grip.className = "drag-grip";
+      grip.textContent = "⋮⋮";
+      grip.title = "Sleep om scène-volgorde te wijzigen";
+      left.appendChild(grip);
+
+      const dot = document.createElement("span");
+      dot.className = "nle-pill-dot";
+      dot.style.background = sc.color || "#22d3ee";
+      left.appendChild(dot);
+
+      const nb = document.createElement("span");
+      nb.className = "num-badge";
+      nb.textContent = String(sIdx + 1);
+      left.appendChild(nb);
+    }
+
+    const title = document.createElement("span");
+    title.className = "scene-title";
+    title.textContent = isUnassigned ? "Niet ingedeeld" : sc.name;
+    left.appendChild(title);
+
+    let inpName = null;
+    let inpCol = null;
+    let inpEng = null;
+    let inpTags = null;
+    let taNotes = null;
+
+    function sendSceneMeta(overrideName) {
+      const chosenName = ((overrideName !== undefined ? overrideName : (inpName ? inpName.value : sc.name)) || "").trim() || sc.name;
+      const chosenNotes = (taNotes ? taNotes.value : (sc.notes || "")).trim();
+      setValue({
+        action: "save_scene_meta",
+        scene_id: sc.scene_id,
+        name: chosenName,
+        color: (inpCol && inpCol.value) || sc.color || "#22d3ee",
+        mood_tags: ((inpTags && inpTags.value) || "").trim(),
+        target_energy: Number((inpEng && inpEng.value) || sc.target_energy || 5),
+        notes: chosenNotes
+      });
+    }
+
+    if (!isUnassigned) {
+      const renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.className = "rename-scene-btn";
+      renameBtn.textContent = "✎";
+      renameBtn.title = "Scène-naam wijzigen";
+      renameBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+      left.appendChild(renameBtn);
+
+      const inlineNameWrap = document.createElement("span");
+      inlineNameWrap.className = "inline-name-wrap";
+      inlineNameWrap.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+
+      const inlineNameInput = document.createElement("input");
+      inlineNameInput.type = "text";
+      inlineNameInput.className = "inline-name-input";
+      inlineNameInput.value = sc.name || "";
+
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "inline-name-ok";
+      okBtn.textContent = "✓";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "inline-name-cancel";
+      cancelBtn.textContent = "✕";
+
+      inlineNameWrap.appendChild(inlineNameInput);
+      inlineNameWrap.appendChild(okBtn);
+      inlineNameWrap.appendChild(cancelBtn);
+      left.appendChild(inlineNameWrap);
+
+      function openRename() {
+        inlineNameInput.value = sc.name || "";
+        title.style.display = "none";
+        renameBtn.style.display = "none";
+        inlineNameWrap.classList.add("open");
+        setTimeout(function() {
+          inlineNameInput.focus();
+          inlineNameInput.select();
+        }, 15);
+      }
+      function closeRename() {
+        inlineNameWrap.classList.remove("open");
+        title.style.display = "";
+        renameBtn.style.display = "";
+      }
+      function commitRename() {
+        const clean = (inlineNameInput.value || "").trim();
+        if (!clean || clean === sc.name) {
+          closeRename();
+          return;
+        }
+        if (inpName) inpName.value = clean;
+        okBtn.textContent = "⏳";
+        sendSceneMeta(clean);
+      }
+
+      renameBtn.addEventListener("click", function(e) { e.stopPropagation(); openRename(); });
+      title.addEventListener("dblclick", function(e) { e.stopPropagation(); openRename(); });
+      okBtn.addEventListener("click", function(e) { e.stopPropagation(); commitRename(); });
+      cancelBtn.addEventListener("click", function(e) { e.stopPropagation(); closeRename(); });
+      inlineNameInput.addEventListener("keydown", function(e) {
+        if (e.key === "Enter") { e.preventDefault(); commitRename(); }
+        else if (e.key === "Escape") { e.preventDefault(); closeRename(); }
+      });
+    }
+
+    head.appendChild(left);
+
+    const rightWrap = document.createElement("div");
+    rightWrap.style.display = "flex";
+    rightWrap.style.alignItems = "center";
+    rightWrap.style.gap = "6px";
+    rightWrap.style.flexShrink = "0";
+
+    const activeClips = clips.filter(c => !c.preview_muted);
+    const mutedCount = clips.length - activeClips.length;
+    const dur = activeClips.reduce((acc, c) => acc + (c.media_type !== "image" ? Number(c.duration_sec || 0) : 0), 0);
+    const meta = document.createElement("span");
+    meta.className = "scene-meta";
+    meta.textContent = mutedCount > 0
+      ? (activeClips.length + " actief • " + mutedCount + " mute • " + dur.toFixed(1) + "s")
+      : (activeClips.length + " clips • " + dur.toFixed(1) + "s");
+    rightWrap.appendChild(meta);
+
+    let drawer = null;
+    if (!isUnassigned) {
+      const hasDesc = Boolean((sc.notes && String(sc.notes).trim()) || (sc.mood_tags && String(sc.mood_tags).trim()));
+      const descBtn = document.createElement("button");
+      descBtn.type = "button";
+      descBtn.className = "desc-icon-btn nle-desc-toggle" + (hasDesc ? " has-desc" : "");
+      descBtn.textContent = "📝";
+      descBtn.title = "Scène-notities & sfeer bewerken";
+      descBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+      rightWrap.appendChild(descBtn);
+
+      drawer = document.createElement("div");
+      drawer.className = "scene-desc-drawer";
+      drawer.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+
+      const dGrid = document.createElement("div");
+      dGrid.className = "drawer-grid";
+
+      const fName = document.createElement("div");
+      fName.className = "drawer-field";
+      const lName = document.createElement("label");
+      lName.textContent = "Scène-naam";
+      inpName = document.createElement("input");
+      inpName.type = "text";
+      inpName.className = "drawer-input";
+      inpName.value = sc.name || "";
+      fName.appendChild(lName);
+      fName.appendChild(inpName);
+      dGrid.appendChild(fName);
+
+      const fCol = document.createElement("div");
+      fCol.className = "drawer-field";
+      const lCol = document.createElement("label");
+      lCol.textContent = "Kleur";
+      inpCol = document.createElement("input");
+      inpCol.type = "color";
+      inpCol.className = "drawer-color";
+      inpCol.value = sc.color || "#22d3ee";
+      fCol.appendChild(lCol);
+      fCol.appendChild(inpCol);
+      dGrid.appendChild(fCol);
+
+      const fEng = document.createElement("div");
+      fEng.className = "drawer-field";
+      const lEng = document.createElement("label");
+      lEng.textContent = "Energie (1–10)";
+      const rWrap = document.createElement("div");
+      rWrap.className = "drawer-range-wrap";
+      inpEng = document.createElement("input");
+      inpEng.type = "range";
+      inpEng.min = "1";
+      inpEng.max = "10";
+      inpEng.value = String(sc.target_energy || 5);
+      const valEng = document.createElement("span");
+      valEng.className = "drawer-range-val";
+      valEng.textContent = inpEng.value;
+      inpEng.addEventListener("input", function() { valEng.textContent = inpEng.value; });
+      rWrap.appendChild(inpEng);
+      rWrap.appendChild(valEng);
+      fEng.appendChild(lEng);
+      fEng.appendChild(rWrap);
+      dGrid.appendChild(fEng);
+
+      const fTags = document.createElement("div");
+      fTags.className = "drawer-field";
+      const lTags = document.createElement("label");
+      lTags.textContent = "Sfeer-tags";
+      inpTags = document.createElement("input");
+      inpTags.type = "text";
+      inpTags.className = "drawer-input";
+      inpTags.placeholder = "mistig, neon...";
+      inpTags.value = sc.mood_tags || "";
+      fTags.appendChild(lTags);
+      fTags.appendChild(inpTags);
+      dGrid.appendChild(fTags);
+
+      drawer.appendChild(dGrid);
+
+      const fNotes = document.createElement("div");
+      fNotes.className = "drawer-field";
+      const lNotes = document.createElement("label");
+      lNotes.textContent = "AI Scène-Beschrijving";
+      taNotes = document.createElement("textarea");
+      taNotes.className = "drawer-textarea";
+      taNotes.placeholder = "Beschrijf personages, sfeer en camerawerk van deze scène...";
+      taNotes.value = sc.notes || "";
+      fNotes.appendChild(lNotes);
+      fNotes.appendChild(taNotes);
+      drawer.appendChild(fNotes);
+
+      const dActs = document.createElement("div");
+      dActs.className = "drawer-actions";
+      const clsBtn = document.createElement("button");
+      clsBtn.type = "button";
+      clsBtn.className = "drawer-close-btn";
+      clsBtn.textContent = "Sluiten";
+      clsBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        drawer.classList.remove("open");
+        descBtn.classList.remove("active");
+        requestAnimationFrame(sendHeight);
+      });
+      const savBtn = document.createElement("button");
+      savBtn.type = "button";
+      savBtn.className = "drawer-save-btn";
+      savBtn.textContent = "💾 Opslaan";
+      savBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        savBtn.textContent = "⏳ Opslaan...";
+        sendSceneMeta();
+      });
+      dActs.appendChild(clsBtn);
+      dActs.appendChild(savBtn);
+      drawer.appendChild(dActs);
+
+      descBtn.addEventListener("click", function(e) {
+        e.stopPropagation();
+        const willOpen = !drawer.classList.contains("open");
+        Array.from(root.querySelectorAll(".scene-desc-drawer.open")).forEach(el => el.classList.remove("open"));
+        Array.from(root.querySelectorAll(".nle-desc-toggle.active")).forEach(el => el.classList.remove("active"));
+        if (willOpen) {
+          drawer.classList.add("open");
+          descBtn.classList.add("active");
+        }
+        requestAnimationFrame(sendHeight);
+      });
+    }
+
+    head.appendChild(rightWrap);
+
+    if (!isUnassigned) {
+      head.addEventListener("pointerdown", function(e) {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest("button, input, textarea, select, .inline-name-wrap")) {
+          return;
+        }
+        e.preventDefault();
+        activeDrag = {
+          kind: "scene",
+          el: row,
+          startX: e.clientX,
+          startY: e.clientY,
+          started: false,
+          ghost: null,
+          dropTarget: null
+        };
+      });
+    }
+
+    row.appendChild(head);
+
+    const grid = document.createElement("div");
+    grid.className = "clip-grid" + (clips.length === 0 ? " empty-drop" : "");
+    if (clips.length === 0) {
+      const sp = document.createElement("span");
+      sp.className = "empty-hint";
+      sp.textContent = "Sleep hier clips naartoe";
+      grid.appendChild(sp);
+    } else {
+      clips.forEach((c, cIdx) => grid.appendChild(makeNleClipTile(c, cIdx)));
+    }
+    row.appendChild(grid);
+    if (drawer) {
+      row.appendChild(drawer);
+    }
+    return row;
+  }
+
   function renderNleStudio(args) {
     clearMuteTimer();
     cleanupDrag();
     currentArgs = args || {};
     root.innerHTML = "";
     const tileSz = currentArgs.tile_size || "normal";
+    const minPx = tileSz === "compact" ? "118px" : (tileSz === "large" ? "196px" : "152px");
+    root.style.setProperty("--nle-tile-min", minPx);
+    root.style.setProperty("--tile-w", tileWidthPx(tileSz));
     root.dataset.tileSize = tileSz;
     root.dataset.nleLayout = "1";
 
@@ -3615,7 +4239,7 @@
     vidFirstBtn.type = "button";
     vidFirstBtn.className = "nle-btn-ghost";
     vidFirstBtn.textContent = "✨ Video's eerst";
-    vidFirstBtn.addEventListener("click", sortVideosFirst);
+    vidFirstBtn.addEventListener("click", sortVideosFirstLocally);
 
     const saveStatus = document.createElement("button");
     saveStatus.type = "button";
@@ -3643,14 +4267,14 @@
 
     scenes.forEach(function(sc, sIdx) {
       const scClips = clipsMap[sc.name] || [];
-      binScroll.appendChild(makeSceneRow(sc, sIdx, scClips, false));
+      binScroll.appendChild(makeNleSceneRow(sc, sIdx, scClips, false));
     });
     const unassignedClips = clipsMap[""] || [];
     binScroll.appendChild(
-      makeSceneRow(
+      makeNleSceneRow(
         {
           scene_id: "",
-          name: "Niet ingedeeld (sleep hiervandaan naar een scène)",
+          name: "Niet ingedeeld",
           color: "#64748b",
           notes: ""
         },
@@ -4157,6 +4781,15 @@
         }
         blk.title = (clip.filename || clip.file_id) + " (" + d.toFixed(1) + "s)";
 
+        if (clip.thumb) {
+          const tImg = document.createElement("img");
+          tImg.className = "nle-tl-thumb";
+          tImg.src = clip.thumb;
+          tImg.alt = "";
+          tImg.draggable = false;
+          blk.appendChild(tImg);
+        }
+
         const r1 = document.createElement("div");
         r1.className = "nle-tl-row1";
         r1.innerHTML =
@@ -4427,12 +5060,21 @@
     const data = event.data;
     if (!data || data.type !== "streamlit:render") return;
     const args = data.args || {};
-    if (args.mode === "nle_studio") {
-      renderNleStudio(args);
-    } else if (args.mode === "preview_console") {
-      renderPreviewConsole(args);
-    } else {
-      renderBoard(args);
+    try {
+      if (args.mode === "nle_studio") {
+        renderNleStudio(args);
+      } else if (args.mode === "preview_console") {
+        renderPreviewConsole(args);
+      } else {
+        renderBoard(args);
+      }
+    } catch (err) {
+      root.innerHTML =
+        '<div style="padding:14px;border:1px solid #ef4444;border-radius:8px;background:#1a1012;color:#fecaca;font-size:12px;">' +
+        '<b>⚠️ Studio-component kon niet laden:</b> ' +
+        String(err && err.message ? err.message : err) +
+        "</div>";
+      sendHeight();
     }
   });
 

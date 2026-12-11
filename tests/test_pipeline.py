@@ -1651,6 +1651,386 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         for forbidden in ("mcp_json_up", "mcp_json_txt", "custom_mcp_dir_inp"):
             self.assertNotIn(forbidden, ui_txt)
 
+    def test_21_nle_js_runtime_smoke_and_scene_recovery(self) -> None:
+        """Verify NLE component executes without JS ReferenceError/DOM bugs and backup scene recovery restores lost scenes."""
+        import shutil
+        import subprocess
+        import db
+
+        html_path = PROJECT_ROOT / "components" / "drag_sorter" / "index.html"
+        html_txt = html_path.read_text(encoding="utf-8")
+        self.assertNotIn("sortVideosFirst)", html_txt)
+        self.assertNotIn("root.insertBefore(drag.el, targetRow", html_txt)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            node_smoke = r"""
+const fs = require("fs");
+const vm = require("vm");
+const html = fs.readFileSync(process.argv[1], "utf8");
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!m) throw new Error("Missing <script> block");
+
+function makeClassList(el) {
+  return {
+    add(...cls) {
+      const set = new Set((el.className || "").split(/\s+/).filter(Boolean));
+      cls.forEach(c => c && set.add(c));
+      el.className = Array.from(set).join(" ");
+    },
+    remove(...cls) {
+      const rm = new Set(cls);
+      el.className = (el.className || "").split(/\s+/).filter(c => c && !rm.has(c)).join(" ");
+    },
+    toggle(c, force) {
+      const has = this.contains(c);
+      const want = force === undefined ? !has : Boolean(force);
+      if (want) this.add(c); else this.remove(c);
+      return want;
+    },
+    contains(c) {
+      return (el.className || "").split(/\s+/).includes(c);
+    }
+  };
+}
+
+function matchesSingle(el, sel) {
+  sel = sel.trim();
+  if (!sel) return false;
+  let rem = sel;
+  const attrs = [];
+  rem = rem.replace(/\[([^\]=]+)(?:="([^"]*)")?\]/g, (_, k, v) => {
+    attrs.push([k.trim(), v]);
+    return "";
+  });
+  const parts = rem.split(/(?=[.#])/).filter(Boolean);
+  for (const p of parts) {
+    if (p.startsWith(".")) {
+      if (!el.classList.contains(p.slice(1))) return false;
+    } else if (p.startsWith("#")) {
+      if (el.id !== p.slice(1)) return false;
+    } else {
+      if ((el.tagName || "").toUpperCase() !== p.toUpperCase()) return false;
+    }
+  }
+  for (const [k, v] of attrs) {
+    const camel = k.replace(/^data-/, "").replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    const val = (k in el._attrs) ? el._attrs[k] : el.dataset[camel];
+    if (v === undefined) {
+      if (val === undefined || val === "") return false;
+    } else if (String(val) !== String(v)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el, sel) {
+  return String(sel).split(",").some(s => {
+    const chain = s.trim().split(/\s+/).filter(Boolean);
+    if (chain.length === 1) return matchesSingle(el, chain[0]);
+    if (chain.length === 2) {
+      if (!matchesSingle(el, chain[1])) return false;
+      let cur = el.parentElement;
+      while (cur) {
+        if (matchesSingle(cur, chain[0])) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    return matchesSingle(el, chain[chain.length - 1]);
+  });
+}
+
+function makeEl(tag, id = "") {
+  const el = {
+    tagName: String(tag || "DIV").toUpperCase(),
+    id,
+    className: "",
+    children: [],
+    parentElement: null,
+    dataset: {},
+    _attrs: {},
+    style: { setProperty() {} },
+    _listeners: {},
+    value: "",
+    _innerHTML: "",
+    _textContent: "",
+    scrollHeight: 600,
+    offsetLeft: 0,
+    offsetWidth: 100,
+    paused: true,
+    muted: false,
+    currentTime: 0,
+    duration: 2.0,
+    get childElementCount() { return this.children.length; },
+    get nextSibling() {
+      if (!this.parentElement) return null;
+      const arr = this.parentElement.children;
+      const idx = arr.indexOf(this);
+      return idx >= 0 && idx + 1 < arr.length ? arr[idx + 1] : null;
+    },
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(v) {
+      this._innerHTML = String(v || "");
+      if (v === "") this.children = [];
+    },
+    get textContent() { return this._textContent; },
+    set textContent(v) { this._textContent = String(v || ""); },
+    appendChild(child) {
+      if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(x => x !== child);
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(x => x !== child);
+      child.parentElement = this;
+      const idx = this.children.indexOf(ref);
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter(x => x !== this);
+        this.parentElement = null;
+      }
+    },
+    removeAttribute(k) { delete this._attrs[k]; },
+    setAttribute(k, v) { this._attrs[k] = String(v); },
+    getAttribute(k) { return this._attrs[k] || ""; },
+    addEventListener(type, fn) {
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    },
+    click() {
+      (this._listeners["click"] || []).forEach(fn => fn({ preventDefault(){}, stopPropagation(){}, target: this }));
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matchesSelector(cur, sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const res = [];
+      (function walk(node) {
+        for (const ch of node.children) {
+          if (matchesSelector(ch, sel)) res.push(ch);
+          walk(ch);
+        }
+      })(this);
+      return res;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 120, height: 80 }; },
+    play() { this.paused = false; return Promise.resolve(); },
+    pause() { this.paused = true; },
+    load() {},
+    focus() {},
+    select() {}
+  };
+  el.classList = makeClassList(el);
+  return el;
+}
+
+const rootEl = makeEl("DIV", "root");
+rootEl.className = "board-wrap";
+const bodyEl = makeEl("BODY");
+bodyEl.appendChild(rootEl);
+const docEl = makeEl("HTML");
+docEl.appendChild(bodyEl);
+const winListeners = {};
+const posted = [];
+const sandbox = {
+  console,
+  Math,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  JSON,
+  Date,
+  Set,
+  Promise,
+  requestAnimationFrame: () => 1,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  document: {
+    documentElement: docEl,
+    body: bodyEl,
+    getElementById(id) { return id === "root" ? rootEl : null; },
+    createElement(tag) { return makeEl(tag); },
+    elementFromPoint() { return null; }
+  },
+  window: {
+    parent: { postMessage(msg) { posted.push(msg); } },
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+  }
+};
+sandbox.window.window = sandbox.window;
+vm.runInNewContext(m[1], sandbox);
+
+const msgHandler = (winListeners["message"] || [])[0];
+if (!msgHandler) throw new Error("No message listener registered");
+
+msgHandler({
+  data: {
+    type: "streamlit:render",
+    args: {
+      mode: "nle_studio",
+      tile_size: "normal",
+      active_scene_name: "Scene A",
+      active_file_id: "vid1",
+      clip_sec: 2.0,
+      still_sec: 1.8,
+      scenes: [
+        { scene_id: "s1", name: "Scene A", color: "#22d3ee" },
+        { scene_id: "s2", name: "Scene B", color: "#f59e0b" }
+      ],
+      clips_by_scene: {
+        "Scene A": [
+          { file_id: "vid1", filename: "clip1.mp4", media_type: "video", duration_sec: 2.5, media_url: "http://127.0.0.1/media/c1.mp4?t=x", preview_muted: false, thumb: "data:image/jpeg;base64,AA==" },
+          { file_id: "img1", filename: "still1.png", media_type: "image", duration_sec: 0, media_url: "http://127.0.0.1/media/s1.png?t=x", preview_muted: false, thumb: "data:image/jpeg;base64,BB==" }
+        ],
+        "Scene B": [
+          { file_id: "vid2", filename: "clip2.mp4", media_type: "video", duration_sec: 3.0, media_url: "http://127.0.0.1/media/c2.mp4?t=x", preview_muted: true, thumb: "" }
+        ],
+        "": []
+      }
+    }
+  }
+});
+
+if (rootEl.innerHTML.includes("Studio-component kon niet laden")) {
+  throw new Error("Render threw inside component: " + rootEl.innerHTML);
+}
+const pills = rootEl.querySelectorAll(".nle-pill");
+const rows = rootEl.querySelectorAll(".scene-row");
+const tiles = rootEl.querySelectorAll(".clip-tile");
+const tlBlocks = rootEl.querySelectorAll(".nle-tl-block");
+if (pills.length < 2 || rows.length < 2 || tiles.length !== 3 || tlBlocks.length !== 2) {
+  throw new Error(`Unexpected NLE DOM counts: pills=${pills.length} rows=${rows.length} tiles=${tiles.length} tl=${tlBlocks.length}`);
+}
+
+const buttons = rootEl.querySelectorAll("button");
+const vfBtn = buttons.find(b => b.textContent.includes("Video's eerst"));
+const allBtn = buttons.find(b => b.textContent.includes("Alle scènes"));
+if (!vfBtn || !allBtn) throw new Error("Missing NLE toolbar buttons");
+vfBtn.click();
+allBtn.click();
+console.log("NLE_JS_SMOKE_OK");
+"""
+            proc = subprocess.run(
+                [node_bin, "-e", node_smoke, str(html_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"Node stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn("NLE_JS_SMOKE_OK", proc.stdout)
+
+        # Backup recovery test (zero-data-loss restoration from _catalog/_backups)
+        conn = db.get_conn()
+        scenes_before = db.list_scenes(conn)
+        self.assertGreaterEqual(len(scenes_before), 2)
+        assets_before = db.fetch_assets(conn)
+        target = next(a for a in assets_before if (a.get("scene_label") or "").strip())
+        target_label = target["scene_label"]
+
+        cat_dir = self.config.CATALOG_DIR
+        bak_dir = cat_dir / "_backups" / "20261211_testbak"
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        db.sync_scenes_json(conn)
+        shutil.copyfile(self.config.SCENES_JSON_PATH, bak_dir / "scenes.json.bak")
+        shutil.copyfile(self.config.DB_PATH, bak_dir / "catalog.db.bak")
+
+        # Simulate emptied scenes + unassigned asset + wiped scenes.json
+        conn.execute("DELETE FROM scenes")
+        conn.execute("UPDATE media_assets SET scene_label = '' WHERE file_id = ?", (target["file_id"],))
+        conn.commit()
+        self.config.SCENES_JSON_PATH.write_text("[]", encoding="utf-8")
+
+        insp = db.inspect_backup_scenes(conn, catalog_dir=cat_dir)
+        self.assertTrue(insp["has_recoverable"])
+        self.assertGreaterEqual(insp["recoverable_scenes"], len(scenes_before))
+        self.assertGreaterEqual(insp["recoverable_assignments"], 1)
+
+        rec = db.restore_scenes_from_backups(conn, catalog_dir=cat_dir)
+        self.assertGreaterEqual(rec["restored_scenes"], len(scenes_before))
+        self.assertGreaterEqual(rec["restored_assignments"], 1)
+
+        restored_row = conn.execute(
+            "SELECT scene_label FROM media_assets WHERE file_id = ?", (target["file_id"],)
+        ).fetchone()
+        self.assertEqual(restored_row[0], target_label)
+        conn.close()
+
+    def test_22_cloud_sync_subprocess_xssi_and_launcher_restart(self) -> None:
+        """Verify XSSI/batchexecute JSON unwrapping, sentinel CLI output parsing, visible Cloud Sync UI, and port cleanup."""
+        import cloud_sync
+
+        xssi_raw = ")]}'\n\n" + json.dumps(
+            {
+                "generations": [
+                    {
+                        "generationId": "flow_xssi_99",
+                        "prompt": "Ocean bioluminescence drone shot",
+                        "videoUrl": "https://cdn.example.com/xssi_flow.mp4",
+                    }
+                ]
+            }
+        )
+        parsed_xssi = cloud_sync._parse_json_response_text(xssi_raw)
+        flow_extracted = cloud_sync.extract_flow_assets_from_payloads(parsed_xssi)
+        self.assertEqual(len(flow_extracted), 1)
+        self.assertEqual(flow_extracted[0]["prompt"], "Ocean bioluminescence drone shot")
+
+        inner_payload = json.dumps(
+            {
+                "generations": [
+                    {
+                        "generationId": "batch_flow_77",
+                        "prompt": "Emerald forest canopy",
+                        "videoUrl": "https://cdn.example.com/batch_flow.mp4",
+                    }
+                ]
+            }
+        )
+        batchexec_raw = ")]}'\n\n512\n" + json.dumps([["wrb.fr", "abc", inner_payload]])
+        parsed_batch = cloud_sync._parse_json_response_text(batchexec_raw)
+        batch_extracted = cloud_sync.extract_flow_assets_from_payloads(parsed_batch)
+        self.assertEqual(len(batch_extracted), 1)
+        self.assertEqual(batch_extracted[0]["prompt"], "Emerald forest canopy")
+
+        noisy_stdout = (
+            "[chromium] launching profile\n"
+            + cloud_sync._JSON_SENTINEL
+            + '{"status":"ok","imported":3,"found_remote":5}\n'
+        )
+        parsed_sub = cloud_sync._parse_subprocess_json_output(noisy_stdout, "")
+        self.assertIsNotNone(parsed_sub)
+        self.assertEqual(parsed_sub["imported"], 3)
+
+        cmd_txt = (PROJECT_ROOT / "Open_Video-Vault.command").read_text(encoding="utf-8")
+        inst_txt = (PROJECT_ROOT / "install_to_mac_vault.sh").read_text(encoding="utf-8")
+        self.assertIn("lsof -ti", cmd_txt)
+        self.assertIn("studio_ui.py", cmd_txt)
+        self.assertIn("lsof -ti", inst_txt)
+        self.assertIn("studio_ui.py", inst_txt)
+
+        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        self.assertIn("_cloud_sync_feedback", ui_txt)
+        self.assertNotIn('with st.expander("☁️ Auto-Sync (Kling & Google Flow)", expanded=False):', ui_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -9,22 +9,22 @@ OBSIDIAN_AURORA_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap');
 
 :root {
-    --bg-obsidian: #0a0a0a;
-    --bg-surface: #141414;
-    --bg-surface-2: #1a1a1a;
-    --bg-card: #141414;
-    --bg-input: #1a1a1a;
-    --border-subtle: #2a2a2a;
-    --border-light: #3a3a3a;
+    --bg-obsidian: #09090b;
+    --bg-surface: #111114;
+    --bg-surface-2: #18181d;
+    --bg-card: #111114;
+    --bg-input: #141418;
+    --border-subtle: #222228;
+    --border-light: #303038;
     --border-glow: #22d3ee;
     --accent-blue: #3b82f6;
     --accent-cyan: #22d3ee;
     --accent-green: #22c55e;
     --accent-amber: #f59e0b;
     --accent-red: #ef4444;
-    --text-primary: #f5f5f5;
-    --text-secondary: #a0a0a0;
-    --text-placeholder: #737373;
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-placeholder: #71717a;
 }
 
 @keyframes auroraBreath {
@@ -42,6 +42,16 @@ html, body, .stApp {
 
 .stApp {
     background-image: none !important;
+}
+
+[data-testid="stDecoration"] {
+    display: none !important;
+}
+
+.block-container {
+    padding-top: 1.1rem !important;
+    padding-bottom: 1.5rem !important;
+    max-width: 1580px !important;
 }
 
 /* Eliminate low-contrast gray text anywhere in main view or sidebar */
@@ -73,7 +83,7 @@ label,
 
 /* Flat HyperFrames sidebar */
 [data-testid="stSidebar"] {
-    background: #101010 !important;
+    background: #0c0c0f !important;
     border-right: 1px solid var(--border-subtle) !important;
 }
 
@@ -425,34 +435,36 @@ button[kind="primary"]:hover {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 7px 10px;
+    padding: 6px 9px;
     margin-bottom: 8px;
     border-radius: 6px;
-    background: var(--bg-surface-2);
+    background: #141418;
     border: 1px solid var(--border-subtle);
 }
 
 [data-testid="stSidebar"] .cat-header-box {
     flex-direction: column;
     align-items: flex-start;
-    gap: 5px;
-    padding: 7px 9px;
+    gap: 4px;
+    padding: 6px 8px;
 }
 
 .cat-pill {
     display: inline-block;
-    padding: 2px 7px;
+    padding: 2px 6px;
     border-radius: 4px;
-    font-size: 0.66rem;
+    font-size: 0.63rem;
     font-weight: 600;
     letter-spacing: 0.04em;
     font-family: 'IBM Plex Mono', monospace;
-    color: #ffffff !important;
+    color: var(--text-secondary) !important;
+    background: rgba(255, 255, 255, 0.05) !important;
+    border: 1px solid var(--border-subtle);
     white-space: nowrap;
 }
 
 [data-testid="stSidebar"] .cat-pill {
-    font-size: 0.63rem;
+    font-size: 0.61rem;
     max-width: 100%;
     white-space: normal;
 }
@@ -802,6 +814,115 @@ button[kind="primary"]:hover {
     font-family: 'IBM Plex Mono', monospace;
     font-size: 0.75rem;
     color: var(--text-secondary) !important;
+}
+
+.studio-brand {
+    padding: 2px 0 4px 0;
+}
+
+.studio-brand-title {
+    font-size: 1.15rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #f4f4f5 !important;
+}
+
+.studio-brand-sub {
+    font-size: 0.74rem;
+    color: var(--text-secondary) !important;
+    margin-top: 1px;
+}
+
+.sidebar-stat-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 5px 9px;
+    margin: 4px 0 8px 0;
+    border-radius: 6px;
+    background: #141418;
+    border: 1px solid var(--border-subtle);
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.72rem;
+    color: #d4d4d8 !important;
+}
+
+.sync-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.72rem;
+    color: var(--text-secondary) !important;
+    margin-bottom: 6px;
+}
+
+.sync-dot-on {
+    color: #22c55e !important;
+    font-weight: 600;
+}
+
+.sync-dot-off {
+    color: #71717a !important;
+}
+
+.vault-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.vault-card-name {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: #f4f4f5 !important;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
+}
+
+.vault-card-badge {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.69rem;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+    flex-shrink: 0;
+    background: #18181d;
+    border: 1px solid var(--border-subtle);
+    color: #a1a1aa !important;
+}
+
+.vault-card-badge.is-vid {
+    border-color: rgba(34, 211, 238, 0.42);
+    color: #67e8f9 !important;
+}
+
+.vault-card-badge.is-still {
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fde68a !important;
+}
+
+.vault-card-badge.is-muted {
+    border-color: rgba(239, 68, 68, 0.55);
+    color: #fca5a5 !important;
+}
+
+.vault-prompt-snippet {
+    font-size: 0.76rem;
+    line-height: 1.38;
+    color: var(--text-secondary) !important;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    margin: 5px 0 4px 0;
 }
 </style>
 """

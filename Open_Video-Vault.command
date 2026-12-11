@@ -60,7 +60,17 @@ if [ -d "$CATALOG_DIR/.sync_profile" ] && [ -f "$CATALOG_DIR/studio_settings.jso
 fi
 
 PORT=8501
-echo "🚀 Studio draait op http://localhost:$PORT"
+OLD_PIDS="$(lsof -ti "tcp:$PORT" 2>/dev/null || true)"
+if [ -n "$OLD_PIDS" ] || pgrep -f "$CATALOG_DIR/studio_ui.py" >/dev/null 2>&1; then
+    echo "🔄 Oude studio-sessie op poort $PORT stoppen zodat de nieuwste code + Playwright laden..."
+    pkill -f "$CATALOG_DIR/studio_ui.py" >/dev/null 2>&1 || true
+    if [ -n "$OLD_PIDS" ]; then
+        kill $OLD_PIDS >/dev/null 2>&1 || true
+    fi
+    sleep 1
+fi
+
+echo "🚀 Studio draait op http://localhost:$PORT (Python: $VENV_PY)"
 echo "   (Sluit dit venster om de studio te stoppen)"
 
 # Open browser cleanly once Streamlit starts listening

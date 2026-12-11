@@ -104,6 +104,15 @@ if [ "$SKIP_PIP" -eq 0 ]; then
     fi
 fi
 
+STALE_PIDS="$(lsof -ti "tcp:8501" 2>/dev/null || true)"
+if [ -n "$STALE_PIDS" ] || pgrep -f "$CATALOG_DIR/studio_ui.py" >/dev/null 2>&1; then
+    pkill -f "$CATALOG_DIR/studio_ui.py" >/dev/null 2>&1 || true
+    if [ -n "$STALE_PIDS" ]; then
+        kill $STALE_PIDS >/dev/null 2>&1 || true
+    fi
+    echo "🔄 Oude draaiende studio-sessie gestopt zodat je direct de nieuwe versie + Playwright krijgt."
+fi
+
 echo ""
 echo "✅ Installatie voltooid!"
 echo "👉 Dubbelklik nu in Finder op: $VAULT_DIR/Open_Video-Vault.command"

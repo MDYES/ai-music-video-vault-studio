@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from typing import Any, Callable
@@ -23,15 +24,18 @@ except ImportError:
     sync_playwright = None  # type: ignore[assignment]
     HAS_PLAYWRIGHT = False
 
+_JSON_SENTINEL = "__CLOUD_SYNC_JSON__:"
+_PLAYWRIGHT_PY_CACHE: str | None = None
+
 PLATFORM_CONFIGS: dict[str, dict[str, Any]] = {
     "kling": {
         "label": "Kling AI",
-        "login_url": "https://app.klingai.com/global/",
+        "login_url": "https://app.klingai.com/global/my-assets",
         "assets_urls": [
             "https://app.klingai.com/global/my-assets",
             "https://app.klingai.com/global/",
         ],
-        "host_hints": ("klingai.com", "kwai", "kling"),
+        "host_hints": ("klingai.com", "kuaishou", "kwai", "kling", "bs-cdn", "kwaicdn"),
     },
     "google_flow": {
         "label": "Google Flow",
@@ -42,6 +46,123 @@ PLATFORM_CONFIGS: dict[str, dict[str, Any]] = {
         "host_hints": ("labs.google", "aisandbox-pa.googleapis.com", "googleusercontent.com", "googleapis.com"),
     },
 }
+
+
+def _find_playwright_python(vault_dir: Path | None = None) -> str | None:
+    """Locate a Python interpreter (preferring Vault _catalog/.venv) that can import playwright.sync_api."""
+    global _PLAYWRIGHT_PY_CACHE
+    if _PLAYWRIGHT_PY_CACHE and Path(_PLAYWRIGHT_PY_CACHE).exists():
+        return _PLAYWRIGHT_PY_CACHE
+
+    candidates: list[Path] = []
+    if vault_dir is not None:
+        v_res = Path(vault_dir).expanduser().resolve()
+        candidates.append(v_res / "_catalog" / ".venv" / "bin" / "python3")
+        candidates.append(v_res / ".venv" / "bin" / "python3")
+    candidates.append(config.CATALOG_DIR / ".venv" / "bin" / "python3")
+    candidates.append(config.VAULT_DIR / ".venv" / "bin" / "python3")
+    candidates.append(Path(sys.executable))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen or not cand.exists():
+            continue
+        seen.add(key)
+        try:
+            proc = subprocess.run(
+                [key, "-c", "import playwright.sync_api"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                _PLAYWRIGHT_PY_CACHE = key
+                return key
+        except Exception:
+            continue
+    return None
+
+
+def is_playwright_available(vault_dir: Path | None = None) -> bool:
+    """Return True if Playwright is importable in the resolved runtime or Vault .venv."""
+    return bool(_find_playwright_python(vault_dir=vault_dir))
+
+
+def _parse_subprocess_json_output(stdout: str, stderr: str = "") -> dict[str, Any] | None:
+    """Extract sentinel JSON dictionary emitted by cloud_sync CLI subprocesses."""
+    for raw_line in reversed((stdout or "").splitlines()):
+        line = raw_line.strip()
+        if line.startswith(_JSON_SENTINEL):
+            payload = line[len(_JSON_SENTINEL):].strip()
+            try:
+                parsed = json.loads(payload)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+    for raw_line in reversed((stdout or "").splitlines()):
+        line = raw_line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+    _ = stderr
+    return None
+
+
+def _unwrap_nested_json_strings(node: Any, depth: int = 0) -> Any:
+    """Unwrap one level of JSON-encoded strings inside arrays/dicts (e.g. Google batchexecute chunks)."""
+    if depth >= 2:
+        return node
+    if isinstance(node, list):
+        return [_unwrap_nested_json_strings(el, depth=depth) for el in node]
+    if isinstance(node, dict):
+        return {k: _unwrap_nested_json_strings(v, depth=depth) for k, v in node.items()}
+    if isinstance(node, str):
+        s = node.strip()
+        if len(s) >= 2 and s[0] in ("{", "[") and s[-1] in ("}", "]"):
+            try:
+                inner = json.loads(s)
+                if isinstance(inner, (dict, list)):
+                    return _unwrap_nested_json_strings(inner, depth=depth + 1)
+            except Exception:
+                return node
+    return node
+
+
+def _parse_json_response_text(raw_text: str) -> list[Any]:
+    """Parse normal JSON as well as Google XSSI-prefixed ()]}') and batchexecute multi-chunk payloads."""
+    cleaned = (raw_text or "").lstrip("\ufeff \t\r\n")
+    if not cleaned:
+        return []
+    cleaned = re.sub(r"^\)\]\}'\s*\n?", "", cleaned)
+    if not cleaned.strip():
+        return []
+
+    out: list[Any] = []
+    try:
+        parsed = json.loads(cleaned)
+        out.append(_unwrap_nested_json_strings(parsed))
+        return out
+    except Exception:
+        pass
+
+    # Multi-chunk / length-prefixed JSON lines (Google batchexecute / NDJSON)
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not s or s[0] not in ("{", "["):
+            continue
+        try:
+            parsed = json.loads(s)
+            out.append(_unwrap_nested_json_strings(parsed))
+        except Exception:
+            continue
+    return out
+
 
 _UI_ASSET_NOISE_RE = re.compile(
     r"(?:avatar|favicon|logo|icon|sprite|badge|emoji|placeholder|banner|thumb_ui|/static/assets/|fonts\.|/icons/)",
@@ -490,81 +611,221 @@ def _page_needs_user_auth(url: str, body_text: str) -> bool:
     return False
 
 
-def connect_platform_interactive(
+def _connect_platform_in_process(
     platform: str,
-    timeout_sec: int = 180,
+    timeout_sec: int = 240,
     vault_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Open a visible persistent Chromium profile once so the user signs into Kling or Flow cleanly."""
+    """Launch visible Chromium with persistent profile and wait cleanly until the user finishes signing in."""
     if platform not in PLATFORM_CONFIGS:
         return {"platform": platform, "connected": False, "error": f"Onbekend platform: {platform}"}
     if not HAS_PLAYWRIGHT:
         return {
             "platform": platform,
             "connected": False,
-            "error": "Playwright niet geïnstalleerd. Draai ./install_to_mac_vault.sh --reinstall-pip",
+            "error": (
+                f"Playwright niet geïnstalleerd in {sys.executable}. "
+                "Draai ./install_to_mac_vault.sh --reinstall-pip"
+            ),
         }
 
     cfg = PLATFORM_CONFIGS[platform]
-    prof = _profile_dir(platform, vault_dir=vault_dir)
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    prof = _profile_dir(platform, vault_dir=v_dir)
     prof.mkdir(parents=True, exist_ok=True)
     connected = False
+    saw_target_domain = False
+    has_auth_cookie = False
+    last_url = ""
+    last_txt = ""
 
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(
             str(prof),
             headless=False,
-            viewport={"width": 1280, "height": 840},
+            viewport={"width": 1280, "height": 860},
         )
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto(cfg["login_url"], wait_until="domcontentloaded", timeout=30000)
-            deadline = time.monotonic() + max(15, int(timeout_sec))
+            try:
+                page.goto(cfg["login_url"], wait_until="domcontentloaded", timeout=35000)
+            except Exception:
+                pass
+
+            deadline = time.monotonic() + max(30, int(timeout_sec))
+            banner_msg = (
+                f"AI Video Vault — Log in bij {cfg['label']} en sluit daarna dit browservenster "
+                "zodra je je eigen creaties ziet."
+            )
             while time.monotonic() < deadline:
-                if page.is_closed():
-                    break
-                cur_url = page.url or ""
                 try:
-                    txt = page.inner_text("body")
+                    live_pages = [p for p in ctx.pages if not p.is_closed()]
                 except Exception:
-                    txt = ""
-                on_target = any(h in cur_url.lower() for h in ("klingai.com", "labs.google"))
-                if on_target and not _page_needs_user_auth(cur_url, txt):
-                    # Confirm sign-in state via non-login URL + visible content
-                    if platform == "google_flow" and ("/fx/tools/flow" in cur_url.lower()) and "sign in" not in txt[:500].lower():
-                        connected = True
-                        break
-                    if platform == "kling" and ("klingai.com" in cur_url.lower()) and "sign in" not in txt[:500].lower() and "log in" not in txt[:500].lower():
-                        connected = True
-                        break
-                time.sleep(1.0)
+                    break
+                if not live_pages:
+                    break
+                cur_page = live_pages[-1]
+                try:
+                    cur_url = cur_page.url or ""
+                    if cur_url and not cur_url.startswith("about:"):
+                        last_url = cur_url
+                        low_u = cur_url.lower()
+                        if any(h in low_u for h in ("klingai.com", "labs.google")):
+                            saw_target_domain = True
+                except Exception:
+                    cur_url = ""
+
+                try:
+                    body_txt = cur_page.inner_text("body")
+                    if body_txt:
+                        last_txt = body_txt[:2000]
+                except Exception:
+                    pass
+
+                try:
+                    cookies = ctx.cookies()
+                    domain_cookies = [
+                        c for c in cookies
+                        if any(
+                            dom in str(c.get("domain") or "").lower()
+                            for dom in (
+                                ("klingai.com", "kwai", "kuaishou")
+                                if platform == "kling"
+                                else ("labs.google", "google.com")
+                            )
+                        )
+                    ]
+                    if len(domain_cookies) >= 2:
+                        has_auth_cookie = True
+                except Exception:
+                    pass
+
+                try:
+                    cur_page.evaluate(
+                        """(msg) => {
+                            if (!document.body || document.getElementById('__vault_sync_hint')) return;
+                            const bar = document.createElement('div');
+                            bar.id = '__vault_sync_hint';
+                            bar.textContent = msg;
+                            bar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#09090b;color:#22d3ee;border:1.5px solid #22d3ee;border-radius:8px;padding:8px 14px;font:600 13px/1.3 -apple-system,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.55);pointer-events:none;';
+                            document.body.appendChild(bar);
+                        }""",
+                        banner_msg,
+                    )
+                except Exception:
+                    pass
+
+                time.sleep(0.8)
         finally:
             try:
                 ctx.close()
             except Exception:
                 pass
 
-    state = load_sync_state(vault_dir=vault_dir)
+    has_prof = (prof / "Default").exists()
+    ended_on_login = _page_needs_user_auth(last_url, last_txt)
+    if saw_target_domain and (has_auth_cookie or (has_prof and not ended_on_login)):
+        connected = True
+
+    state = load_sync_state(vault_dir=v_dir)
     plats = state.setdefault("platforms", {})
+    prev = plats.get(platform) or {}
     plats[platform] = {
         "connected": connected,
-        "connected_at": _utc_now() if connected else (plats.get(platform) or {}).get("connected_at", ""),
-        "last_sync_at": (plats.get(platform) or {}).get("last_sync_at", ""),
+        "needs_login": (not connected),
+        "connected_at": _utc_now() if connected else prev.get("connected_at", ""),
+        "last_sync_at": prev.get("last_sync_at", ""),
     }
-    save_sync_state(state, vault_dir=vault_dir)
-    return {"platform": platform, "connected": connected, "profile_dir": str(prof)}
+    save_sync_state(state, vault_dir=v_dir)
+    return {
+        "platform": platform,
+        "connected": connected,
+        "profile_dir": str(prof),
+        "saw_target_domain": saw_target_domain,
+        "error": "" if connected else f"Login voor {cfg['label']} niet afgerond of venster gesloten vóór inloggen.",
+    }
 
 
-def sync_platform(
+def connect_platform_interactive(
+    platform: str,
+    timeout_sec: int = 240,
+    vault_dir: Path | None = None,
+    use_subprocess: bool = True,
+) -> dict[str, Any]:
+    """Open a visible persistent Chromium profile once so the user signs into Kling or Flow cleanly."""
+    if platform not in PLATFORM_CONFIGS:
+        return {"platform": platform, "connected": False, "error": f"Onbekend platform: {platform}"}
+
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    if not use_subprocess:
+        return _connect_platform_in_process(platform, timeout_sec=timeout_sec, vault_dir=v_dir)
+
+    py_exe = _find_playwright_python(vault_dir=v_dir)
+    if not py_exe:
+        return {
+            "platform": platform,
+            "connected": False,
+            "error": (
+                f"Playwright niet gevonden in .venv of {sys.executable}. "
+                "Draai ./install_to_mac_vault.sh --reinstall-pip"
+            ),
+        }
+
+    cmd = [
+        py_exe,
+        str(Path(__file__).resolve()),
+        "--login",
+        platform,
+        "--vault-dir",
+        str(v_dir),
+        "--timeout",
+        str(max(30, int(timeout_sec))),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(60, int(timeout_sec) + 30),
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "platform": platform,
+            "connected": False,
+            "error": "Inlogvenster is verlopen (timeout) — probeer opnieuw en sluit het browservenster zodra je bent ingelogd.",
+        }
+    except Exception as exc:
+        return {"platform": platform, "connected": False, "error": f"Kon login-browser niet starten: {exc}"}
+
+    parsed = _parse_subprocess_json_output(proc.stdout, proc.stderr)
+    if parsed is not None:
+        return parsed
+    err_tail = (proc.stderr or proc.stdout or "").strip()[-350:]
+    return {
+        "platform": platform,
+        "connected": False,
+        "error": f"Login-proces gaf geen geldige status terug: {err_tail or 'onbekende fout'}",
+    }
+
+
+def _sync_platform_in_process(
     conn: Any,
     platform: str,
     vault_dir: Path | None = None,
     headless: bool = True,
     max_scrolls: int = 8,
 ) -> dict[str, Any]:
-    """Scan all remote Kling or Google Flow creations + prompts against the Vault without duplicates."""
+    """Scan all remote Kling or Google Flow creations + prompts inside the Playwright process."""
     if platform not in PLATFORM_CONFIGS:
-        return {"platform": platform, "status": "error", "imported": 0, "duplicates": 0, "prompts_enriched": 0, "errors": [f"Onbekend platform: {platform}"]}
+        return {
+            "platform": platform,
+            "status": "error",
+            "imported": 0,
+            "duplicates": 0,
+            "prompts_enriched": 0,
+            "found_remote": 0,
+            "errors": [f"Onbekend platform: {platform}"],
+        }
 
     v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
     if not HAS_PLAYWRIGHT:
@@ -575,7 +836,10 @@ def sync_platform(
             "imported": 0,
             "duplicates": 0,
             "prompts_enriched": 0,
-            "errors": ["Playwright ontbreekt in .venv — draai ./install_to_mac_vault.sh --reinstall-pip"],
+            "found_remote": 0,
+            "errors": [
+                f"Playwright ontbreekt in {sys.executable} — draai ./install_to_mac_vault.sh --reinstall-pip"
+            ],
         }
 
     prof = _profile_dir(platform, vault_dir=v_dir)
@@ -593,6 +857,7 @@ def sync_platform(
 
     cfg = PLATFORM_CONFIGS[platform]
     captured_payloads: list[Any] = []
+    captured_resp_count = 0
     dom_cards: list[dict[str, Any]] = []
     needs_login = False
 
@@ -606,22 +871,36 @@ def sync_platform(
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
             def _on_response(resp: Any) -> None:
+                nonlocal captured_resp_count
                 try:
+                    if int(resp.status or 0) >= 400:
+                        return
                     ctype = (resp.headers.get("content-type") or "").lower()
-                    if "json" not in ctype:
+                    if any(b in ctype for b in ("image/", "video/", "audio/", "font/", "css")):
                         return
-                    if not any(h in resp.url.lower() for h in cfg["host_hints"]):
+                    if not any(t in ctype for t in ("json", "javascript", "text/plain")):
                         return
-                    data = resp.json()
-                    captured_payloads.append(data)
+                    url_low = (resp.url or "").lower()
+                    if not any(h in url_low for h in cfg["host_hints"]):
+                        return
+                    raw_txt = resp.text()
+                    if not raw_txt or len(raw_txt) > 8_000_000:
+                        return
+                    parsed_list = _parse_json_response_text(raw_txt)
+                    if parsed_list:
+                        captured_resp_count += 1
+                        captured_payloads.extend(parsed_list)
                 except Exception:
                     return
 
             page.on("response", _on_response)
 
             for target_url in cfg["assets_urls"]:
-                page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_timeout(1800)
+                try:
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=35000)
+                except Exception:
+                    continue
+                page.wait_for_timeout(2200)
                 cur_url = page.url or ""
                 try:
                     body_txt = page.inner_text("body")
@@ -631,8 +910,22 @@ def sync_platform(
                     needs_login = True
                     break
 
+                # Best-effort tab switching on Kling my-assets to reveal Elements/Videos/Images feeds
+                if platform == "kling":
+                    for tab_label in ("Elements", "Videos", "Images"):
+                        try:
+                            loc = page.get_by_text(tab_label, exact=False).first
+                            if loc and loc.is_visible(timeout=500):
+                                loc.click(timeout=1200)
+                                page.wait_for_timeout(900)
+                        except Exception:
+                            pass
+
                 for _ in range(max(1, int(max_scrolls))):
-                    page.mouse.wheel(0, 1400)
+                    try:
+                        page.mouse.wheel(0, 1400)
+                    except Exception:
+                        pass
                     page.wait_for_timeout(700)
 
                 try:
@@ -674,7 +967,9 @@ def sync_platform(
                     "duplicates": 0,
                     "prompts_enriched": 0,
                     "found_remote": 0,
-                    "errors": [f"{cfg['label']} vraagt om een verse login (klik Koppel {cfg['label']})."],
+                    "captured_responses": captured_resp_count,
+                    "dom_cards": len(dom_cards),
+                    "errors": [f"{cfg['label']} vraagt om een verse login (klik ↻ {cfg['label']})."],
                 }
 
             if platform == "kling":
@@ -715,7 +1010,132 @@ def sync_platform(
     rec["platform"] = platform
     rec["status"] = "ok"
     rec["needs_login"] = False
+    rec["captured_responses"] = captured_resp_count
+    rec["dom_cards"] = len(dom_cards)
+    if rec["found_remote"] == 0:
+        rec["status_note"] = (
+            f"Geen remote creaties opgepikt bij {cfg['label']} "
+            f"(responses={captured_resp_count}, DOM={len(dom_cards)} — controleer login via ↻ {cfg['label']})."
+        )
+    else:
+        rec["status_note"] = ""
     return rec
+
+
+def sync_platform(
+    conn: Any,
+    platform: str,
+    vault_dir: Path | None = None,
+    headless: bool = True,
+    max_scrolls: int = 8,
+    use_subprocess: bool = True,
+) -> dict[str, Any]:
+    """Scan all remote Kling or Google Flow creations + prompts against the Vault without duplicates."""
+    if platform not in PLATFORM_CONFIGS:
+        return {
+            "platform": platform,
+            "status": "error",
+            "imported": 0,
+            "duplicates": 0,
+            "prompts_enriched": 0,
+            "found_remote": 0,
+            "errors": [f"Onbekend platform: {platform}"],
+        }
+
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    if not is_platform_connected(platform, vault_dir=v_dir):
+        return {
+            "platform": platform,
+            "status": "needs_login",
+            "needs_login": True,
+            "imported": 0,
+            "duplicates": 0,
+            "prompts_enriched": 0,
+            "found_remote": 0,
+            "errors": [],
+        }
+
+    if not use_subprocess:
+        return _sync_platform_in_process(
+            conn,
+            platform,
+            vault_dir=v_dir,
+            headless=headless,
+            max_scrolls=max_scrolls,
+        )
+
+    py_exe = _find_playwright_python(vault_dir=v_dir)
+    if not py_exe:
+        return {
+            "platform": platform,
+            "status": "missing_playwright",
+            "needs_login": False,
+            "imported": 0,
+            "duplicates": 0,
+            "prompts_enriched": 0,
+            "found_remote": 0,
+            "errors": [
+                f"Playwright ontbreekt in .venv en {sys.executable} — draai ./install_to_mac_vault.sh --reinstall-pip"
+            ],
+        }
+
+    cmd = [
+        py_exe,
+        str(Path(__file__).resolve()),
+        "--sync-platform",
+        platform,
+        "--vault-dir",
+        str(v_dir),
+        "--max-scrolls",
+        str(max(1, int(max_scrolls))),
+    ]
+    if not headless:
+        cmd.append("--headed")
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "platform": platform,
+            "status": "error",
+            "needs_login": False,
+            "imported": 0,
+            "duplicates": 0,
+            "prompts_enriched": 0,
+            "found_remote": 0,
+            "errors": [f"Timeout tijdens syncen van {PLATFORM_CONFIGS[platform]['label']}."],
+        }
+    except Exception as exc:
+        return {
+            "platform": platform,
+            "status": "error",
+            "needs_login": False,
+            "imported": 0,
+            "duplicates": 0,
+            "prompts_enriched": 0,
+            "found_remote": 0,
+            "errors": [f"Kon cloud-sync subprocess niet starten: {exc}"],
+        }
+
+    parsed = _parse_subprocess_json_output(proc.stdout, proc.stderr)
+    if parsed is not None:
+        return parsed
+    err_tail = (proc.stderr or proc.stdout or "").strip()[-350:]
+    return {
+        "platform": platform,
+        "status": "error",
+        "needs_login": False,
+        "imported": 0,
+        "duplicates": 0,
+        "prompts_enriched": 0,
+        "found_remote": 0,
+        "errors": [f"Cloud-sync fout ({platform}): {err_tail or 'geen uitvoer'}"],
+    }
 
 
 def sync_all_sources(
@@ -730,9 +1150,11 @@ def sync_all_sources(
         "local_ingested": 0,
         "local_discovered": 0,
         "cloud_imported": 0,
+        "found_remote": 0,
         "duplicates": 0,
         "prompts_enriched": 0,
         "needs_login": [],
+        "status_notes": [],
         "platforms": {},
         "errors": [],
     }
@@ -748,13 +1170,16 @@ def sync_all_sources(
     for plat in sources:
         if not is_platform_connected(plat, vault_dir=v_dir):
             summary["needs_login"].append(plat)
-            summary["platforms"][plat] = {"status": "needs_login", "imported": 0, "duplicates": 0}
+            summary["platforms"][plat] = {"status": "needs_login", "needs_login": True, "imported": 0, "duplicates": 0, "found_remote": 0}
             continue
         res = sync_platform(conn, plat, vault_dir=v_dir, headless=True)
         summary["platforms"][plat] = res
         summary["cloud_imported"] += int(res.get("imported", 0))
+        summary["found_remote"] += int(res.get("found_remote", 0))
         summary["duplicates"] += int(res.get("duplicates", 0))
         summary["prompts_enriched"] += int(res.get("prompts_enriched", 0))
+        if res.get("status_note"):
+            summary["status_notes"].append(str(res["status_note"]))
         if res.get("needs_login"):
             summary["needs_login"].append(plat)
         summary["errors"].extend(res.get("errors") or [])
@@ -763,17 +1188,46 @@ def sync_all_sources(
 
 
 def main(argv: list[str] | None = None) -> int:
+    import importlib
+    import os
+
     parser = argparse.ArgumentParser(description="Zero-config Kling & Google Flow Vault Sync")
     parser.add_argument("--login", choices=("kling", "google_flow"), help="1x interactief inloggen in lokaal profiel")
+    parser.add_argument("--sync-platform", choices=("kling", "google_flow"), help="Sync één cloud-platform")
     parser.add_argument("--sync", action="store_true", help="Sync standaard paden + gekoppelde cloud-bronnen")
     parser.add_argument("--auto-on-start", action="store_true", help="Alleen syncen als auto_sync_on_startup aan staat")
+    parser.add_argument("--vault-dir", default=None, help="Standaard of aangepast Vault-pad")
+    parser.add_argument("--timeout", type=int, default=240, help="Login timeout in seconden")
+    parser.add_argument("--max-scrolls", type=int, default=8, help="Max scroll-stappen per pagina")
+    parser.add_argument("--headed", action="store_true", help="Toon browservenster tijdens sync")
     args = parser.parse_args(argv)
+
+    v_dir: Path | None = None
+    if args.vault_dir:
+        v_dir = Path(args.vault_dir).expanduser().resolve()
+        os.environ["AI_VAULT_DIR"] = str(v_dir)
+        importlib.reload(config)
 
     config.ensure_dirs()
     if args.login:
-        res = connect_platform_interactive(args.login)
-        print(json.dumps(res, ensure_ascii=False))
+        res = _connect_platform_in_process(args.login, timeout_sec=args.timeout, vault_dir=v_dir)
+        print(_JSON_SENTINEL + json.dumps(res, ensure_ascii=False))
         return 0 if res.get("connected") else 1
+
+    if args.sync_platform:
+        conn = db.get_conn()
+        try:
+            res = _sync_platform_in_process(
+                conn,
+                args.sync_platform,
+                vault_dir=v_dir,
+                headless=(not args.headed),
+                max_scrolls=args.max_scrolls,
+            )
+            print(_JSON_SENTINEL + json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("status") in ("ok", "needs_login") else 1
+        finally:
+            conn.close()
 
     if args.auto_on_start:
         saved = db.load_studio_settings()
@@ -784,7 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
 
     conn = db.get_conn()
     try:
-        res = sync_all_sources(conn, include_local_scan=True)
+        res = sync_all_sources(conn, vault_dir=v_dir, include_local_scan=True)
         print(json.dumps(res, ensure_ascii=False))
     finally:
         conn.close()

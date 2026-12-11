@@ -83,11 +83,11 @@ inject_theme(st)
 config.ensure_dirs()
 
 STUDIO_PAGES: list[tuple[str, str]] = [
-    ("vault", "🎞️ Alle Media (Vault)"),
-    ("scene_studio", "🎭 Scène-Studio & Sorter"),
-    ("music", "🎵 Muziek & Dynamiek"),
-    ("director", "🌀 Alchemist Regisseur"),
-    ("export", "🎬 DaVinci & YouTube 4K"),
+    ("vault", "🎞️ Media Vault"),
+    ("scene_studio", "🎭 Scène-Studio"),
+    ("music", "🎵 Muziek"),
+    ("director", "🌀 Regisseur"),
+    ("export", "🎬 Export"),
 ]
 VALID_PAGE_KEYS = {k for k, _ in STUDIO_PAGES}
 
@@ -181,6 +181,7 @@ def _init_session_state(conn=None) -> None:
         "auto_sync_on_startup": False,
         "_auto_sync_done": False,
         "_scan_feedback": None,
+        "_cloud_sync_feedback": None,
         "tile_size_v2_default": True,
         "_last_drag_event_id": "",
         "_last_preview_console_event_id": "",
@@ -447,8 +448,35 @@ def _render_scan_feedback_banner(key_prefix: str = "sb") -> None:
         st.rerun()
 
 
-def _render_ingest_btn() -> None:
-    if st.button("📥 Ingest Downloads & 00_inbox", use_container_width=True, help="Verwerk nieuwe AI-video's/stills uit Downloads + 00_inbox en werk catalog.db direct bij."):
+def _render_cloud_sync_feedback(key_prefix: str = "cs") -> None:
+    fb = st.session_state.get("_cloud_sync_feedback")
+    if not isinstance(fb, dict) or not fb.get("message"):
+        return
+    level = fb.get("level", "info")
+    msg = str(fb["message"])
+    if level == "warning":
+        st.warning(msg)
+    elif level == "error":
+        st.error(msg)
+    elif level == "success":
+        st.success(msg)
+    else:
+        st.info(msg)
+    details = fb.get("details") or []
+    for line in details[:8]:
+        st.caption(f"• {line}")
+    if st.button("Sluit sync-melding", key=f"{key_prefix}_clear_cs_fb", use_container_width=True):
+        st.session_state["_cloud_sync_feedback"] = None
+        st.rerun()
+
+
+def _render_ingest_btn(key_prefix: str = "sb") -> None:
+    if st.button(
+        "📥 Ingest Downloads & 00_inbox",
+        key=f"{key_prefix}_ingest_btn",
+        use_container_width=True,
+        help="Verwerk nieuwe AI-video's/stills uit Downloads + 00_inbox en werk catalog.db direct bij.",
+    ):
         with st.spinner("Downloads & 00_inbox verwerken..."):
             res = run_ingest(notify_mac=False)
         errs = list(res.get("errors") or [])
@@ -465,17 +493,13 @@ def _render_ingest_btn() -> None:
 
 
 def _render_scanner_controls(conn, all_assets: list[dict[str, Any]], key_prefix: str = "sb") -> None:
-    reanalyze_all = st.checkbox(
-        "Her-analyseer ook al gescande clips",
-        value=False,
-        key=f"{key_prefix}_reanalyze_all",
-        help="Standaard zoekt Scan Clips nieuwe bestanden en analyseert alleen nog ongescande clips.",
-    )
+    _ = all_assets
+    reanalyze_all = bool(st.session_state.get(f"{key_prefix}_reanalyze_all", False))
     if st.button(
         "✨ Scan Clips (Nieuwe files + Motion & Kleur)",
         key=f"{key_prefix}_scan_btn",
         use_container_width=True,
-        help="Zoek nieuwe clips in de standaardpaden (Downloads, 00_inbox & Vault) en analyseer beweging, kleur en beste in-points.",
+        help="Zoek nieuwe clips in Downloads, 00_inbox & Vault en analyseer beweging, kleur en in-points.",
     ):
         with st.spinner("Nieuwe files & Vault-mappen scannen..."):
             scan_res = run_full_scan(
@@ -510,7 +534,7 @@ def _render_scanner_controls(conn, all_assets: list[dict[str, Any]], key_prefix:
         msg = (
             f"Scan klaar: {total_new} nieuw ({scan_res.get('ingested', 0)} ingest, "
             f"{scan_res.get('discovered', 0)} vault, {scan_res.get('mcp_imported', 0)} MCP), "
-            f"{dups} duplicaten overgeslagen, {done}/{len(targets)} geanalyseerd"
+            f"{dups} duplicaten, {done}/{len(targets)} geanalyseerd"
         )
         if enriched:
             msg += f", {enriched} prompts verrijkt"
@@ -524,15 +548,16 @@ def _render_scanner_controls(conn, all_assets: list[dict[str, Any]], key_prefix:
 
     _render_scan_feedback_banner(key_prefix=key_prefix)
 
-    with st.expander("ℹ️ Wat doet de Motion & Kleur Scanner?", expanded=False):
-        st.markdown(
-            """
-De **Motion & Kleur Scanner** ontdekt nieuwe media-bestanden (standaardpaden uit `config.py`), voorkomt duplicaten (SHA-256 + bron-ID) en berekent:
-- **⚡ Bewegingsenergie (`Auto E`, 1–10):** meet hoeveel beeldverandering/actie er tussen frames zit — hiermee zet *Alchemist* drukke clips op drops en rustige clips op intro's.
-- **🎯 Beste In-Point (`best_in_sec`):** slaat eventuele haperende AI-startframes over en kiest automatisch het mooiste beginmoment.
-- **🎨 Dominante Kleur & Helderheid:** berekent de hoofdkleur (`#hex`) en lichtsterkte zodat scènes vloeiend of contrastrijk aansluiten.
-- **🖼️ Foto-stills:** analyseert randscherpte en kleurtint als basisscore voor subtiele beweging.
-"""
+    with st.expander("⚙️ Scan & Ingest opties", expanded=False):
+        st.checkbox(
+            "Her-analyseer ook al gescande clips",
+            value=False,
+            key=f"{key_prefix}_reanalyze_all",
+        )
+        _render_ingest_btn(key_prefix=key_prefix)
+        st.caption(
+            "Scant automatisch Downloads, 00_inbox en je Vault-mappen op nieuwe bestanden, "
+            "voorkomt duplicaten en berekent beweging (Auto E), beste in-point en kleur."
         )
 
 
@@ -542,10 +567,12 @@ def _render_cloud_sync_panel(conn, key_prefix: str = "sb") -> None:
     sync_state = cloud_sync.load_sync_state()
     plats = sync_state.get("platforms") or {}
 
-    with st.expander("☁️ Auto-Sync (Kling & Google Flow)", expanded=False):
-        st.caption(
-            f"Kling: {'🟢 Verbonden' if kling_ok else '⚪ 1x koppelen'}  •  "
-            f"Flow: {'🟢 Verbonden' if flow_ok else '⚪ 1x koppelen'}"
+    with st.container(border=True):
+        k_dot = "<span class='sync-dot-on'>● Kling</span>" if kling_ok else "<span class='sync-dot-off'>○ Kling</span>"
+        f_dot = "<span class='sync-dot-on'>● Flow</span>" if flow_ok else "<span class='sync-dot-off'>○ Flow</span>"
+        st.markdown(
+            f"<div class='sync-status-row'><span>☁️ Cloud Sync</span><span>{k_dot} &nbsp; {f_dot}</span></div>",
+            unsafe_allow_html=True,
         )
 
         if st.button(
@@ -553,7 +580,7 @@ def _render_cloud_sync_panel(conn, key_prefix: str = "sb") -> None:
             key=f"{key_prefix}_cloud_sync_btn",
             type="primary",
             use_container_width=True,
-            help="Vergelijkt automatisch alle creaties + prompts uit Kling & Google Flow met je Vault en haalt alleen ontbrekende bestanden binnen.",
+            help="Vergelijkt alle creaties + prompts uit Kling & Google Flow met catalog.db en haalt alleen ontbrekende bestanden binnen.",
         ):
             with st.spinner("Kling, Google Flow & Vault vergelijken (zonder duplicaten)..."):
                 res = cloud_sync.sync_all_sources(conn, include_local_scan=True)
@@ -568,18 +595,41 @@ def _render_cloud_sync_panel(conn, key_prefix: str = "sb") -> None:
                 db.sync_json_and_sidecar(conn)
 
             total_added = int(res.get("cloud_imported", 0)) + int(res.get("local_ingested", 0)) + int(res.get("local_discovered", 0))
+            details: list[str] = []
+            for p_key, p_lbl in (("kling", "Kling"), ("google_flow", "Google Flow")):
+                p_res = (res.get("platforms") or {}).get(p_key) or {}
+                st_code = p_res.get("status", "")
+                if st_code == "needs_login":
+                    details.append(f"{p_lbl}: niet verbonden — klik op 🔐 Koppel {p_lbl}")
+                elif st_code == "missing_playwright":
+                    details.append(f"{p_lbl}: Playwright ontbreekt in .venv")
+                elif st_code == "ok":
+                    details.append(
+                        f"{p_lbl}: {p_res.get('found_remote', 0)} gevonden • "
+                        f"{p_res.get('imported', 0)} nieuw • {p_res.get('duplicates', 0)} al in Vault • "
+                        f"{p_res.get('prompts_enriched', 0)} prompts verrijkt"
+                    )
+                elif p_res.get("errors"):
+                    details.append(f"{p_lbl}: {'; '.join(str(x) for x in p_res['errors'][:2])}")
+            for note in (res.get("status_notes") or []):
+                details.append(str(note))
+            for err in (res.get("errors") or [])[:4]:
+                if err not in details:
+                    details.append(str(err))
+
+            needs_login = res.get("needs_login") or []
             msg = (
                 f"Sync klaar: {total_added} nieuw ({res.get('cloud_imported', 0)} cloud, "
                 f"{res.get('local_ingested', 0) + res.get('local_discovered', 0)} lokaal), "
-                f"{res.get('duplicates', 0)} al aanwezig, {res.get('prompts_enriched', 0)} prompts verrijkt."
+                f"{res.get('duplicates', 0)} al in Vault, {res.get('prompts_enriched', 0)} prompts verrijkt."
             )
-            needs_login = res.get("needs_login") or []
             if needs_login:
-                msg += f" (Koppel nog 1x: {', '.join(needs_login)})"
-            st.session_state["_scan_feedback"] = {
-                "level": "warning" if (res.get("errors") or needs_login) else "success",
+                msg += f" • Koppel 1x: {', '.join(needs_login)}"
+            has_issues = bool(res.get("errors") or needs_login)
+            st.session_state["_cloud_sync_feedback"] = {
+                "level": "warning" if has_issues else ("success" if total_added > 0 or res.get("prompts_enriched", 0) > 0 else "info"),
                 "message": msg,
-                "errors": list(res.get("errors") or []),
+                "details": details,
             }
             st.rerun()
 
@@ -587,37 +637,56 @@ def _render_cloud_sync_panel(conn, key_prefix: str = "sb") -> None:
         k_lbl = "↻ Kling" if kling_ok else "🔐 Koppel Kling"
         f_lbl = "↻ Flow" if flow_ok else "🔐 Koppel Flow"
         if c_k.button(k_lbl, key=f"{key_prefix}_conn_kling", use_container_width=True):
-            with st.spinner("Kling login-venster geopend — rond login af in de browser..."):
+            with st.spinner("Kling browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
                 cres = cloud_sync.connect_platform_interactive("kling")
             if cres.get("connected"):
-                st.toast("🟢 Kling verbonden! Klik op 'Sync Kling & Flow → Vault'.")
-            elif cres.get("error"):
-                st.warning(cres["error"])
+                st.session_state["_cloud_sync_feedback"] = {
+                    "level": "success",
+                    "message": "Kling AI verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
+                    "details": [],
+                }
+            else:
+                st.session_state["_cloud_sync_feedback"] = {
+                    "level": "warning",
+                    "message": str(cres.get("error") or "Kling login niet afgerond."),
+                    "details": [],
+                }
             st.rerun()
+
         if c_f.button(f_lbl, key=f"{key_prefix}_conn_flow", use_container_width=True):
-            with st.spinner("Google Flow login-venster geopend — rond login af in de browser..."):
+            with st.spinner("Google Flow browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
                 fres = cloud_sync.connect_platform_interactive("google_flow")
             if fres.get("connected"):
-                st.toast("🟢 Google Flow verbonden! Klik op 'Sync Kling & Flow → Vault'.")
-            elif fres.get("error"):
-                st.warning(fres["error"])
+                st.session_state["_cloud_sync_feedback"] = {
+                    "level": "success",
+                    "message": "Google Flow verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
+                    "details": [],
+                }
+            else:
+                st.session_state["_cloud_sync_feedback"] = {
+                    "level": "warning",
+                    "message": str(fres.get("error") or "Google Flow login niet afgerond."),
+                    "details": [],
+                }
             st.rerun()
 
-        cur_auto = bool(st.session_state.get("auto_sync_on_startup", False))
-        new_auto = st.checkbox(
-            "⚡ Auto-sync bij opstarten",
-            value=cur_auto,
-            key=f"{key_prefix}_auto_sync_chk",
-            help="Synchroniseert automatisch op de achtergrond bij openen van de studio.",
-        )
-        if new_auto != cur_auto:
-            st.session_state["auto_sync_on_startup"] = new_auto
-            _persist_now(conn)
-            st.rerun()
+        _render_cloud_sync_feedback(key_prefix=key_prefix)
 
-        last_k = ((plats.get("kling") or {}).get("last_sync_at") or "")[:16].replace("T", " ")
-        last_f = ((plats.get("google_flow") or {}).get("last_sync_at") or "")[:16].replace("T", " ")
-        if last_k or last_f:
+        with st.expander("⚙️ Sync-opties", expanded=False):
+            cur_auto = bool(st.session_state.get("auto_sync_on_startup", False))
+            new_auto = st.checkbox(
+                "⚡ Auto-sync bij opstarten",
+                value=cur_auto,
+                key=f"{key_prefix}_auto_sync_chk",
+                help="Synchroniseert automatisch op de achtergrond bij openen van de studio.",
+            )
+            if new_auto != cur_auto:
+                st.session_state["auto_sync_on_startup"] = new_auto
+                _persist_now(conn)
+                st.rerun()
+
+            last_k = ((plats.get("kling") or {}).get("last_sync_at") or "")[:16].replace("T", " ")
+            last_f = ((plats.get("google_flow") or {}).get("last_sync_at") or "")[:16].replace("T", " ")
             st.caption(f"Laatste sync — Kling: {last_k or '—'} • Flow: {last_f or '—'}")
 
 
@@ -628,7 +697,6 @@ def _render_sidebar(
     scenes: list[dict[str, Any]],
     tracks: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], str, int]:
-    page_label = dict(STUDIO_PAGES).get(active_page, active_page)
     sort_option = st.session_state.get("sort_option", db.SORT_OPTIONS[0])
     if sort_option not in db.SORT_OPTIONS:
         sort_option = db.SORT_OPTIONS[0]
@@ -636,65 +704,55 @@ def _render_sidebar(
     filtered = db.sort_assets(all_assets, sort_option)
 
     with st.sidebar:
-        st.markdown(
-            "<div style='padding:8px 0 6px 0;'>"
-            "<span style='font-size:1.38rem;font-weight:700;background:linear-gradient(90deg,#f5d0fe,#67e8f9);"
-            "-webkit-background-clip:text;-webkit-text-fill-color:transparent;'>🌀 AI Video Vault</span><br>"
-            "<span style='font-size:0.80rem;color:#d4cef2;'>Alchemist Montage & Storyboard Studio</span>"
-            "</div>",
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f"<span class='pill-badge'>Actief tabblad: {page_label}</span>",
-            unsafe_allow_html=True,
-        )
-
         n_vids = sum(1 for a in all_assets if a.get("media_type") == "video")
         n_imgs = sum(1 for a in all_assets if a.get("media_type") == "image")
         n_ana = sum(1 for a in all_assets if a.get("analyzed_at"))
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Video's", n_vids)
-        c2.metric("Stills", n_imgs)
-        c3.metric("Gescand", f"{n_ana}/{len(all_assets)}")
+        st.markdown(
+            "<div class='studio-brand'>"
+            "<div class='studio-brand-title'>AI Video Vault</div>"
+            "<div class='studio-brand-sub'>HyperFrames Montage Studio</div>"
+            "</div>"
+            f"<div class='sidebar-stat-strip'><span>🎬 {n_vids}</span><span>·</span>"
+            f"<span>📷 {n_imgs}</span><span>·</span><span>✓ {n_ana}/{len(all_assets)}</span></div>",
+            unsafe_allow_html=True,
+        )
 
         dirty = _has_unsaved_settings()
         saved_at = st.session_state.get("last_saved_at") or ""
         if dirty:
-            st.markdown(
-                "<span class='pill-badge' style='background:rgba(245,158,11,0.22);border-color:#f59e0b;color:#fef3c7;'>"
-                "● Niet-opgeslagen wijzigingen</span>",
-                unsafe_allow_html=True,
-            )
-        else:
-            lbl_time = f" ({saved_at})" if saved_at else ""
-            st.markdown(
-                f"<span class='pill-badge pill-cyan'>✅ Instellingen opgeslagen{lbl_time}</span>",
-                unsafe_allow_html=True,
-            )
-
-        if st.button("💾 Instellingen Opslaan", key="sidebar_save_settings_btn", type="primary" if dirty else "secondary", use_container_width=True):
-            stamp = _persist_now(conn)
-            st.success(f"Instellingen bewaard om {stamp}!")
-
-        st.divider()
+            if st.button("💾 Wijzigingen Opslaan", key="sidebar_save_settings_btn", type="primary", use_container_width=True):
+                stamp = _persist_now(conn)
+                st.success(f"Instellingen bewaard om {stamp}!")
+                st.rerun()
+        elif saved_at:
+            st.caption(f"✓ Instellingen bewaard ({saved_at})")
 
         if active_page == "vault":
-            with st.container(border=True):
-                st.markdown(render_category_header("sort", "🔀", "Sorteermachine & Filters", "Alleen actief op Alle Media (Vault)"), unsafe_allow_html=True)
-                sort_option = st.selectbox("Sorteer op", db.SORT_OPTIONS, index=db.SORT_OPTIONS.index(sort_option))
-                st.session_state["sort_option"] = sort_option
+            _render_cloud_sync_panel(conn, key_prefix="vault_mcp")
+            _render_scanner_controls(conn, all_assets, key_prefix="vault_sb")
 
+            with st.container(border=True):
+                search_query = st.text_input("🔍 Zoek clip, prompt of @tag", "", key="vault_search_q")
                 scene_filter_opts = ["Alle", "Niet ingedeeld"] + [s["name"] for s in scenes]
-                scene_filter = st.selectbox("Scène / Hoofdstuk", scene_filter_opts)
-                media_filter = st.selectbox("Mediatype", ["Alles", "video", "image"])
-                min_rating = st.slider("Minimale sterren", 1, 5, 1)
-                shot_filter = st.selectbox(
-                    "Shot-type",
-                    ["Alle", "establishing", "wide", "medium", "close_up", "extreme_close_up", "insert", "pov", "over_shoulder", "unknown"],
-                )
-                only_incomplete = st.checkbox("Alleen zonder volledige beschrijving", value=False)
-                only_storyboarded = st.checkbox("Alleen ingedeelde clips (< 999)", value=False)
-                search_query = st.text_input("Zoek op tekst, @tag, scène of sfeer", "")
+                scene_filter = st.selectbox("Scène", scene_filter_opts, key="vault_scene_flt")
+                media_filter = st.selectbox("Mediatype", ["Alles", "video", "image"], key="vault_media_flt")
+
+                with st.expander("🎛️ Meer filters & weergave", expanded=False):
+                    sort_option = st.selectbox("Sorteer op", db.SORT_OPTIONS, index=db.SORT_OPTIONS.index(sort_option), key="vault_sort_sel")
+                    st.session_state["sort_option"] = sort_option
+                    min_rating = st.slider("Minimale sterren", 1, 5, 1, key="vault_min_rating")
+                    shot_filter = st.selectbox(
+                        "Shot-type",
+                        ["Alle", "establishing", "wide", "medium", "close_up", "extreme_close_up", "insert", "pov", "over_shoulder", "unknown"],
+                        key="vault_shot_flt",
+                    )
+                    only_incomplete = st.checkbox("Alleen zonder volledige beschrijving", value=False, key="vault_only_inc")
+                    only_storyboarded = st.checkbox("Alleen ingedeelde clips (< 999)", value=False, key="vault_only_sb")
+                    col_choices = [2, 3, 4]
+                    if cols_per_row not in col_choices:
+                        cols_per_row = 3
+                    cols_per_row = st.radio("Kolommen", col_choices, index=col_choices.index(cols_per_row), horizontal=True, key="vault_cols_radio")
+                    st.session_state["cols_per_row"] = cols_per_row
 
                 filtered = db.filter_assets(
                     all_assets,
@@ -708,92 +766,78 @@ def _render_sidebar(
                 )
                 filtered = db.sort_assets(filtered, sort_option)
 
-            st.subheader("Beeldweergave & Media")
-            col_choices = [2, 3, 4]
-            if cols_per_row not in col_choices:
-                cols_per_row = 3
-            cols_per_row = st.radio("Kolommen naast elkaar", col_choices, index=col_choices.index(cols_per_row), horizontal=True)
-            st.session_state["cols_per_row"] = cols_per_row
-
-            _render_ingest_btn()
-            _render_scanner_controls(conn, all_assets, key_prefix="vault_sb")
-            _render_cloud_sync_panel(conn, key_prefix="vault_mcp")
-            if st.button("Exporteer selectie voor AI Agent", type="primary", use_container_width=True):
+            if st.button("Exporteer AI Agent Selectie", use_container_width=True):
                 db.export_agent_manifest(filtered, sort_option, scenes=scenes)
-                st.success(f"{len(filtered)} clips + {len(scenes)} scènes geëxporteerd naar _catalog/agent_selection.json")
+                st.success(f"{len(filtered)} clips geëxporteerd naar _catalog/agent_selection.json")
 
         elif active_page == "scene_studio":
-            with st.container(border=True):
-                st.markdown(render_category_header("sort", "🧩", "Scène-Studio Sorter", "Stelt het visuele sleep-bord in"), unsafe_allow_html=True)
-                tile_opts = ["compact", "normal", "large"]
-                cur_ts = st.session_state.get("board_tile_size", "large")
-                if cur_ts not in tile_opts:
-                    cur_ts = "large"
-                sel_ts = st.radio(
-                    "Tegelgrootte Visueel Bord",
-                    tile_opts,
-                    index=tile_opts.index(cur_ts),
-                    format_func=lambda k: {"compact": "Klein", "normal": "Normaal", "large": "Groot"}[k],
-                    horizontal=True,
+            bak_info = db.inspect_backup_scenes(conn)
+            if bak_info.get("has_recoverable"):
+                st.info(
+                    f"Backup gevonden: {bak_info['recoverable_scenes']} scènes / "
+                    f"{bak_info['recoverable_assignments']} clip-koppelingen herstelbaar."
                 )
-                st.session_state["board_tile_size"] = sel_ts
+                if st.button("♻️ Herstel scènes uit backup", key="sb_restore_scenes_btn", type="primary", use_container_width=True):
+                    r_res = db.restore_scenes_from_backups(conn)
+                    st.toast(
+                        f"Hersteld: {r_res['restored_scenes']} scènes, "
+                        f"{r_res['restored_assignments']} clip-koppelingen."
+                    )
+                    st.rerun()
+
+            _render_cloud_sync_panel(conn, key_prefix="sc_mcp")
+            _render_scanner_controls(conn, all_assets, key_prefix="sc_sb")
+
+            tile_opts = ["compact", "normal", "large"]
+            cur_ts = st.session_state.get("board_tile_size", "large")
+            if cur_ts not in tile_opts:
+                cur_ts = "large"
+            sel_ts = st.radio(
+                "Tegelgrootte",
+                tile_opts,
+                index=tile_opts.index(cur_ts),
+                format_func=lambda k: {"compact": "Klein", "normal": "Normaal", "large": "Groot"}[k],
+                horizontal=True,
+                key="sc_tile_size_radio",
+            )
+            st.session_state["board_tile_size"] = sel_ts
 
             if scenes:
-                st.caption("Huidige scène-volgorde (1, 2, 3...):")
-                act_cnts: dict[str, int] = {}
-                mut_cnts: dict[str, int] = {}
-                for a in all_assets:
-                    lbl = (a.get("scene_label") or "").strip()
-                    if a.get("preview_muted"):
-                        mut_cnts[lbl] = mut_cnts.get(lbl, 0) + 1
-                    else:
-                        act_cnts[lbl] = act_cnts.get(lbl, 0) + 1
-                for idx, sc in enumerate(scenes, start=1):
-                    a_c = act_cnts.get(sc["name"], 0)
-                    m_c = mut_cnts.get(sc["name"], 0)
-                    m_txt = f", {m_c} 🔇" if m_c else ""
-                    st.caption(f"**{idx}.** {sc['name']} ({a_c} actief{m_txt})")
-
-            st.divider()
-            _render_ingest_btn()
-            _render_scanner_controls(conn, all_assets, key_prefix="sc_sb")
-            _render_cloud_sync_panel(conn, key_prefix="sc_mcp")
+                with st.expander(f"Scènes ({len(scenes)})", expanded=False):
+                    act_cnts: dict[str, int] = {}
+                    for a in all_assets:
+                        lbl = (a.get("scene_label") or "").strip()
+                        if not a.get("preview_muted"):
+                            act_cnts[lbl] = act_cnts.get(lbl, 0) + 1
+                    for idx, sc in enumerate(scenes, start=1):
+                        st.caption(f"**{idx}.** {sc['name']} ({act_cnts.get(sc['name'], 0)})")
 
         elif active_page == "music":
-            with st.container(border=True):
-                st.markdown(render_category_header("music", "🎵", "Muziek & Scanner", "Actief op Muziek & Dynamiek"), unsafe_allow_html=True)
-                if tracks:
-                    active_id = st.session_state.get("active_track_id") or tracks[0]["track_id"]
-                    cur_trk = next((t for t in tracks if t["track_id"] == active_id), tracks[0])
-                    st.markdown(
-                        f"**{cur_trk['filename']}**  \n"
-                        f"{cur_trk['bpm']:.1f} BPM • {cur_trk['duration_sec']:.1f}s"
-                    )
-                else:
-                    st.caption("Nog geen muziektrack geselecteerd.")
+            if tracks:
+                active_id = st.session_state.get("active_track_id") or tracks[0]["track_id"]
+                cur_trk = next((t for t in tracks if t["track_id"] == active_id), tracks[0])
+                st.caption(f"🎵 **{cur_trk['filename']}**  \n{cur_trk['bpm']:.1f} BPM • {cur_trk['duration_sec']:.1f}s")
+            else:
+                st.caption("Nog geen muziektrack geselecteerd.")
             _render_scanner_controls(conn, all_assets, key_prefix="mus_sb")
 
         elif active_page == "director":
-            with st.container(border=True):
-                st.markdown(render_category_header("music", "🌀", "Regisseur Focus", "Actief op Alchemist Regisseur"), unsafe_allow_html=True)
-                pr_key = st.session_state.get("active_preset", "alchemist_auto")
-                st.markdown(f"**Preset:** {PRESETS.get(pr_key, PRESETS['alchemist_auto'])['label']}")
-                s_pct = int((st.session_state.get("settings_dict") or {}).get("stills_ratio_target", 0))
-                st.markdown(f"**Stills-Mix:** {'Alleen video clips (0%)' if s_pct <= 0 else f'{s_pct}% gemixt'}")
-                if tracks:
-                    active_id = st.session_state.get("active_track_id") or tracks[0]["track_id"]
-                    cur_trk = next((t for t in tracks if t["track_id"] == active_id), tracks[0])
-                    st.caption(f"🎵 Track: {cur_trk['filename']} ({cur_trk['bpm']:.1f} BPM)")
+            pr_key = st.session_state.get("active_preset", "alchemist_auto")
+            st.caption(f"**Preset:** {PRESETS.get(pr_key, PRESETS['alchemist_auto'])['label']}")
+            s_pct = int((st.session_state.get("settings_dict") or {}).get("stills_ratio_target", 0))
+            st.caption(f"**Stills:** {'Alleen video clips (0%)' if s_pct <= 0 else f'{s_pct}% gemixt'}")
+            if tracks:
+                active_id = st.session_state.get("active_track_id") or tracks[0]["track_id"]
+                cur_trk = next((t for t in tracks if t["track_id"] == active_id), tracks[0])
+                st.caption(f"🎵 {cur_trk['filename']} ({cur_trk['bpm']:.1f} BPM)")
             _render_scanner_controls(conn, all_assets, key_prefix="dir_sb")
 
         elif active_page == "export":
-            with st.container(border=True):
-                st.markdown(render_category_header("export", "🎬", "Export Overzicht", "Actief op DaVinci & YouTube 4K"), unsafe_allow_html=True)
-                st.markdown(f"**Project:** `{st.session_state.get('project_name', 'AI_Music_Video_01')}`")
-                fmt_k = st.session_state.get("export_format_key", "yt_4k_24")
-                st.markdown(f"**Formaat:** {EXPORT_FORMATS.get(fmt_k, EXPORT_FORMATS['yt_4k_24'])['label']}")
-                takes = st.session_state.get("takes") or {}
-                st.markdown(f"**Actieve Take:** Take {st.session_state.get('active_take_key', 'A')}" if takes else "**Nog geen take gegenereerd**")
+            st.caption(f"**Project:** `{st.session_state.get('project_name', 'AI_Music_Video_01')}`")
+            fmt_k = st.session_state.get("export_format_key", "yt_4k_24")
+            st.caption(f"**Formaat:** {EXPORT_FORMATS.get(fmt_k, EXPORT_FORMATS['yt_4k_24'])['label']}")
+            takes = st.session_state.get("takes") or {}
+            st.caption(f"**Take:** {st.session_state.get('active_take_key', 'A')}" if takes else "Nog geen take gegenereerd")
 
     return filtered, sort_option, cols_per_row
 
@@ -804,50 +848,44 @@ def _render_scene_toggle_widget(
     scenes: list[dict[str, Any]],
     key_prefix: str,
 ) -> None:
-    """Reactive per-media 'Add scene' schuifje: choose existing scene or create & attach a new one."""
+    """Clean direct scene dropdown selector (assign existing scene or create a new one)."""
     fid = item["file_id"]
     cur_scene = (item.get("scene_label") or "").strip()
-    cur_color = item.get("scene_color") or "#8b5cf6"
+    scene_names = [s["name"] for s in scenes]
+    sentinel_none = "— Geen scène —"
+    sentinel_new = "➕ Nieuwe scène..."
+    options = [sentinel_none] + scene_names + [sentinel_new]
+    cur_idx = options.index(cur_scene) if cur_scene in scene_names else 0
 
-    c_chip, c_tog = st.columns([1.4, 1.0])
-    c_chip.markdown(render_scene_chip(cur_scene, cur_color), unsafe_allow_html=True)
-    show_picker = c_tog.toggle("Add scene", value=False, key=f"{key_prefix}_tg_{fid}")
-
-    if show_picker:
-        scene_names = [s["name"] for s in scenes]
-        sentinel_none = "— Geen scène —"
-        sentinel_new = "➕ Nieuwe scène toevoegen..."
-        options = [sentinel_none] + scene_names + [sentinel_new]
-        cur_idx = options.index(cur_scene) if cur_scene in scene_names else 0
-
-        choice = st.selectbox(
-            "Scène kiezen",
-            options,
-            index=cur_idx,
-            key=f"{key_prefix}_sel_{fid}",
+    choice = st.selectbox(
+        "Scène",
+        options,
+        index=cur_idx,
+        key=f"{key_prefix}_sel_{fid}",
+        label_visibility="collapsed",
+    )
+    if choice == sentinel_new:
+        n_col1, n_col2 = st.columns([2.2, 1.0])
+        new_name = n_col1.text_input(
+            "Naam nieuwe scène",
+            placeholder="Scènenaam...",
+            key=f"{key_prefix}_new_{fid}",
             label_visibility="collapsed",
         )
-        if choice == sentinel_new:
-            n_col1, n_col2 = st.columns([2.2, 1.1])
-            new_name = n_col1.text_input(
-                "Naam nieuwe scène",
-                placeholder="bijv. Scène 2 - Neon Stad",
-                key=f"{key_prefix}_new_{fid}",
-                label_visibility="collapsed",
-            )
-            if n_col2.button("Toevoegen", key=f"{key_prefix}_add_{fid}", type="primary", use_container_width=True):
-                if new_name.strip():
-                    db.assign_asset_scene(conn, fid, new_name.strip())
-                    st.rerun()
-        else:
-            target = "" if choice == sentinel_none else choice
-            if target != cur_scene:
-                db.assign_asset_scene(conn, fid, target)
+        if n_col2.button("Toevoegen", key=f"{key_prefix}_add_{fid}", type="primary", use_container_width=True):
+            if new_name.strip():
+                db.assign_asset_scene(conn, fid, new_name.strip())
                 st.rerun()
+    else:
+        target = "" if choice == sentinel_none else choice
+        if target != cur_scene:
+            db.assign_asset_scene(conn, fid, target)
+            st.rerun()
 
 
 def _render_scene_manager(conn, all_assets: list[dict[str, Any]], scenes: list[dict[str, Any]]) -> None:
-    """High-level scene chapter overview strip + one-click link to visual drag-and-drop board."""
+    """High-level scene chapter overview strip + one-click link to visual NLE workspace."""
+    _ = conn
     counts_by_name: dict[str, int] = {}
     for a in all_assets:
         lbl = (a.get("scene_label") or "").strip()
@@ -855,7 +893,7 @@ def _render_scene_manager(conn, all_assets: list[dict[str, Any]], scenes: list[d
 
     c_strip, c_btn = st.columns([4.2, 1.4])
     c_strip.markdown(render_chapter_strip(scenes, counts_by_name), unsafe_allow_html=True)
-    if c_btn.button("🔀 Scènes & Clips Slepen →", key="goto_scene_studio_btn", use_container_width=True, help="Open het visuele sleep-bord om scènes en clips in volgorde 1, 2, 3... te slepen."):
+    if c_btn.button("🎭 Open Scène-Studio →", key="goto_scene_studio_btn", use_container_width=True):
         st.session_state["active_page"] = "scene_studio"
         st.rerun()
 
@@ -865,24 +903,20 @@ def _render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], 
         full_path = config.VAULT_DIR / item["rel_path"]
         raw_nr = int(item.get("scene_order") if item.get("scene_order") is not None else 999)
         scene_nr = max(1, min(999, raw_nr))
-        badge = f"#{scene_nr} " if scene_nr < 999 else ""
+        badge_num = f"#{scene_nr} " if scene_nr < 999 else ""
         dot = _hex_badge(item.get("dominant_color") or "")
-        auto_e = item.get("auto_motion_energy")
-        auto_badge = f"<span class='pill-badge pill-cyan'>⚡ {auto_e:.1f}</span>" if auto_e is not None else ""
         is_still = item.get("media_type") == "image"
-        media_badge = (
-            "<span class='pill-badge pill-still media-marker-still'>📷 STILL / FOTO</span>"
-            if is_still
-            else "<span class='pill-badge pill-video media-marker-video'>🎬 VIDEO</span>"
-        )
-
         is_muted = bool(item.get("preview_muted"))
-        muted_badge = "<span class='pill-badge pill-muted'>🔇 GEMUTE</span>" if is_muted else ""
+        dur_lbl = "STILL" if is_still else f"{round(item.get('duration_sec') or 0, 1)}s"
+        marker_cls = "media-marker-still is-still" if is_still else "media-marker-video is-vid"
+        muted_badge = "<span class='vault-card-badge is-muted'>🔇</span>" if is_muted else ""
 
-        st.markdown(f"<div class='card-title' title='{item['filename']}'>{dot} {badge}{item['filename']}</div>", unsafe_allow_html=True)
         st.markdown(
-            f"<div class='card-meta'>{media_badge} {muted_badge} {(item.get('platform') or 'vault').upper()} • {item.get('resolution') or ''} • "
-            f"{round(item.get('duration_sec') or 0, 1)}s • {'★' * max(1, min(5, int(item.get('rating') or 3)))} {auto_badge}</div>",
+            f"<div class='vault-card-head'>"
+            f"<div class='vault-card-name' title='{escape(item['filename'])}'>{dot} {badge_num}{escape(item['filename'])}</div>"
+            f"{muted_badge}"
+            f"<span class='vault-card-badge {marker_cls}'>{dur_lbl}</span>"
+            f"</div>",
             unsafe_allow_html=True,
         )
 
@@ -894,52 +928,56 @@ def _render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], 
         else:
             st.warning("Bestand niet gevonden op schijf.")
 
-        # Category Zone 1: Scene linking & Mute (Violet)
-        st.markdown("<div class='card-zone-label card-zone-sort'>🟣 SCÈNE KOPPELING & PREVIEW MUTE</div>", unsafe_allow_html=True)
-        _render_scene_toggle_widget(conn, item, scenes, key_prefix=key_prefix)
-        new_mute = st.toggle(
-            "🔇 Mute in preview (uitsluiten van scène-previews)",
-            value=is_muted,
-            key=f"{key_prefix}_mute_{item['file_id']}",
-        )
-        if new_mute != is_muted:
-            db.set_asset_preview_muted(conn, item["file_id"], bool(new_mute))
-            st.rerun()
+        q1, q2 = st.columns([2.2, 0.9])
+        with q1:
+            _render_scene_toggle_widget(conn, item, scenes, key_prefix=key_prefix)
+        with q2:
+            new_mute = st.toggle(
+                "🔇",
+                value=is_muted,
+                key=f"{key_prefix}_mute_{item['file_id']}",
+                help="Mute clip in preview",
+            )
+            if new_mute != is_muted:
+                db.set_asset_preview_muted(conn, item["file_id"], bool(new_mute))
+                st.rerun()
 
-        with st.form(key=f"form_{key_prefix}_{item['file_id']}"):
-            # Category Zone 2: Text & AI Prompt (Cyan)
-            st.markdown("<div class='card-zone-label card-zone-text'>🟦 TEKST & PROMPT</div>", unsafe_allow_html=True)
-            prompt = st.text_area(
-                "Beschrijving / Prompt",
-                value=item.get("prompt") or "",
-                height=82,
-                placeholder="Plak hier je Gemini-prompt of scènebeschrijving...",
+        prompt_txt = (item.get("prompt") or "").strip()
+        if prompt_txt:
+            st.markdown(
+                f"<div class='vault-prompt-snippet' title='{escape(prompt_txt)}'>{escape(prompt_txt)}</div>",
+                unsafe_allow_html=True,
             )
 
-            # Category Zone 3: Ordering & Camera metadata (Amber)
-            st.markdown("<div class='card-zone-label card-zone-meta'>🟠 VOLGORDE & CAMERA</div>", unsafe_allow_html=True)
-            r1c1, r1c2 = st.columns([1, 2])
-            scene_order = r1c1.number_input("Volgorde # (binnen scène)", min_value=1, max_value=999, value=scene_nr, step=1)
-            shot_options = ["unknown", "establishing", "wide", "medium", "close_up", "extreme_close_up", "insert", "pov", "over_shoulder"]
-            cur_shot = item.get("shot_type") if item.get("shot_type") in shot_options else "unknown"
-            shot_type = r1c2.selectbox("Shot-type", shot_options, index=shot_options.index(cur_shot))
-
-            cam_options = ["unknown", "tracking_shot", "tracking", "push_in", "pull_out", "pan_left", "pan_right", "tilt", "zoom_in", "zoom_out", "handheld", "static", "closeup", "fpv", "drone"]
-            cur_cam = item.get("camera_move") if item.get("camera_move") in cam_options else "unknown"
-            cam_move = st.selectbox("Camerabeweging", cam_options, index=cam_options.index(cur_cam))
-
-            still_preset_val = item.get("still_motion_preset") or "auto"
-            if item["media_type"] == "image":
-                still_keys = ["auto"] + list(STILL_MOTION_PROFILES.keys())
-                cur_sp = still_preset_val if still_preset_val in still_keys else "auto"
-                still_preset_val = st.selectbox(
-                    "📷 Foto-beweging (alleen voor deze still)",
-                    still_keys,
-                    index=still_keys.index(cur_sp),
-                    format_func=lambda k: "✨ Auto (Regisseur kiest)" if k == "auto" else STILL_MOTION_PROFILES[k]["label"],
+        with st.expander("✏️ Bewerken (Prompt & Details)", expanded=False):
+            with st.form(key=f"form_{key_prefix}_{item['file_id']}"):
+                prompt = st.text_area(
+                    "Prompt / Beschrijving",
+                    value=prompt_txt,
+                    height=78,
+                    placeholder="Plak hier je Gemini-prompt of scènebeschrijving...",
                 )
+                r1c1, r1c2 = st.columns([1, 2])
+                scene_order = r1c1.number_input("Volgorde #", min_value=1, max_value=999, value=scene_nr, step=1)
+                shot_options = ["unknown", "establishing", "wide", "medium", "close_up", "extreme_close_up", "insert", "pov", "over_shoulder"]
+                cur_shot = item.get("shot_type") if item.get("shot_type") in shot_options else "unknown"
+                shot_type = r1c2.selectbox("Shot-type", shot_options, index=shot_options.index(cur_shot))
 
-            with st.expander("Meer details (Sterren, Energie, Sfeer, Tags)"):
+                cam_options = ["unknown", "tracking_shot", "tracking", "push_in", "pull_out", "pan_left", "pan_right", "tilt", "zoom_in", "zoom_out", "handheld", "static", "closeup", "fpv", "drone"]
+                cur_cam = item.get("camera_move") if item.get("camera_move") in cam_options else "unknown"
+                cam_move = st.selectbox("Camerabeweging", cam_options, index=cam_options.index(cur_cam))
+
+                still_preset_val = item.get("still_motion_preset") or "auto"
+                if item["media_type"] == "image":
+                    still_keys = ["auto"] + list(STILL_MOTION_PROFILES.keys())
+                    cur_sp = still_preset_val if still_preset_val in still_keys else "auto"
+                    still_preset_val = st.selectbox(
+                        "📷 Foto-beweging (alleen deze still)",
+                        still_keys,
+                        index=still_keys.index(cur_sp),
+                        format_func=lambda k: "✨ Auto" if k == "auto" else STILL_MOTION_PROFILES[k]["label"],
+                    )
+
                 e1, e2 = st.columns(2)
                 cur_rat = max(1, min(5, int(item.get("rating") or 3)))
                 cur_eng = max(1, min(10, int(item.get("motion_energy") or 5)))
@@ -948,34 +986,34 @@ def _render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], 
                 mood = st.text_input("Sfeer / Licht", value=item.get("mood") or "", placeholder="bijv. mistig_regen_70s")
                 tags = st.text_input("Tags / Personages", value=item.get("tags") or "")
 
-            b1, b2 = st.columns([3, 1])
-            save_clicked = b1.form_submit_button("Opslaan", type="primary", use_container_width=True)
-            delete_clicked = b2.form_submit_button("Wis", use_container_width=True)
+                b1, b2 = st.columns([3, 1])
+                save_clicked = b1.form_submit_button("Opslaan", type="primary", use_container_width=True)
+                delete_clicked = b2.form_submit_button("Wis", use_container_width=True)
 
-            if save_clicked:
-                conn.execute(
-                    """
-                    UPDATE media_assets
-                    SET prompt = ?, scene_order = ?, shot_type = ?, camera_move = ?,
-                        rating = ?, motion_energy = ?, mood = ?, tags = ?, still_motion_preset = ?
-                    WHERE file_id = ?
-                    """,
-                    (prompt, scene_order, shot_type, cam_move, rating, energy, mood, tags, still_preset_val, item["file_id"]),
-                )
-                conn.commit()
-                db.sync_json_and_sidecar(conn, item["file_id"], prompt, item["rel_path"])
-                st.rerun()
+                if save_clicked:
+                    conn.execute(
+                        """
+                        UPDATE media_assets
+                        SET prompt = ?, scene_order = ?, shot_type = ?, camera_move = ?,
+                            rating = ?, motion_energy = ?, mood = ?, tags = ?, still_motion_preset = ?
+                        WHERE file_id = ?
+                        """,
+                        (prompt, scene_order, shot_type, cam_move, rating, energy, mood, tags, still_preset_val, item["file_id"]),
+                    )
+                    conn.commit()
+                    db.sync_json_and_sidecar(conn, item["file_id"], prompt, item["rel_path"])
+                    st.rerun()
 
-            if delete_clicked:
-                if full_path.exists():
-                    full_path.unlink()
-                sidecar = full_path.with_suffix(".txt")
-                if sidecar.exists():
-                    sidecar.unlink()
-                conn.execute("DELETE FROM media_assets WHERE file_id = ?", (item["file_id"],))
-                conn.commit()
-                db.sync_json_and_sidecar(conn)
-                st.rerun()
+                if delete_clicked:
+                    if full_path.exists():
+                        full_path.unlink()
+                    sidecar = full_path.with_suffix(".txt")
+                    if sidecar.exists():
+                        sidecar.unlink()
+                    conn.execute("DELETE FROM media_assets WHERE file_id = ?", (item["file_id"],))
+                    conn.commit()
+                    db.sync_json_and_sidecar(conn)
+                    st.rerun()
 
 
 def _render_tab_storyboard(
@@ -1301,6 +1339,21 @@ def _render_tab_scene_studio(
         s_opts.append(opt_all_media)
         s_map[opt_all_media] = ("all_media", None)
         return s_opts, s_map, act_rank
+
+    bak_info = db.inspect_backup_scenes(conn)
+    if bak_info.get("has_recoverable"):
+        bc1, bc2 = st.columns([3.0, 1.3])
+        bc1.info(
+            f"♻️ Eerdere scène-indeling gevonden in backup ({bak_info['recoverable_scenes']} scènes, "
+            f"{bak_info['recoverable_assignments']} clip-koppelingen)."
+        )
+        if bc2.button("♻️ Herstel scènes uit backup", key="main_restore_scenes_btn", type="primary", use_container_width=True):
+            r_res = db.restore_scenes_from_backups(conn)
+            st.toast(
+                f"Hersteld: {r_res['restored_scenes']} scènes, "
+                f"{r_res['restored_assignments']} clip-koppelingen."
+            )
+            st.rerun()
 
     h_left, h_right = st.columns([2.2, 1.8])
     h_left.markdown("### 🎭 Scène-Studio")
@@ -2528,6 +2581,9 @@ def main() -> None:
                 st.rerun()
 
         filtered, sort_option, cols_per_row = _render_sidebar(conn, active_page, all_assets, scenes, tracks)
+
+        if active_page not in ("vault", "scene_studio"):
+            _render_cloud_sync_feedback(key_prefix="main")
 
         active_track = None
         if tracks:

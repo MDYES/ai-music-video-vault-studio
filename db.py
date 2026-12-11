@@ -339,9 +339,255 @@ def sync_scenes_from_assets(conn: sqlite3.Connection) -> None:
         sync_scenes_json(conn)
 
 
+def _collect_backup_scene_data(catalog_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Read recoverable scene definitions and clip-scene links from scenes.json / _backups."""
+    cat_dir = Path(catalog_dir) if catalog_dir is not None else config.CATALOG_DIR
+    scenes_by_name: dict[str, dict[str, Any]] = {}
+    assigns_by_fid: dict[str, dict[str, Any]] = {}
+    sources_used: list[str] = []
+
+    json_candidates: list[Path] = []
+    scenes_json = cat_dir / "scenes.json"
+    if scenes_json.exists():
+        json_candidates.append(scenes_json)
+    backups_root = cat_dir / "_backups"
+    if backups_root.exists():
+        json_candidates.extend(sorted(backups_root.glob("*/scenes.json.bak"), reverse=True))
+
+    for jp in json_candidates:
+        try:
+            raw = json.loads(jp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(raw, list) and raw:
+            added_here = False
+            for sc in raw:
+                if not isinstance(sc, dict):
+                    continue
+                nm = str(sc.get("name") or "").strip()
+                if nm and nm not in scenes_by_name:
+                    scenes_by_name[nm] = dict(sc)
+                    added_here = True
+            if added_here:
+                sources_used.append(jp.name)
+
+    db_candidates: list[Path] = []
+    if backups_root.exists():
+        db_candidates.extend(sorted(backups_root.glob("*/catalog.db.bak"), reverse=True))
+
+    for db_bak in db_candidates:
+        b_conn: sqlite3.Connection | None = None
+        try:
+            b_conn = sqlite3.connect(f"file:{db_bak.resolve()}?mode=ro", uri=True, timeout=5.0)
+            b_conn.row_factory = sqlite3.Row
+            tables = {r[0] for r in b_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            used_db = False
+            if "scenes" in tables:
+                for row in b_conn.execute("SELECT * FROM scenes ORDER BY sort_order ASC, name ASC").fetchall():
+                    d = dict(row)
+                    nm = str(d.get("name") or "").strip()
+                    if nm and nm not in scenes_by_name:
+                        scenes_by_name[nm] = d
+                        used_db = True
+            if "media_assets" in tables:
+                cols = {r[1] for r in b_conn.execute("PRAGMA table_info(media_assets)").fetchall()}
+                if "scene_label" in cols:
+                    sel_cols = ["file_id", "scene_label"]
+                    sel_cols.append("file_hash" if "file_hash" in cols else "'' AS file_hash")
+                    sel_cols.append("scene_order" if "scene_order" in cols else "999 AS scene_order")
+                    q = f"SELECT {', '.join(sel_cols)} FROM media_assets WHERE TRIM(COALESCE(scene_label, '')) != ''"
+                    for row in b_conn.execute(q).fetchall():
+                        d = dict(row)
+                        fid = str(d.get("file_id") or "").strip()
+                        lbl = str(d.get("scene_label") or "").strip()
+                        if fid and lbl and fid not in assigns_by_fid:
+                            assigns_by_fid[fid] = d
+                            used_db = True
+                            if lbl not in scenes_by_name:
+                                scenes_by_name[lbl] = {"name": lbl}
+            if used_db:
+                sources_used.append(f"{db_bak.parent.name}/{db_bak.name}")
+        except Exception:
+            continue
+        finally:
+            if b_conn is not None:
+                try:
+                    b_conn.close()
+                except Exception:
+                    pass
+
+    ordered_scenes = sorted(
+        scenes_by_name.values(),
+        key=lambda s: (int(s.get("sort_order") if s.get("sort_order") is not None else 999999), str(s.get("name") or "")),
+    )
+    src_label = sources_used[0] if sources_used else ""
+    return ordered_scenes, list(assigns_by_fid.values()), src_label
+
+
+def inspect_backup_scenes(conn: sqlite3.Connection, catalog_dir: Path | None = None) -> dict[str, Any]:
+    """Report how many missing scenes or unassigned clip-scene links exist in local backups."""
+    bak_scenes, bak_assigns, src_label = _collect_backup_scene_data(catalog_dir=catalog_dir)
+    if not bak_scenes and not bak_assigns:
+        return {"has_recoverable": False, "recoverable_scenes": 0, "recoverable_assignments": 0, "source": ""}
+
+    cur_scene_names = {
+        str(r["name"] or "").strip()
+        for r in _run_with_io_retry(conn, lambda cn: cn.execute("SELECT name FROM scenes").fetchall())
+    }
+    missing_scenes = sum(
+        1 for sc in bak_scenes if str(sc.get("name") or "").strip() and str(sc.get("name") or "").strip() not in cur_scene_names
+    )
+
+    by_fid: dict[str, dict[str, Any]] = {}
+    by_hash: dict[str, dict[str, Any]] = {}
+    for a in bak_assigns:
+        fid = str(a.get("file_id") or "").strip()
+        fh = str(a.get("file_hash") or "").strip()
+        if fid and fid not in by_fid:
+            by_fid[fid] = a
+        if fh and fh not in by_hash:
+            by_hash[fh] = a
+
+    missing_assigns = 0
+    if by_fid or by_hash:
+        cur_unassigned = _run_with_io_retry(
+            conn,
+            lambda cn: cn.execute(
+                "SELECT file_id, file_hash FROM media_assets WHERE TRIM(COALESCE(scene_label, '')) = ''"
+            ).fetchall(),
+        )
+        for row in cur_unassigned:
+            fid = str(row["file_id"] or "").strip()
+            fh = str(row["file_hash"] or "").strip()
+            if (fid and fid in by_fid) or (fh and fh in by_hash):
+                missing_assigns += 1
+
+    return {
+        "has_recoverable": bool(missing_scenes > 0 or missing_assigns > 0),
+        "recoverable_scenes": int(missing_scenes),
+        "recoverable_assignments": int(missing_assigns),
+        "source": src_label,
+    }
+
+
+def restore_scenes_from_backups(conn: sqlite3.Connection, catalog_dir: Path | None = None) -> dict[str, Any]:
+    """Strictly additive zero-data-loss restoration of missing scenes & clip assignments from backups."""
+    cat_dir = Path(catalog_dir) if catalog_dir is not None else config.CATALOG_DIR
+    bak_scenes, bak_assigns, src_label = _collect_backup_scene_data(catalog_dir=cat_dir)
+    if not bak_scenes and not bak_assigns:
+        return {"restored_scenes": 0, "restored_assignments": 0, "source": ""}
+
+    by_fid: dict[str, dict[str, Any]] = {}
+    by_hash: dict[str, dict[str, Any]] = {}
+    for a in bak_assigns:
+        fid = str(a.get("file_id") or "").strip()
+        fh = str(a.get("file_hash") or "").strip()
+        if fid and fid not in by_fid:
+            by_fid[fid] = a
+        if fh and fh not in by_hash:
+            by_hash[fh] = a
+
+    def _do(cn: sqlite3.Connection) -> tuple[int, int]:
+        existing_rows = cn.execute("SELECT name, sort_order FROM scenes").fetchall()
+        existing_names = {str(r["name"] or "").strip() for r in existing_rows}
+        max_order = max((int(r["sort_order"] or 0) for r in existing_rows), default=0)
+        now = utc_now_iso()
+        res_scenes = 0
+
+        for idx, sc in enumerate(bak_scenes, start=1):
+            nm = str(sc.get("name") or "").strip()
+            if not nm or nm in existing_names:
+                continue
+            sid = str(sc.get("scene_id") or "").strip() or _make_scene_id(nm)
+            raw_ord = sc.get("sort_order")
+            s_ord = int(raw_ord) if raw_ord is not None else (max_order + idx)
+            col = str(sc.get("color") or "").strip()
+            if not col.startswith("#"):
+                col = SCENE_COLORS[(len(existing_names) + res_scenes) % len(SCENE_COLORS)]
+            notes = str(sc.get("notes") or "")
+            m_tags = str(sc.get("mood_tags") or "")
+            t_eng = int(sc.get("target_energy") if sc.get("target_energy") is not None else 5)
+            c_at = str(sc.get("created_at") or now)
+            u_at = str(sc.get("updated_at") or now)
+            cur = cn.execute(
+                """
+                INSERT OR IGNORE INTO scenes (scene_id, name, sort_order, color, notes, mood_tags, target_energy, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sid, nm, s_ord, col, notes, m_tags, max(1, min(10, t_eng)), c_at, u_at),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                existing_names.add(nm)
+                res_scenes += 1
+
+        res_assigns = 0
+        if by_fid or by_hash:
+            cur_unassigned = cn.execute(
+                "SELECT file_id, file_hash, scene_order FROM media_assets WHERE TRIM(COALESCE(scene_label, '')) = ''"
+            ).fetchall()
+            for row in cur_unassigned:
+                fid = str(row["file_id"] or "").strip()
+                fh = str(row["file_hash"] or "").strip()
+                match = by_fid.get(fid) or (by_hash.get(fh) if fh else None)
+                if not match:
+                    continue
+                lbl = str(match.get("scene_label") or "").strip()
+                if not lbl:
+                    continue
+                if lbl not in existing_names:
+                    max_order += 1
+                    col = SCENE_COLORS[len(existing_names) % len(SCENE_COLORS)]
+                    cur2 = cn.execute(
+                        """
+                        INSERT OR IGNORE INTO scenes (scene_id, name, sort_order, color, notes, mood_tags, target_energy, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, '', '', 5, ?, ?)
+                        """,
+                        (_make_scene_id(lbl), lbl, max_order, col, now, now),
+                    )
+                    existing_names.add(lbl)
+                    if cur2.rowcount and cur2.rowcount > 0:
+                        res_scenes += 1
+                cur_ord = row["scene_order"]
+                bak_ord = match.get("scene_order")
+                if (cur_ord is None or int(cur_ord) >= 999) and bak_ord is not None and int(bak_ord) < 999:
+                    cn.execute(
+                        "UPDATE media_assets SET scene_label = ?, scene_order = ? WHERE file_id = ?",
+                        (lbl, int(bak_ord), row["file_id"]),
+                    )
+                else:
+                    cn.execute(
+                        "UPDATE media_assets SET scene_label = ? WHERE file_id = ?",
+                        (lbl, row["file_id"]),
+                    )
+                res_assigns += 1
+
+        if res_scenes or res_assigns:
+            cn.commit()
+        return res_scenes, res_assigns
+
+    restored_scenes, restored_assigns = _run_with_io_retry(conn, _do)
+    if restored_scenes or restored_assigns:
+        scenes_out = (cat_dir / "scenes.json") if catalog_dir is not None else config.SCENES_JSON_PATH
+        json_out = (cat_dir / "catalog.json") if catalog_dir is not None else config.JSON_PATH
+        sync_scenes_json(conn, scenes_path=scenes_out)
+        sync_json_and_sidecar(conn, vault_dir=cat_dir.parent if catalog_dir is not None else None, json_path=json_out)
+
+    return {
+        "restored_scenes": int(restored_scenes),
+        "restored_assignments": int(restored_assigns),
+        "source": src_label,
+    }
+
+
 def list_scenes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return ordered scene chapters from the scenes collection (synced with media_assets)."""
     sync_scenes_from_assets(conn)
+    try:
+        cnt_row = _run_with_io_retry(conn, lambda cn: cn.execute("SELECT COUNT(*) FROM scenes").fetchone())
+        if (cnt_row[0] if cnt_row else 0) == 0:
+            restore_scenes_from_backups(conn)
+    except Exception:
+        pass
     rows = _run_with_io_retry(
         conn,
         lambda cn: cn.execute("SELECT * FROM scenes ORDER BY sort_order ASC, name ASC").fetchall(),
