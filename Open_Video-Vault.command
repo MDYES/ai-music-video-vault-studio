@@ -46,10 +46,17 @@ fi
 source "$VENV_DIR/bin/activate"
 
 # Verify ALL core runtime modules inside .venv (not just streamlit)
-if ! "$VENV_PY" -c "import streamlit, plotly, PIL, numpy, cv2, av" >/dev/null 2>&1; then
+if ! "$VENV_PY" -c "import streamlit, plotly, PIL, numpy, cv2, av, playwright" >/dev/null 2>&1; then
     echo "📦 Benodigde packages installeren/aanvullen in $VENV_DIR..."
     "$VENV_PY" -m pip install --upgrade pip
     "$VENV_PY" -m pip install -r "$CATALOG_DIR/requirements.txt"
+    "$VENV_PY" -m playwright install chromium >/dev/null 2>&1 || true
+fi
+
+if [ -d "$CATALOG_DIR/.sync_profile" ] && [ -f "$CATALOG_DIR/studio_settings.json" ]; then
+    if "$VENV_PY" -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('auto_sync_on_startup') else 1)" "$CATALOG_DIR/studio_settings.json" 2>/dev/null; then
+        "$VENV_PY" "$CATALOG_DIR/cloud_sync.py" --auto-on-start >/dev/null 2>&1 &
+    fi
 fi
 
 PORT=8501

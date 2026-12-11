@@ -6,20 +6,20 @@ Een modulaire Streamlit-studio bovenop jouw `ai_music_video_vault` (`catalog.db`
 
 ## Kernfuncties
 
-1. **🎭 HyperFrames Scène-Studio, Active Clip Focus Deck & Click-to-Preview**:
-   - **Strakke HyperFrames-look (`ui_theme.py`)**: donker studio-raster (`#0a0a0a` / `#141414`), directe cyaan-accent (`#22d3ee`) op de actieve clip en een **Active Clip Focus Deck** bovenaan voor video/still-weergave, mute/unmute en prompt-bewerking.
-   - **Klik-voor-mini-preview in SORT & Mute Console**: klik op een cliptegel (of console-kaart) om direct een lichtgewicht MP4/still mini-preview te openen en door clips heen te bladeren (`◀ Vorige` / `Volgende ▶`).
-   - **Vloeiend slepen zonder vastlopen**: sleep scènes (`1, 2, 3...`) én individuele clips met 60fps Pointer Events; video's (`🎬 VIDEO`) blijven standaard vóór stills (`📷 STILL`).
-   - **Conditionele Still-beweging**: `Still-duur` en `Still-beweging (Ken Burns / Dolly)` verschijnen alléén wanneer je daadwerkelijk stills in je render/mix hebt — videoclips blijven ongemoeid.
-2. **🎞️ Volledige Scan Clips, Auto-Ingest & 4-Traps Thumbnails**:
-   - **✨ Scan Clips (Nieuwe files + Motion & Kleur)** voert eerst `run_full_scan()` uit over `Downloads`, `00_inbox`, ongeregistreerde Vault-mappen (`01_references`, `02_stills_keyframes`, `03_video_clips`) en lokale MCP-exports, synchroniseert de database en analyseert daarna met `cv2` → `PyAV` fallback.
-   - **☁️ Kling & Google Flow MCP Sync (`mcp_importer.py`)**: importeert assets + prompts (`.txt`-sidecars + SQLite) uit Kling & Google Flow zonder duplicaten via 3-laags deduplicatie (`source_id`, SHA-256 `file_hash`, en prompt-verrijking op bestaande rijen).
+1. **🎭 Unified HyperFrames NLE Scène-Studio (`components/drag_sorter/index.html`, `media_server.py`)**:
+   - **Kalme 3-pane NLE layout (`#0a0a0a` / `#141414`, `#22d3ee` cyaan focus)**: bovenste scène-bar met `⊞ Alle scènes` filter (standaard alléén actieve scène in zicht), links Scène & Clip Bin, rechts 16:9 Live Monitor via lokale HTTP Range streaming (`media_server.py`, geen herlaadtijd), en onderaan een proportionele horizontale tijdlijn met playhead.
+   - **0ms Clip-selectie, Prompt-editor, Mute & Solo**: klik in Bin of Timeline om direct af te spelen, prompts aan te passen en clips te muten/solo'en zonder paginaverversingen.
+   - **Vloeiend slepen zonder vastlopen**: sleep scènes en individuele clips met 60fps Pointer Events; video's (`🎬 VIDEO`) blijven standaard vóór stills (`📷 STILL`).
+   - **Conditionele Still-beweging**: `Still-duur` en `Still-beweging (Ken Burns / Dolly)` verschijnen alléén wanneer er actief stills in de scène of mix aanwezig zijn.
+2. **🎞️ Volledige Scan Clips & ☁️ Zero-Config Kling/Flow Auto-Sync (`cloud_sync.py`)**:
+   - **✨ Scan Clips (Nieuwe files + Motion & Kleur)** voert eerst `run_full_scan()` uit over `Downloads`, `00_inbox` en ongeregistreerde Vault-mappen (`01_references`, `02_stills_keyframes`, `03_video_clips`), synchroniseert de database en analyseert daarna met `cv2` → `PyAV` fallback.
+   - **☁️ 1-klik Kling & Google Flow Auto-Sync**: zonder JSON-gedoe of handmatige paden (`_catalog/.sync_profile/`, standaard Vault-paden). Na eenmalig interactief inloggen vergelijkt `cloud_sync.py` jouw Kling-creaties/Elements & Google Flow-creaties eerst met `catalog.db`, haalt ontbrekende video's, stills én prompts op zonder duplicaten (3-laags deduplicatie + `.txt` sidecars), met optionele automatische sync bij opstarten.
 3. **📷 Cinematische Foto-Stills (Alleen op Stills)**:
    - 10 filmische camerabewegingen (`35mm Slow Push-In`, `Dolly Slider`, `Anamorphic Breathe`, etc.) met nul-zwarte-randen garantie — worden uitsluitend op foto-stills toegepast.
 4. **🎵 Muziek & Dynamiek Analyzer (`04_audio_stems/`)**:
    - Analyseert zowel **strak beat-gedreven tracks** (BPM, beats, downbeats, percussieve drops) als **lange cinematische projecties** (harmonische swells & phrases) met interactieve Plotly-grafieken.
-5. **🌀 Alchemist Regisseur, DaVinci Resolve 4K & HyperFrames HTML Export (`05_exports/`)**:
-   - **Automate Everything** + **A/B/C Takes** + **FCPXML 1.10 (YouTube 4K UHD)** én **⚡ HyperFrames Project (HTML)** (`hyperframes_bridge.py` met relatieve `media/`-symlinks en `npx hyperframes preview`).
+5. **🌀 Alchemist Regisseur, DaVinci Resolve 4K & ⚡ Echte `@heygen/hyperframes` Bridge (`05_exports/`)**:
+   - **Automate Everything** + **A/B/C Takes** + **FCPXML 1.10 (YouTube 4K UHD)** én echte **HyperFrames Composities** (`index.html` + `hyperframes.json` + per-scène `compositions/*.html` `<template>` bestanden, relatieve `assets/` symlinks, `<audio id="master-audio">`, 1-klik **⚡ Open in HyperFrames Studio** en **🎬 Render via HyperFrames CLI**).
 
 ---
 

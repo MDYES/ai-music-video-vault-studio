@@ -7,3 +7,4 @@ numpy>=1.26.0
 opencv-python-headless>=4.10.0
 Pillow>=10.4.0
 av>=13.0.0
+playwright>=1.48.0

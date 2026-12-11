@@ -27,7 +27,8 @@ mkdir -p \
     "$CATALOG_DIR/cache/segments" \
     "$CATALOG_DIR/cache/thumbs" \
     "$CATALOG_DIR/cache/mini_previews" \
-    "$CATALOG_DIR/cache/mcp_tmp"
+    "$CATALOG_DIR/cache/mcp_tmp" \
+    "$CATALOG_DIR/.sync_profile"
 
 # Maak altijd eerst een veilige backup van bestaande studio_ui.py, ingest.py, catalog.db en gebruikersinstellingen
 BACKUP_DIR="$CATALOG_DIR/_backups/$STAMP"
@@ -42,7 +43,7 @@ if [ -f "$CATALOG_DIR/studio_ui.py" ] || [ -f "$CATALOG_DIR/ingest.py" ] || [ -f
 fi
 
 # Kopieer alle studio-modules naar _catalog
-for f in config.py db.py still_motion.py audio_analyzer.py video_analyzer.py edit_engine.py preview_renderer.py ingest.py mcp_importer.py hyperframes_bridge.py ui_theme.py drag_sorter.py studio_ui.py requirements.txt README.md; do
+for f in config.py db.py still_motion.py audio_analyzer.py video_analyzer.py edit_engine.py preview_renderer.py ingest.py mcp_importer.py cloud_sync.py media_server.py hyperframes_bridge.py ui_theme.py drag_sorter.py studio_ui.py requirements.txt README.md; do
     cp "$SRC_DIR/$f" "$CATALOG_DIR/$f"
 done
 
@@ -82,10 +83,11 @@ if [ "$SKIP_PIP" -eq 0 ]; then
 
     # shellcheck disable=SC1091
     source "$CATALOG_DIR/.venv/bin/activate"
-    if [ "$REINSTALL_PIP" -eq 1 ] || ! "$VENV_PY" -c "import streamlit, plotly, librosa, cv2, av" >/dev/null 2>&1; then
-        echo "📦 Packages installeren/bijwerken..."
+    if [ "$REINSTALL_PIP" -eq 1 ] || ! "$VENV_PY" -c "import streamlit, plotly, librosa, cv2, av, playwright" >/dev/null 2>&1; then
+        echo "📦 Packages installeren/bijwerken (incl. Playwright)..."
         "$VENV_PY" -m pip install --upgrade pip
         "$VENV_PY" -m pip install -r "$CATALOG_DIR/requirements.txt"
+        "$VENV_PY" -m playwright install chromium || true
     else
         echo "⚡ Alle Python-packages al aanwezig in .venv — update in 2 seconden klaar!"
     fi
@@ -94,6 +96,11 @@ if [ "$SKIP_PIP" -eq 0 ]; then
         echo "ℹ️  Let op: ffmpeg staat nog niet op PATH. Voor de snelste previews op Mac: brew install ffmpeg"
     else
         echo "✅ ffmpeg gevonden: $(command -v ffmpeg)"
+    fi
+    if command -v node >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then
+        echo "🟢 Node ($(node -v 2>/dev/null || echo 'aanwezig')) + npx gevonden voor HyperFrames Studio/CLI."
+    else
+        echo "ℹ️  Optioneel voor HyperFrames Studio/CLI: installeer Node.js 22+ (npx) via https://nodejs.org"
     fi
 fi
 

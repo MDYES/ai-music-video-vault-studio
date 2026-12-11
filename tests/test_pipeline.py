@@ -38,6 +38,12 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        try:
+            import media_server
+
+            media_server.stop_media_server()
+        except Exception:
+            pass
         cls._tmpdir.cleanup()
 
     def test_01_db_migration_and_helpers(self) -> None:
@@ -357,6 +363,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             PROJECT_ROOT / "preview_renderer.py",
             PROJECT_ROOT / "ingest.py",
             PROJECT_ROOT / "mcp_importer.py",
+            PROJECT_ROOT / "cloud_sync.py",
+            PROJECT_ROOT / "media_server.py",
             PROJECT_ROOT / "hyperframes_bridge.py",
             PROJECT_ROOT / "ui_theme.py",
             PROJECT_ROOT / "drag_sorter.py",
@@ -977,8 +985,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             self.assertIn(needle, html_txt)
 
         ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
-        self.assertIn("_render_preview_queue_html", ui_txt)
-        self.assertIn("Preview Module", ui_txt)
+        self.assertIn("render_hyperframes_nle_studio", ui_txt)
+        self.assertIn("render_storyboard_preview", ui_txt)
 
         # Manual sorter order is preserved exactly (even a still placed BEFORE a video),
         # while unordered (999) clips keep the videos-first default.
@@ -1034,13 +1042,10 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
 
         for ui_needle in (
             '"board_tile_size": "large"',
-            "Actieve scène",
-            "render_preview_mute_console",
-            "preview_mute_toggle",
-            "preview_mute_batch",
+            "render_hyperframes_nle_studio",
             "preview_solo_clip",
-            "01 · SORT",
-            "02 · PREVIEW",
+            "toggle_clip_mute",
+            "save_clip_prompt",
             "Aantal stills",
         ):
             self.assertIn(ui_needle, ui_txt)
@@ -1048,6 +1053,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         ds_txt = (PROJECT_ROOT / "drag_sorter.py").read_text(encoding="utf-8")
         self.assertIn('tile_size: str = "large"', ds_txt)
         self.assertIn("active_scene_name", ds_txt)
+        self.assertIn("render_hyperframes_nle_studio", ds_txt)
+        self.assertIn("nle_studio", ds_txt)
         self.assertIn("def render_preview_mute_console", ds_txt)
 
     def test_15_preview_mute_no_gaps_and_max_stills(self) -> None:
@@ -1262,7 +1269,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         self.assertTrue(i_uri.startswith("data:image/jpeg;base64,"))
 
         html_txt = (PROJECT_ROOT / "components" / "drag_sorter" / "index.html").read_text(encoding="utf-8")
-        for needle in ("tile-active", "cc-selected", "mini-preview-dock", "select_clip", "close_clip_preview"):
+        for needle in ("tile-active", "cc-selected", "mini-preview-dock", "select_clip", "close_clip_preview", "nle-tl-track", "nle-row-hidden"):
             self.assertIn(needle, html_txt)
 
         ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
@@ -1271,8 +1278,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             "if has_active_stills:",
             "if n_i > 0:",
             'int(s_dict.get("stills_ratio_target", 0)) > 0',
-            "render_active_clip_header",
-            "active_clip_preview",
+            "render_hyperframes_nle_studio",
+            "media_url",
         ):
             self.assertIn(needle, ui_txt)
 
@@ -1299,14 +1306,32 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
                 width=1280,
                 height=720,
                 fps=24,
+                audio_src_path=self.paths["beat_wav"],
                 still_sec=2.0,
             )
             mix_html = Path(res_mix["index_html"]).read_text(encoding="utf-8")
             self.assertTrue(Path(res_mix["manifest"]).exists())
-            self.assertTrue((mix_dir / "media").exists())
-            self.assertIn("@keyframes hfStillMove_", mix_html)
-            self.assertIn("hf-still-media", mix_html)
-            self.assertIn("hf-video-media", mix_html)
+            self.assertTrue(Path(res_mix["hyperframes_json"]).exists())
+            self.assertTrue((mix_dir / "assets").exists())
+            self.assertGreaterEqual(len(res_mix["compositions"]), 1)
+            self.assertIn('data-composition-id="root"', mix_html)
+            self.assertIn("data-composition-src", mix_html)
+            self.assertIn('id="master-audio"', mix_html)
+
+            comp_html = "\n".join(Path(p).read_text(encoding="utf-8") for p in res_mix["compositions"])
+            for marker in (
+                "<template",
+                'class="clip',
+                "data-start=",
+                "data-duration=",
+                "data-track-index=",
+                "@keyframes hfStillMove_",
+                "hf-still-media",
+                "hf-video-media",
+            ):
+                self.assertIn(marker, comp_html)
+            self.assertNotIn("requestAnimationFrame", comp_html)
+            self.assertNotIn(".play(", comp_html)
 
             vid_dir = Path(hf_tmp) / "vid_only"
             res_vid = hyperframes_bridge.export_hyperframes_project(
@@ -1315,8 +1340,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
                 vault_dir=self.vault_dir,
                 project_name="TestVidOnlyHF",
             )
-            vid_html = Path(res_vid["index_html"]).read_text(encoding="utf-8")
-            self.assertNotIn("@keyframes hfStillMove_", vid_html)
+            vid_comp_html = "\n".join(Path(p).read_text(encoding="utf-8") for p in res_vid["compositions"])
+            self.assertNotIn("@keyframes hfStillMove_", vid_comp_html)
 
         # Normalize Kling Elements + Kling Task + Google Flow JSON
         raw_payload = [
@@ -1439,6 +1464,192 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         ).fetchone()
         self.assertEqual(preserved_row[0], richer_prompt)
         conn.close()
+
+    def test_19_media_server_range_and_security(self) -> None:
+        """Verify local media HTTP server enforces token auth, traversal blocks, and 206 Range streaming."""
+        import http.client
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        import db
+        import media_server
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        vid = next(a for a in assets if a["media_type"] != "image")
+        conn.close()
+
+        raw_bytes = (self.vault_dir / vid["rel_path"]).read_bytes()
+        url = media_server.get_media_url(vid["rel_path"], vault_dir=self.vault_dir)
+        self.assertTrue(url.startswith("http://127.0.0.1:"))
+        self.assertIn("?t=", url)
+
+        parsed = urllib.parse.urlparse(url)
+        token = urllib.parse.parse_qs(parsed.query)["t"][0]
+
+        # 200 OK full payload
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.read(), raw_bytes)
+
+        # 206 Partial Content with Range header
+        range_req = urllib.request.Request(url, headers={"Range": "bytes=0-63"})
+        with urllib.request.urlopen(range_req, timeout=5) as resp206:
+            self.assertEqual(resp206.status, 206)
+            chunk = resp206.read()
+            self.assertEqual(len(chunk), 64)
+            self.assertEqual(chunk, raw_bytes[:64])
+            self.assertIn("bytes 0-63/", resp206.headers.get("Content-Range", ""))
+
+        # 401 on wrong token
+        bad_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}?t=wrong_token_000"
+        with self.assertRaises(urllib.error.HTTPError) as ctx401:
+            urllib.request.urlopen(bad_url, timeout=5)
+        self.assertEqual(ctx401.exception.code, 401)
+        ctx401.exception.close()
+
+        # 403 on raw ../ path traversal inside /media/
+        hc = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        try:
+            hc.request("GET", f"/media/../../etc/passwd?t={token}")
+            resp403 = hc.getresponse()
+            resp403.read()
+            self.assertEqual(resp403.status, 403)
+        finally:
+            hc.close()
+
+    def test_20_cloud_sync_zero_config_kling_and_flow(self) -> None:
+        """Verify Kling & Flow extractors, pre-download catalog reconciliation (0 dup downloads), and zero-clutter UI."""
+        import shutil
+        import cloud_sync
+        import db
+        from tests.generate_synthetic_vault import _write_test_mp4, _write_test_png
+
+        kling_payloads = [
+            {
+                "data": {
+                    "elements": [
+                        {
+                            "id": "el_500",
+                            "name": "CyberHero",
+                            "description": "Character reference portrait @cyberhero",
+                            "resource": {"cover": "https://cdn.example.com/kling_el_500.png"},
+                        }
+                    ],
+                    "works": [
+                        {
+                            "task_id": "kling_work_101",
+                            "prompt": "",
+                            "resource": {"resource": "https://cdn.example.com/kling_101.mp4"},
+                        }
+                    ],
+                }
+            }
+        ]
+        kling_items = cloud_sync.extract_kling_assets_from_payloads(kling_payloads)
+        self.assertGreaterEqual(len(kling_items), 2)
+
+        flow_payloads = [
+            {
+                "generations": [
+                    {
+                        "generationId": "flow_gen_202",
+                        "prompt": "Slow dolly shot over golden dunes",
+                        "videoUrl": "https://cdn.example.com/flow_202.mp4",
+                    }
+                ]
+            }
+        ]
+        flow_items = cloud_sync.extract_flow_assets_from_payloads(
+            flow_payloads,
+            dom_items=[
+                {
+                    "source_id": "google_flow:dom:flow_still_303",
+                    "url": "https://cdn.example.com/flow_303.png",
+                    "prompt": "Warm sunset desert frame",
+                    "media_type": "image",
+                }
+            ],
+        )
+        self.assertGreaterEqual(len(flow_items), 1)
+
+        with tempfile.TemporaryDirectory(prefix="cloud_sync_mock_") as tmp_dl:
+            tmp_dir = Path(tmp_dl)
+            src_mp4_kling = _write_test_mp4(tmp_dir / "src_kling.mp4", 1.2, (80, 120, 210), 1.5)
+            src_mp4_flow = _write_test_mp4(tmp_dir / "src_flow.mp4", 1.2, (210, 140, 40), 2.5)
+            src_png_el = _write_test_png(tmp_dir / "src_el.png", (50, 180, 140), high_detail=True)
+
+            dl_calls = {"count": 0}
+
+            def mock_downloader(url: str, dest_dir: Path, timeout_sec: int = 30, suffix: str = "") -> tuple[Path, str]:
+                dl_calls["count"] += 1
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                if ".png" in url or suffix == ".png":
+                    out = dest_dir / f"dl_{dl_calls['count']}.png"
+                    shutil.copyfile(src_png_el, out)
+                    return out, "image"
+                out = dest_dir / f"dl_{dl_calls['count']}.mp4"
+                shutil.copyfile(src_mp4_kling if "kling" in url else src_mp4_flow, out)
+                return out, "video"
+
+            batch = [
+                {
+                    "source_id": "kling:task:sync_unique_101",
+                    "source_url": "https://cdn.example.com/kling_sync_101.mp4",
+                    "url": "https://cdn.example.com/kling_sync_101.mp4",
+                    "prompt": "",
+                    "platform": "kling",
+                    "media_type": "video",
+                },
+                {
+                    "source_id": "google_flow:gen:sync_unique_202",
+                    "source_url": "https://cdn.example.com/flow_sync_202.mp4",
+                    "url": "https://cdn.example.com/flow_sync_202.mp4",
+                    "prompt": "Flow golden horizon motion shot",
+                    "platform": "google_flow",
+                    "media_type": "video",
+                },
+            ]
+
+            conn = db.get_conn()
+            before_count = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+            res1 = cloud_sync.reconcile_cloud_items(conn, batch, vault_dir=self.vault_dir, downloader=mock_downloader)
+            self.assertEqual(dl_calls["count"], 2)
+            self.assertEqual(res1["imported"], 2)
+            after_count = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+            self.assertEqual(after_count, before_count + 2)
+
+            # Second sync with a newly filled prompt on item 1 MUST NOT re-download anything!
+            batch2 = [
+                {
+                    "source_id": "kling:task:sync_unique_101",
+                    "source_url": "https://cdn.example.com/kling_sync_101.mp4",
+                    "url": "https://cdn.example.com/kling_sync_101.mp4",
+                    "prompt": "Neon rain tracking shot @cyberhero",
+                    "platform": "kling",
+                    "media_type": "video",
+                },
+                batch[1],
+            ]
+            res2 = cloud_sync.reconcile_cloud_items(conn, batch2, vault_dir=self.vault_dir, downloader=mock_downloader)
+            self.assertEqual(dl_calls["count"], 2)  # Zero new downloads!
+            self.assertEqual(res2["imported"], 0)
+            self.assertGreaterEqual(res2["prompts_enriched"], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0], after_count)
+
+            row_enriched = db.find_asset_by_source_or_hash(conn, source_id="kling:task:sync_unique_101")
+            self.assertIsNotNone(row_enriched)
+            self.assertEqual(row_enriched["prompt"], "Neon rain tracking shot @cyberhero")
+            sidecar_enriched = (self.vault_dir / row_enriched["rel_path"]).with_suffix(".txt")
+            self.assertTrue(sidecar_enriched.exists())
+            self.assertEqual(sidecar_enriched.read_text(encoding="utf-8").strip(), "Neon rain tracking shot @cyberhero")
+            conn.close()
+
+        self.assertIsInstance(cloud_sync.is_platform_connected("kling", vault_dir=self.vault_dir), bool)
+
+        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        for forbidden in ("mcp_json_up", "mcp_json_txt", "custom_mcp_dir_inp"):
+            self.assertNotIn(forbidden, ui_txt)
 
 
 if __name__ == "__main__":

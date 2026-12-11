@@ -46,6 +46,10 @@ PROJECTS_DIR = CATALOG_DIR / "projects"
 CACHE_DIR = CATALOG_DIR / "cache"
 SEGMENTS_CACHE_DIR = CACHE_DIR / "segments"
 THUMBS_CACHE_DIR = CACHE_DIR / "thumbs"
+MINI_PREVIEWS_DIR = CACHE_DIR / "mini_previews"
+MCP_TMP_DIR = CACHE_DIR / "mcp_tmp"
+SYNC_PROFILE_DIR = CATALOG_DIR / ".sync_profile"
+SYNC_STATE_PATH = CATALOG_DIR / "cloud_sync_state.json"
 
 SUPPORTED_AUDIO_EXTS = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".aiff"}
 
@@ -66,5 +70,8 @@ def ensure_dirs() -> None:
         CACHE_DIR,
         SEGMENTS_CACHE_DIR,
         THUMBS_CACHE_DIR,
+        MINI_PREVIEWS_DIR,
+        MCP_TMP_DIR,
+        SYNC_PROFILE_DIR,
     ):
         d.mkdir(parents=True, exist_ok=True)

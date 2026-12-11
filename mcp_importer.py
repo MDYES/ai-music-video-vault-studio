@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import config
 import db
@@ -419,6 +419,7 @@ def import_mcp_assets(
     vault_dir: Path | None = None,
     download_timeout: int = 30,
     move_local: bool = False,
+    downloader: Callable[[str, Path, int, str], tuple[Path, str]] | None = None,
 ) -> dict[str, Any]:
     """Import Kling & Google Flow assets + prompts into Vault with 3-layer zero-duplicate safety."""
     v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
@@ -482,7 +483,8 @@ def import_mcp_assets(
 
         try:
             if source_url:
-                temp_file, ext = _download_to_temp(source_url, tmp_dir, download_timeout, media_type)
+                dl_fn = downloader if downloader is not None else _download_to_temp
+                temp_file, ext = dl_fn(source_url, tmp_dir, download_timeout, media_type)
                 work_path = temp_file
             else:
                 work_path = Path(local_path_raw).expanduser().resolve()

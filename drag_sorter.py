@@ -103,3 +103,36 @@ def render_preview_mute_console(
         default=None,
     )
     return res if isinstance(res, dict) else None
+
+
+def render_hyperframes_nle_studio(
+    scenes_payload: list[dict[str, Any]],
+    clips_by_scene: dict[str, list[dict[str, Any]]],
+    tile_size: str = "normal",
+    active_scene_name: str = "",
+    active_file_id: str = "",
+    clip_sec: float = 1.8,
+    still_sec: float = 1.8,
+    max_stills: int = 0,
+    hyperframes_ready: bool = False,
+    key: str = "scene_nle_studio",
+) -> dict[str, Any] | None:
+    """Render unified HyperFrames NLE workspace (Bin + 0ms Live Monitor + Inspector + Timeline)."""
+    comp = _get_component()
+    if comp is None:
+        return None
+    res = comp(
+        mode="nle_studio",
+        scenes=scenes_payload,
+        clips_by_scene=clips_by_scene,
+        tile_size=tile_size,
+        active_scene_name=active_scene_name or "",
+        active_file_id=active_file_id or "",
+        clip_sec=float(clip_sec),
+        still_sec=float(still_sec),
+        max_stills=int(max_stills),
+        hyperframes_ready=bool(hyperframes_ready),
+        key=key,
+        default=None,
+    )
+    return res if isinstance(res, dict) else None

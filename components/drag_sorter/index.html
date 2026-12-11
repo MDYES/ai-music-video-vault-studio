@@ -1550,6 +1550,511 @@
       grid-template-columns: 1fr 1fr;
     }
   }
+
+  /* ---- UNIFIED HYPERFRAMES NLE STUDIO MODE ---- */
+  .nle-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    color: #f5f5f5;
+  }
+
+  .nle-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    background: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 10px;
+    padding: 7px 10px;
+  }
+
+  .nle-scene-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    flex: 1;
+    min-width: 200px;
+    padding: 2px 0;
+  }
+
+  .nle-pill {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid #2a2a2a;
+    background: #1a1a1a;
+    color: #d4d4d4;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.14s ease;
+  }
+
+  .nle-pill:hover {
+    border-color: #3f3f46;
+    color: #ffffff;
+  }
+
+  .nle-pill.active {
+    background: #0d2129;
+    border: 1.5px solid #22d3ee;
+    color: #ffffff;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.15);
+  }
+
+  .nle-pill-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .nle-pill-cnt {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: #a0a0a0;
+  }
+
+  .nle-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .nle-btn-ghost {
+    appearance: none;
+    border: 1px solid #2a2a2a;
+    background: #1a1a1a;
+    color: #e5e5e5;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+
+  .nle-btn-ghost:hover {
+    border-color: #22d3ee;
+    color: #ffffff;
+  }
+
+  .nle-btn-ghost.on {
+    background: #0d2129;
+    border-color: #22d3ee;
+    color: #67e8f9;
+  }
+
+  .nle-main-grid {
+    display: grid;
+    grid-template-columns: minmax(310px, 1.15fr) minmax(320px, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+
+  .nle-bin-panel {
+    background: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .nle-bin-scroll {
+    max-height: 540px;
+    overflow-y: auto;
+    padding-right: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .nle-row-hidden {
+    display: none !important;
+  }
+
+  .nle-bin-panel .scene-row {
+    background: #0f0f0f;
+    border: 1px solid #262626;
+    border-left-width: 3px;
+    padding: 8px;
+  }
+
+  .nle-bin-panel .clip-grid {
+    grid-template-columns: repeat(auto-fill, minmax(146px, 1fr));
+    gap: 8px;
+    padding: 6px;
+  }
+
+  .nle-bin-panel .clip-tile.tile-active {
+    border: 2px solid #22d3ee !important;
+    box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.22) !important;
+    background: #0d2129 !important;
+  }
+
+  .nle-monitor-panel {
+    background: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 8px;
+  }
+
+  .nle-mon-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    background: #101010;
+    border-bottom: 1px solid #2a2a2a;
+  }
+
+  .nle-mode-tabs {
+    display: inline-flex;
+    background: #1a1a1a;
+    border: 1px solid #2a2a2a;
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .nle-mode-tab {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: #a0a0a0;
+    border-radius: 5px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .nle-mode-tab.active {
+    background: #22d3ee;
+    color: #051318;
+    font-weight: 700;
+  }
+
+  .nle-timecode {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: #22d3ee;
+    white-space: nowrap;
+  }
+
+  .nle-stage {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #050505;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .nle-stage video,
+  .nle-stage img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    background: #050505;
+  }
+
+  .nle-stage-badge {
+    position: absolute;
+    top: 8px;
+    left: 10px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(10, 10, 10, 0.82);
+    border: 1px solid rgba(34, 211, 238, 0.55);
+    color: #f5f5f5;
+    font-size: 11px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+
+  .nle-stage-badge.is-still {
+    border-color: rgba(245, 158, 11, 0.70);
+    color: #fde68a;
+  }
+
+  .nle-stage-play-ov {
+    position: absolute;
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background: rgba(10, 10, 10, 0.78);
+    border: 1.5px solid #22d3ee;
+    color: #ffffff;
+    font-size: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    transition: opacity 0.15s ease;
+  }
+
+  .nle-stage-play-ov.hidden {
+    opacity: 0;
+  }
+
+  .nle-transport {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    background: #101010;
+    border-top: 1px solid #242424;
+    border-bottom: 1px solid #242424;
+  }
+
+  .nle-tr-btn {
+    appearance: none;
+    border: 1px solid #2a2a2a;
+    background: #1a1a1a;
+    color: #f5f5f5;
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .nle-tr-btn:hover {
+    border-color: #22d3ee;
+  }
+
+  .nle-tr-btn.primary {
+    background: #22d3ee;
+    border-color: #22d3ee;
+    color: #04141a;
+    font-weight: 700;
+  }
+
+  .nle-scrub {
+    flex: 1;
+    accent-color: #22d3ee;
+    cursor: pointer;
+    min-width: 60px;
+  }
+
+  .nle-inspector {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .nle-insp-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .nle-insp-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #ffffff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 260px;
+  }
+
+  .nle-insp-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: #a0a0a0;
+  }
+
+  .nle-meta-chip {
+    background: #1a1a1a;
+    border: 1px solid #2a2a2a;
+    border-radius: 5px;
+    padding: 2px 6px;
+    color: #d4d4d4;
+  }
+
+  .nle-prompt-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .nle-prompt-input {
+    width: 100%;
+    min-height: 58px;
+    resize: vertical;
+    background: #0c0c0c;
+    border: 1px solid #2a2a2a;
+    border-radius: 7px;
+    padding: 7px 9px;
+    color: #f5f5f5;
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.4;
+    user-select: text !important;
+    -webkit-user-select: text !important;
+  }
+
+  .nle-prompt-input:focus {
+    outline: none;
+    border-color: #22d3ee;
+  }
+
+  .nle-prompt-save {
+    align-self: flex-end;
+    appearance: none;
+    border: 1px solid #2a2a2a;
+    background: #1a1a1a;
+    color: #d4d4d4;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .nle-prompt-save.dirty {
+    background: #22d3ee;
+    border-color: #22d3ee;
+    color: #041318;
+    font-weight: 700;
+  }
+
+  .nle-timeline-panel {
+    background: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 10px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .nle-tl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: #a0a0a0;
+  }
+
+  .nle-tl-track {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    overflow-x: auto;
+    padding: 8px 6px 10px 6px;
+    background: #0a0a0a;
+    border: 1px solid #222222;
+    border-radius: 8px;
+    min-height: 62px;
+  }
+
+  .nle-tl-block {
+    position: relative;
+    flex-shrink: 0;
+    min-width: 78px;
+    background: #18181b;
+    border: 1px solid #2e2e34;
+    border-top: 3px solid #22d3ee;
+    border-radius: 6px;
+    padding: 5px 7px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+
+  .nle-tl-block.is-still {
+    border-top-color: #f59e0b;
+  }
+
+  .nle-tl-block.tl-muted {
+    opacity: 0.42;
+    border-style: dashed;
+    background: #161012;
+  }
+
+  .nle-tl-block.tl-active {
+    border: 2px solid #22d3ee !important;
+    background: #0e242c;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.22);
+  }
+
+  .nle-tl-row1 {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: #e5e5e5;
+  }
+
+  .nle-tl-name {
+    font-size: 10px;
+    color: #a3a3a3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .nle-playhead-bar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: #22d3ee;
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.9);
+    pointer-events: none;
+    display: none;
+    z-index: 6;
+  }
+
+  @media (max-width: 900px) {
+    .nle-main-grid {
+      grid-template-columns: 1fr;
+    }
+    .nle-monitor-panel {
+      position: static;
+    }
+  }
 </style>
 </head>
 <body>
@@ -1668,6 +2173,9 @@
       }
     });
     updatePendingUI();
+    if (currentArgs.mode === "nle_studio" && typeof window.__nleSyncFromDom === "function") {
+      window.__nleSyncFromDom();
+    }
   }
 
   function commitLayout() {
@@ -1736,6 +2244,9 @@
     Array.from(root.querySelectorAll(".console-card")).forEach(c => {
       c.classList.toggle("cc-selected", Boolean(activeFileId) && c.dataset.fileId === activeFileId);
     });
+    Array.from(root.querySelectorAll(".nle-tl-block")).forEach(b => {
+      b.classList.toggle("tl-active", Boolean(activeFileId) && b.dataset.fileId === activeFileId);
+    });
   }
 
   function sceneNameOf(el) {
@@ -1745,6 +2256,10 @@
 
   function selectSceneByName(nm) {
     if (!nm || currentArgs.mode === "scene_clips") return;
+    if (currentArgs.mode === "nle_studio" && typeof window.__nleActivateScene === "function") {
+      window.__nleActivateScene(nm);
+      return;
+    }
     if (nm === activeSceneName) return;
     activeSceneName = nm;
     setActiveSceneUI(activeSceneName);
@@ -1757,6 +2272,10 @@
 
   function selectClipById(fileId, sceneName) {
     if (!fileId) return;
+    if (currentArgs.mode === "nle_studio" && typeof window.__nleSelectClip === "function") {
+      window.__nleSelectClip(fileId, sceneName, true);
+      return;
+    }
     setActiveClipUI(fileId);
     if (sceneName) {
       activeSceneName = sceneName;
@@ -1853,6 +2372,14 @@
         row.classList.add("drop-target-clip");
         activeDrag.dropTarget = { type: "row", el: row };
       }
+    } else if (activeDrag.kind === "tl_block") {
+      const blk = hit.closest ? hit.closest(".nle-tl-block") : null;
+      if (blk && blk !== activeDrag.el && root.contains(blk)) {
+        const rect = blk.getBoundingClientRect();
+        const pos = (e.clientX < rect.left + rect.width * 0.5) ? "before" : "after";
+        blk.classList.add(pos === "before" ? "drop-before" : "drop-after");
+        activeDrag.dropTarget = { type: "tl_block", el: blk, pos: pos };
+      }
     } else if (activeDrag.kind === "scene") {
       const row = hit.closest ? hit.closest(".scene-row[data-scene-id]") : null;
       if (row && row !== activeDrag.el && root.contains(row)) {
@@ -1885,6 +2412,18 @@
             grid.appendChild(drag.el);
           }
         }
+      } else if (drag.kind === "tl_block" && drag.dropTarget.type === "tl_block") {
+        const srcFid = drag.el.dataset.fileId;
+        const tgtFid = drag.dropTarget.el.dataset.fileId;
+        const srcTile = srcFid ? root.querySelector('.clip-tile[data-file-id="' + srcFid + '"]') : null;
+        const tgtTile = tgtFid ? root.querySelector('.clip-tile[data-file-id="' + tgtFid + '"]') : null;
+        if (srcTile && tgtTile && tgtTile.parentElement) {
+          if (drag.dropTarget.pos === "before") {
+            tgtTile.parentElement.insertBefore(srcTile, tgtTile);
+          } else {
+            tgtTile.parentElement.insertBefore(srcTile, tgtTile.nextSibling);
+          }
+        }
       } else if (drag.kind === "scene" && drag.dropTarget.type === "scene") {
         const targetRow = drag.dropTarget.el;
         if (drag.dropTarget.pos === "before") {
@@ -1902,6 +2441,10 @@
         if (drag.el && drag.el.dataset.fileId) {
           setActiveClipUI(drag.el.dataset.fileId);
         }
+      } else if (drag.kind === "tl_block") {
+        if (drag.el && drag.el.dataset.fileId) {
+          setActiveClipUI(drag.el.dataset.fileId);
+        }
       } else if (drag.kind === "scene" && drag.el && drag.el.dataset.sceneName) {
         activeSceneName = drag.el.dataset.sceneName;
       }
@@ -1910,6 +2453,10 @@
       sendHeight();
       if (snapshotOrder() !== beforeSnap) {
         scheduleAutoSave(600);
+      }
+    } else if (drag.kind === "tl_block" && drag.el && drag.el.dataset.fileId) {
+      if (typeof window.__nleSelectClip === "function") {
+        window.__nleSelectClip(drag.el.dataset.fileId, activeSceneName, true);
       }
     } else if (drag.kind === "clip" && drag.el && drag.el.dataset.fileId) {
       selectClipById(drag.el.dataset.fileId, sceneNameOf(drag.el));
@@ -2022,6 +2569,9 @@
       if (touched) activeSceneName = touched;
       setActiveSceneUI(activeSceneName);
       renumberDOM();
+      if (currentArgs.mode === "nle_studio" && typeof window.__nleOnClipMute === "function") {
+        window.__nleOnClipMute(clip.file_id, nextMuted);
+      }
       if (orderClean && currentArgs.mode !== "scene_clips") {
         clearMuteTimer();
         beforeSnap = snapshotOrder();
@@ -2991,11 +3541,895 @@
     setTimeout(sendHeight, 80);
   }
 
+  let nleShowAllScenes = false;
+  let nlePlayMode = "clip";
+  let nleKeyHookInstalled = false;
+  let nleMonitorMuted = false;
+
+  function renderNleStudio(args) {
+    clearMuteTimer();
+    cleanupDrag();
+    currentArgs = args || {};
+    root.innerHTML = "";
+    const tileSz = currentArgs.tile_size || "normal";
+    root.dataset.tileSize = tileSz;
+    root.dataset.nleLayout = "1";
+
+    const scenes = Array.isArray(currentArgs.scenes) ? currentArgs.scenes : [];
+    const clipsMap = currentArgs.clips_by_scene || {};
+    const clipSec = Number(currentArgs.clip_sec || 1.8);
+    const stillSec = Number(currentArgs.still_sec || 1.8);
+
+    const nleClipById = {};
+    Object.keys(clipsMap).forEach(scNm => {
+      (clipsMap[scNm] || []).forEach(c => {
+        if (c && c.file_id) {
+          nleClipById[c.file_id] = Object.assign({}, c, { scene_label: scNm });
+        }
+      });
+    });
+
+    if (currentArgs.active_scene_name !== undefined && currentArgs.active_scene_name !== null && currentArgs.active_scene_name !== "") {
+      activeSceneName = String(currentArgs.active_scene_name);
+    }
+    if (!activeSceneName && scenes.length > 0) {
+      activeSceneName = scenes[0].name;
+    }
+
+    if (currentArgs.active_file_id) {
+      activeFileId = String(currentArgs.active_file_id);
+    }
+    if (!activeFileId || !nleClipById[activeFileId]) {
+      const firstList = clipsMap[activeSceneName] || [];
+      if (firstList.length > 0) {
+        activeFileId = firstList[0].file_id;
+      } else {
+        const allKeys = Object.keys(nleClipById);
+        activeFileId = allKeys.length > 0 ? allKeys[0] : "";
+      }
+    }
+
+    const shell = document.createElement("div");
+    shell.className = "nle-shell";
+
+    // --- 1. TOP BAR ---
+    const topbar = document.createElement("div");
+    topbar.className = "nle-topbar";
+
+    const pillsWrap = document.createElement("div");
+    pillsWrap.className = "nle-scene-pills";
+
+    const topStats = document.createElement("span");
+    topStats.className = "nle-timecode";
+
+    const topActions = document.createElement("div");
+    topActions.className = "nle-top-actions";
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = "nle-btn-ghost" + (nleShowAllScenes ? " on" : "");
+    allBtn.textContent = nleShowAllScenes ? "⊞ Alleen actieve scène" : "⊞ Alle scènes (sleep tussen scènes)";
+    allBtn.title = "Schakel tussen rustige weergave van één scène en alle scènes om clips ertussen te slepen";
+
+    const vidFirstBtn = document.createElement("button");
+    vidFirstBtn.type = "button";
+    vidFirstBtn.className = "nle-btn-ghost";
+    vidFirstBtn.textContent = "✨ Video's eerst";
+    vidFirstBtn.addEventListener("click", sortVideosFirst);
+
+    const saveStatus = document.createElement("button");
+    saveStatus.type = "button";
+    saveStatus.className = "btn-save";
+    saveStatus.textContent = "✓ Gesynchroniseerd";
+    saveStatus.addEventListener("click", function() { commitLayout(); });
+
+    topActions.appendChild(allBtn);
+    topActions.appendChild(vidFirstBtn);
+    topActions.appendChild(topStats);
+    topActions.appendChild(saveStatus);
+    topbar.appendChild(pillsWrap);
+    topbar.appendChild(topActions);
+    shell.appendChild(topbar);
+
+    // --- 2. MAIN 2-COLUMN NLE WORKSPACE ---
+    const mainGrid = document.createElement("div");
+    mainGrid.className = "nle-main-grid";
+
+    // Left: Scène & Clip Bin
+    const binPanel = document.createElement("div");
+    binPanel.className = "nle-bin-panel";
+    const binScroll = document.createElement("div");
+    binScroll.className = "nle-bin-scroll";
+
+    scenes.forEach(function(sc, sIdx) {
+      const scClips = clipsMap[sc.name] || [];
+      binScroll.appendChild(makeSceneRow(sc, sIdx, scClips, false));
+    });
+    const unassignedClips = clipsMap[""] || [];
+    binScroll.appendChild(
+      makeSceneRow(
+        {
+          scene_id: "",
+          name: "Niet ingedeeld (sleep hiervandaan naar een scène)",
+          color: "#64748b",
+          notes: ""
+        },
+        scenes.length,
+        unassignedClips,
+        true
+      )
+    );
+    binPanel.appendChild(binScroll);
+    mainGrid.appendChild(binPanel);
+
+    // Right: Fixed 16:9 Monitor + Transport + Active Clip Inspector
+    const monPanel = document.createElement("div");
+    monPanel.className = "nle-monitor-panel";
+
+    const monHead = document.createElement("div");
+    monHead.className = "nle-mon-head";
+
+    const modeTabs = document.createElement("div");
+    modeTabs.className = "nle-mode-tabs";
+    const tabClip = document.createElement("button");
+    tabClip.type = "button";
+    tabClip.className = "nle-mode-tab" + (nlePlayMode === "clip" ? " active" : "");
+    tabClip.textContent = "🎬 Actieve Clip";
+    const tabScene = document.createElement("button");
+    tabScene.type = "button";
+    tabScene.className = "nle-mode-tab" + (nlePlayMode === "scene" ? " active" : "");
+    tabScene.textContent = "▶ Hele Scène";
+    modeTabs.appendChild(tabClip);
+    modeTabs.appendChild(tabScene);
+
+    const tcEl = document.createElement("span");
+    tcEl.className = "nle-timecode";
+    tcEl.textContent = "00:00.0 / 00:00.0";
+
+    monHead.appendChild(modeTabs);
+    monHead.appendChild(tcEl);
+    monPanel.appendChild(monHead);
+
+    const stage = document.createElement("div");
+    stage.className = "nle-stage";
+
+    const stageVideo = document.createElement("video");
+    stageVideo.playsInline = true;
+    stageVideo.preload = "auto";
+    stageVideo.style.display = "none";
+
+    const stageImg = document.createElement("img");
+    stageImg.style.display = "none";
+
+    const stageEmpty = document.createElement("div");
+    stageEmpty.className = "thumb-fallback";
+    stageEmpty.textContent = "Klik een clip links voor directe preview";
+
+    const stageBadge = document.createElement("span");
+    stageBadge.className = "nle-stage-badge";
+
+    const playOverlay = document.createElement("div");
+    playOverlay.className = "nle-stage-play-ov hidden";
+    playOverlay.textContent = "▶";
+
+    stage.appendChild(stageVideo);
+    stage.appendChild(stageImg);
+    stage.appendChild(stageEmpty);
+    stage.appendChild(stageBadge);
+    stage.appendChild(playOverlay);
+    monPanel.appendChild(stage);
+
+    // Transport Controls
+    const trBar = document.createElement("div");
+    trBar.className = "nle-transport";
+
+    const btnPrev = document.createElement("button");
+    btnPrev.type = "button";
+    btnPrev.className = "nle-tr-btn";
+    btnPrev.textContent = "◀";
+    btnPrev.title = "Vorige clip (←)";
+
+    const btnPlay = document.createElement("button");
+    btnPlay.type = "button";
+    btnPlay.className = "nle-tr-btn primary";
+    btnPlay.textContent = "▶";
+    btnPlay.title = "Afspelen / Pauze (Spatie)";
+
+    const btnNext = document.createElement("button");
+    btnNext.type = "button";
+    btnNext.className = "nle-tr-btn";
+    btnNext.textContent = "▶|";
+    btnNext.title = "Volgende clip (→)";
+
+    const btnAudio = document.createElement("button");
+    btnAudio.type = "button";
+    btnAudio.className = "nle-tr-btn";
+    btnAudio.textContent = nleMonitorMuted ? "🔇" : "🔊";
+    btnAudio.title = "Geluid in Monitor aan/uit";
+
+    const scrub = document.createElement("input");
+    scrub.type = "range";
+    scrub.className = "nle-scrub";
+    scrub.min = "0";
+    scrub.max = "1";
+    scrub.step = "0.02";
+    scrub.value = "0";
+
+    trBar.appendChild(btnPrev);
+    trBar.appendChild(btnPlay);
+    trBar.appendChild(btnNext);
+    trBar.appendChild(btnAudio);
+    trBar.appendChild(scrub);
+    monPanel.appendChild(trBar);
+
+    // Inspector for Active Clip
+    const insp = document.createElement("div");
+    insp.className = "nle-inspector";
+
+    const inspRowTop = document.createElement("div");
+    inspRowTop.className = "nle-insp-row";
+
+    const inspTitle = document.createElement("div");
+    inspTitle.className = "nle-insp-title";
+    inspTitle.textContent = "Geen clip geselecteerd";
+
+    const inspBtns = document.createElement("div");
+    inspBtns.style.display = "flex";
+    inspBtns.style.gap = "6px";
+
+    const inspMuteBtn = document.createElement("button");
+    inspMuteBtn.type = "button";
+    inspMuteBtn.className = "console-mute-btn is-on";
+
+    const inspSoloBtn = document.createElement("button");
+    inspSoloBtn.type = "button";
+    inspSoloBtn.className = "console-solo-btn";
+    inspSoloBtn.textContent = "S";
+    inspSoloBtn.title = "Solo: speel alleen deze clip in de scène";
+
+    inspBtns.appendChild(inspMuteBtn);
+    inspBtns.appendChild(inspSoloBtn);
+    inspRowTop.appendChild(inspTitle);
+    inspRowTop.appendChild(inspBtns);
+    insp.appendChild(inspRowTop);
+
+    const inspMeta = document.createElement("div");
+    inspMeta.className = "nle-insp-meta";
+    insp.appendChild(inspMeta);
+
+    const promptWrap = document.createElement("div");
+    promptWrap.className = "nle-prompt-wrap";
+    const promptTa = document.createElement("textarea");
+    promptTa.className = "nle-prompt-input";
+    promptTa.placeholder = "Prompt / AI-beschrijving van deze clip...";
+    const promptSaveBtn = document.createElement("button");
+    promptSaveBtn.type = "button";
+    promptSaveBtn.className = "nle-prompt-save";
+    promptSaveBtn.textContent = "💾 Prompt opslaan";
+    promptWrap.appendChild(promptTa);
+    promptWrap.appendChild(promptSaveBtn);
+    insp.appendChild(promptWrap);
+
+    monPanel.appendChild(insp);
+    mainGrid.appendChild(monPanel);
+    shell.appendChild(mainGrid);
+
+    // --- 3. BOTTOM HORIZONTAL TIMELINE TRACK ---
+    const tlPanel = document.createElement("div");
+    tlPanel.className = "nle-timeline-panel";
+
+    const tlHead = document.createElement("div");
+    tlHead.className = "nle-tl-head";
+    const tlTitle = document.createElement("span");
+    tlTitle.textContent = "TIMELINE";
+    const tlDurInfo = document.createElement("span");
+    tlDurInfo.textContent = "0.0s totaal";
+    tlHead.appendChild(tlTitle);
+    tlHead.appendChild(tlDurInfo);
+    tlPanel.appendChild(tlHead);
+
+    const tlTrack = document.createElement("div");
+    tlTrack.className = "nle-tl-track";
+    const playheadBar = document.createElement("div");
+    playheadBar.className = "nle-playhead-bar";
+    tlTrack.appendChild(playheadBar);
+    tlPanel.appendChild(tlTrack);
+    shell.appendChild(tlPanel);
+
+    root.appendChild(shell);
+
+    // --- RUNTIME HELPERS INSIDE NLE ---
+    let nlePlaying = false;
+    let nleSeqIdx = -1;
+    let nleStillTimer = null;
+    let savedPromptRef = "";
+
+    function stopStillPlayback() {
+      if (nleStillTimer) {
+        clearInterval(nleStillTimer);
+        nleStillTimer = null;
+      }
+    }
+
+    function fmtTc(sec) {
+      const s = Math.max(0, Number(sec || 0));
+      const mins = Math.floor(s / 60);
+      const rem = (s % 60).toFixed(1).padStart(4, "0");
+      return String(mins).padStart(2, "0") + ":" + rem;
+    }
+
+    function effectiveDur(clip) {
+      if (!clip) return 1.8;
+      if (clip.media_type === "image") return Math.max(0.4, stillSec);
+      const raw = Number(clip.duration_sec || 0);
+      return raw > 0 ? raw : Math.max(0.5, clipSec);
+    }
+
+    function getSceneDOMRow(scNm) {
+      const rows = Array.from(binScroll.querySelectorAll(".scene-row"));
+      return rows.find(r => (r.dataset.sceneName || "") === (scNm || "")) || null;
+    }
+
+    function getDomClipsForScene(scNm) {
+      const row = getSceneDOMRow(scNm);
+      if (!row) return [];
+      return Array.from(row.querySelectorAll(".clip-tile")).map(t => {
+        const fid = t.dataset.fileId;
+        const base = nleClipById[fid] || {
+          file_id: fid,
+          filename: fid,
+          media_type: t.dataset.mediaType || "video",
+          duration_sec: Number(t.dataset.durationSec || 0),
+          preview_muted: t.dataset.muted === "1",
+          scene_label: scNm || ""
+        };
+        base.preview_muted = t.dataset.muted === "1";
+        base.scene_label = scNm || "";
+        return base;
+      });
+    }
+
+    function getActiveSequenceList() {
+      const rawList = getDomClipsForScene(activeSceneName);
+      return rawList.filter(c => !c.preview_muted);
+    }
+
+    function refreshBinVisibility() {
+      const rows = Array.from(binScroll.querySelectorAll(".scene-row"));
+      rows.forEach(r => {
+        const nm = r.dataset.sceneName || "";
+        const hide = !nleShowAllScenes && nm !== (activeSceneName || "");
+        r.classList.toggle("nle-row-hidden", hide);
+      });
+      allBtn.classList.toggle("on", nleShowAllScenes);
+      allBtn.textContent = nleShowAllScenes ? "⊞ Alleen actieve scène" : "⊞ Alle scènes (sleep tussen scènes)";
+    }
+
+    function renderTopPills() {
+      pillsWrap.innerHTML = "";
+      scenes.forEach(function(sc, idx) {
+        const clips = getDomClipsForScene(sc.name);
+        const actCnt = clips.filter(c => !c.preview_muted).length;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "nle-pill" + (sc.name === activeSceneName ? " active" : "");
+        btn.innerHTML =
+          '<span class="nle-pill-dot" style="background:' + (sc.color || "#22d3ee") + ';"></span>' +
+          '<span>' + (idx + 1) + ". " + sc.name.slice(0, 22) + "</span>" +
+          '<span class="nle-pill-cnt">(' + actCnt + ")</span>";
+        btn.addEventListener("click", function() {
+          window.__nleActivateScene(sc.name);
+        });
+        pillsWrap.appendChild(btn);
+      });
+      const unClips = getDomClipsForScene("");
+      if (unClips.length > 0 || activeSceneName === "") {
+        const btnU = document.createElement("button");
+        btnU.type = "button";
+        btnU.className = "nle-pill" + (activeSceneName === "" ? " active" : "");
+        btnU.innerHTML =
+          '<span class="nle-pill-dot" style="background:#64748b;"></span>' +
+          '<span>Niet ingedeeld</span>' +
+          '<span class="nle-pill-cnt">(' + unClips.length + ")</span>";
+        btnU.addEventListener("click", function() {
+          window.__nleActivateScene("");
+        });
+        pillsWrap.appendChild(btnU);
+      }
+
+      const actList = getDomClipsForScene(activeSceneName);
+      const unmuted = actList.filter(c => !c.preview_muted);
+      const totD = unmuted.reduce((acc, c) => acc + effectiveDur(c), 0);
+      const mutedCnt = actList.length - unmuted.length;
+      topStats.textContent = mutedCnt > 0
+        ? (unmuted.length + " actief · " + mutedCnt + " gemute · " + totD.toFixed(1) + "s")
+        : (unmuted.length + " clips · " + totD.toFixed(1) + "s");
+    }
+
+    function updateInspectorUI(clip) {
+      if (!clip) {
+        inspTitle.textContent = "Geen clip geselecteerd";
+        inspMeta.innerHTML = "";
+        promptTa.value = "";
+        savedPromptRef = "";
+        promptSaveBtn.classList.remove("dirty");
+        return;
+      }
+      const list = getDomClipsForScene(clip.scene_label || activeSceneName);
+      const slotPos = list.findIndex(c => c.file_id === clip.file_id) + 1;
+      const prefix = slotPos > 0 ? ("#" + slotPos + " · ") : "";
+      inspTitle.textContent = prefix + (clip.filename || clip.file_id);
+
+      inspMeta.innerHTML = "";
+      const metaItems = [
+        clip.media_type === "image" ? "📷 STILL" : "🎬 VIDEO",
+        String(clip.platform || "vault").toUpperCase(),
+        clip.media_type === "image" ? ("Still " + stillSec.toFixed(1) + "s") : (effectiveDur(clip).toFixed(1) + "s"),
+      ];
+      if (clip.resolution) metaItems.push(String(clip.resolution));
+      if (clip.auto_motion_energy) metaItems.push("E:" + clip.auto_motion_energy);
+      metaItems.forEach(txt => {
+        const ch = document.createElement("span");
+        ch.className = "nle-meta-chip";
+        ch.textContent = txt;
+        inspMeta.appendChild(ch);
+      });
+
+      const isM = Boolean(clip.preview_muted);
+      inspMuteBtn.className = "console-mute-btn " + (isM ? "is-muted" : "is-on");
+      inspMuteBtn.innerHTML =
+        '<span class="console-led ' + (isM ? "led-muted" : "led-on") + '"></span>' +
+        '<span>' + (isM ? "GEMUTE" : "AAN") + "</span>";
+
+      const unmutedCount = list.filter(c => !c.preview_muted).length;
+      const isSolo = !isM && unmutedCount === 1;
+      inspSoloBtn.className = "console-solo-btn" + (isSolo ? " solo-active" : "");
+
+      const curP = String(clip.prompt || "");
+      promptTa.value = curP;
+      savedPromptRef = curP;
+      promptSaveBtn.textContent = "💾 Prompt opslaan";
+      promptSaveBtn.classList.remove("dirty");
+    }
+
+    function updatePlayBtnState() {
+      btnPlay.textContent = nlePlaying ? "⏸" : "▶";
+      playOverlay.classList.toggle("hidden", nlePlaying);
+    }
+
+    function showClipOnMonitor(clip, autoPlay) {
+      stopStillPlayback();
+      if (!clip) {
+        stageVideo.pause();
+        stageVideo.removeAttribute("src");
+        stageVideo.style.display = "none";
+        stageImg.style.display = "none";
+        stageEmpty.style.display = "flex";
+        stageBadge.textContent = "Geen clip";
+        nlePlaying = false;
+        updatePlayBtnState();
+        return;
+      }
+      stageEmpty.style.display = "none";
+      const isStill = clip.media_type === "image";
+      stageBadge.className = "nle-stage-badge" + (isStill ? " is-still" : "");
+      stageBadge.textContent = (isStill ? "📷 STILL · " : "🎬 VIDEO · ") + (clip.filename || clip.file_id).slice(0, 26);
+
+      if (!isStill && clip.media_url) {
+        stageImg.style.display = "none";
+        stageVideo.style.display = "block";
+        stageVideo.muted = nleMonitorMuted;
+        if (stageVideo.dataset.loadedUrl !== clip.media_url) {
+          stageVideo.dataset.loadedUrl = clip.media_url;
+          stageVideo.src = clip.media_url;
+          stageVideo.load();
+        } else {
+          try { stageVideo.currentTime = 0; } catch (_e) {}
+        }
+        scrub.max = String(Math.max(0.5, effectiveDur(clip)));
+        scrub.value = "0";
+        tcEl.textContent = fmtTc(0) + " / " + fmtTc(effectiveDur(clip));
+        if (autoPlay) {
+          nlePlaying = true;
+          stageVideo.play().catch(function() {
+            nlePlaying = false;
+            updatePlayBtnState();
+          });
+        } else {
+          stageVideo.pause();
+          nlePlaying = false;
+        }
+      } else {
+        stageVideo.pause();
+        stageVideo.style.display = "none";
+        stageImg.style.display = "block";
+        stageImg.src = (isStill ? (clip.media_url || clip.thumb) : clip.thumb) || "";
+        const sDur = effectiveDur(clip);
+        scrub.max = String(sDur);
+        scrub.value = "0";
+        tcEl.textContent = fmtTc(0) + " / " + fmtTc(sDur);
+        if (autoPlay && nlePlayMode === "scene") {
+          nlePlaying = true;
+          let elapsed = 0;
+          nleStillTimer = setInterval(function() {
+            elapsed += 0.1;
+            scrub.value = String(Math.min(sDur, elapsed));
+            tcEl.textContent = fmtTc(elapsed) + " / " + fmtTc(sDur);
+            if (elapsed >= sDur) {
+              stopStillPlayback();
+              advanceSequence();
+            }
+          }, 100);
+        } else {
+          nlePlaying = false;
+        }
+      }
+      updatePlayBtnState();
+    }
+
+    function advanceSequence() {
+      const seq = getActiveSequenceList();
+      if (seq.length === 0) {
+        nlePlaying = false;
+        updatePlayBtnState();
+        return;
+      }
+      if (nlePlayMode === "clip") {
+        nlePlaying = false;
+        updatePlayBtnState();
+        return;
+      }
+      const curPos = seq.findIndex(c => c.file_id === activeFileId);
+      const nextPos = curPos >= 0 ? (curPos + 1) : 0;
+      if (nextPos >= seq.length) {
+        // Loop cleanly back to start of scene or pause at end
+        nlePlaying = false;
+        updatePlayBtnState();
+        return;
+      }
+      const nextClip = seq[nextPos];
+      nleSeqIdx = nextPos;
+      setActiveClipUI(nextClip.file_id);
+      updateInspectorUI(nextClip);
+      showClipOnMonitor(nextClip, true);
+    }
+
+    stageVideo.addEventListener("timeupdate", function() {
+      const d = stageVideo.duration && isFinite(stageVideo.duration) ? stageVideo.duration : Number(scrub.max || 1);
+      if (scrub.max !== String(d)) scrub.max = String(Math.max(0.1, d));
+      scrub.value = String(stageVideo.currentTime || 0);
+      tcEl.textContent = fmtTc(stageVideo.currentTime || 0) + " / " + fmtTc(d);
+
+      // Update horizontal playhead over active timeline block
+      const blk = tlTrack.querySelector('.nle-tl-block[data-file-id="' + activeFileId + '"]');
+      if (blk && d > 0) {
+        const frac = Math.max(0, Math.min(1, (stageVideo.currentTime || 0) / d));
+        playheadBar.style.display = "block";
+        playheadBar.style.left = Math.round(blk.offsetLeft + blk.offsetWidth * frac) + "px";
+      }
+    });
+
+    stageVideo.addEventListener("ended", function() {
+      if (nlePlayMode === "scene") {
+        advanceSequence();
+      } else {
+        nlePlaying = false;
+        updatePlayBtnState();
+      }
+    });
+
+    function renderTimelineTrack() {
+      Array.from(tlTrack.querySelectorAll(".nle-tl-block, .nle-tl-empty")).forEach(el => el.remove());
+      const scClips = getDomClipsForScene(activeSceneName);
+      tlTitle.textContent = "TIMELINE · " + (activeSceneName || "Niet ingedeeld").toUpperCase();
+      if (scClips.length === 0) {
+        const emp = document.createElement("span");
+        emp.className = "nle-tl-empty";
+        emp.style.color = "#737373";
+        emp.style.fontSize = "11px";
+        emp.style.alignSelf = "center";
+        emp.style.padding = "0 10px";
+        emp.textContent = "Geen clips in deze scène — klik op 'Alle scènes' om clips hierheen te slepen.";
+        tlTrack.appendChild(emp);
+        tlDurInfo.textContent = "0.0s actief";
+        playheadBar.style.display = "none";
+        return;
+      }
+
+      let activeSec = 0;
+      const scObj = scenes.find(s => s.name === activeSceneName);
+      const scColor = scObj ? (scObj.color || "#22d3ee") : "#64748b";
+
+      scClips.forEach(function(clip, idx) {
+        const d = effectiveDur(clip);
+        if (!clip.preview_muted) activeSec += d;
+        const blk = document.createElement("div");
+        blk.className =
+          "nle-tl-block " +
+          (clip.media_type === "image" ? "is-still" : "is-video") +
+          (clip.preview_muted ? " tl-muted" : "") +
+          (clip.file_id === activeFileId ? " tl-active" : "");
+        blk.dataset.fileId = clip.file_id;
+        const pxW = Math.max(82, Math.min(220, Math.round(d * 42)));
+        blk.style.width = pxW + "px";
+        if (clip.media_type !== "image") {
+          blk.style.borderTopColor = scColor;
+        }
+        blk.title = (clip.filename || clip.file_id) + " (" + d.toFixed(1) + "s)";
+
+        const r1 = document.createElement("div");
+        r1.className = "nle-tl-row1";
+        r1.innerHTML =
+          "<span>#" + (idx + 1) + " " + (clip.media_type === "image" ? "📷" : "🎬") + "</span>" +
+          "<span>" + (clip.preview_muted ? "MUTE" : (d.toFixed(1) + "s")) + "</span>";
+        const r2 = document.createElement("div");
+        r2.className = "nle-tl-name";
+        r2.textContent = clip.filename || clip.file_id;
+
+        blk.appendChild(r1);
+        blk.appendChild(r2);
+        blk.addEventListener("pointerdown", function(e) {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          activeDrag = {
+            kind: "tl_block",
+            el: blk,
+            startX: e.clientX,
+            startY: e.clientY,
+            started: false,
+            ghost: null,
+            dropTarget: null
+          };
+        });
+        tlTrack.appendChild(blk);
+      });
+
+      tlDurInfo.textContent = activeSec.toFixed(1) + "s actief (" + scClips.length + " clips)";
+      const curBlk = tlTrack.querySelector('.nle-tl-block[data-file-id="' + activeFileId + '"]');
+      if (curBlk) {
+        playheadBar.style.display = "block";
+        playheadBar.style.left = Math.round(curBlk.offsetLeft) + "px";
+      } else {
+        playheadBar.style.display = "none";
+      }
+    }
+
+    // Wire NLE globals used cleanly by Pointer Event handlers
+    window.__nleSyncFromDom = function() {
+      renderTopPills();
+      renderTimelineTrack();
+      if (activeFileId && nleClipById[activeFileId]) {
+        updateInspectorUI(nleClipById[activeFileId]);
+      }
+    };
+
+    window.__nleActivateScene = function(scNm) {
+      activeSceneName = scNm || "";
+      setActiveSceneUI(activeSceneName);
+      refreshBinVisibility();
+      renderTopPills();
+      const seq = getDomClipsForScene(activeSceneName);
+      const pick = seq.find(c => !c.preview_muted) || seq[0] || null;
+      activeFileId = pick ? pick.file_id : "";
+      setActiveClipUI(activeFileId);
+      updateInspectorUI(pick);
+      showClipOnMonitor(pick, false);
+      renderTimelineTrack();
+      sendHeight();
+    };
+
+    window.__nleSelectClip = function(fid, scNm, autoPlay) {
+      if (scNm !== undefined && scNm !== null && scNm !== activeSceneName) {
+        activeSceneName = scNm;
+        setActiveSceneUI(activeSceneName);
+        refreshBinVisibility();
+      }
+      const clip = nleClipById[fid];
+      if (!clip) return;
+      activeFileId = fid;
+      setActiveClipUI(fid);
+      renderTopPills();
+      updateInspectorUI(clip);
+      showClipOnMonitor(clip, Boolean(autoPlay));
+      renderTimelineTrack();
+    };
+
+    window.__nleOnClipMute = function(fid, nextMuted) {
+      if (nleClipById[fid]) {
+        nleClipById[fid].preview_muted = Boolean(nextMuted);
+      }
+      renderTopPills();
+      renderTimelineTrack();
+      if (fid === activeFileId && nleClipById[fid]) {
+        updateInspectorUI(nleClipById[fid]);
+      }
+    };
+
+    // UI button handlers inside NLE
+    allBtn.addEventListener("click", function() {
+      nleShowAllScenes = !nleShowAllScenes;
+      refreshBinVisibility();
+      sendHeight();
+    });
+
+    tabClip.addEventListener("click", function() {
+      nlePlayMode = "clip";
+      tabClip.classList.add("active");
+      tabScene.classList.remove("active");
+      stopStillPlayback();
+    });
+
+    tabScene.addEventListener("click", function() {
+      nlePlayMode = "scene";
+      tabScene.classList.add("active");
+      tabClip.classList.remove("active");
+      const seq = getActiveSequenceList();
+      if (seq.length > 0) {
+        const firstC = seq[0];
+        window.__nleSelectClip(firstC.file_id, activeSceneName, true);
+      }
+    });
+
+    function togglePlayPause() {
+      const clip = nleClipById[activeFileId];
+      if (!clip) return;
+      if (clip.media_type === "image") {
+        nlePlayMode = "scene";
+        tabScene.classList.add("active");
+        tabClip.classList.remove("active");
+        if (nlePlaying) {
+          stopStillPlayback();
+          nlePlaying = false;
+        } else {
+          showClipOnMonitor(clip, true);
+        }
+        updatePlayBtnState();
+        return;
+      }
+      if (stageVideo.paused) {
+        nlePlaying = true;
+        stageVideo.play().catch(function() { nlePlaying = false; });
+      } else {
+        nlePlaying = false;
+        stageVideo.pause();
+      }
+      updatePlayBtnState();
+    }
+
+    function stepClip(delta) {
+      const list = getDomClipsForScene(activeSceneName);
+      if (list.length === 0) return;
+      const curIdx = list.findIndex(c => c.file_id === activeFileId);
+      const nextIdx = curIdx >= 0 ? (curIdx + delta + list.length) % list.length : 0;
+      window.__nleSelectClip(list[nextIdx].file_id, activeSceneName, true);
+    }
+
+    stage.addEventListener("click", togglePlayPause);
+    btnPlay.addEventListener("click", togglePlayPause);
+    btnPrev.addEventListener("click", function() { stepClip(-1); });
+    btnNext.addEventListener("click", function() { stepClip(1); });
+    btnAudio.addEventListener("click", function() {
+      nleMonitorMuted = !nleMonitorMuted;
+      stageVideo.muted = nleMonitorMuted;
+      btnAudio.textContent = nleMonitorMuted ? "🔇" : "🔊";
+    });
+
+    scrub.addEventListener("input", function() {
+      const t = Number(scrub.value || 0);
+      if (stageVideo.style.display !== "none") {
+        try { stageVideo.currentTime = t; } catch (_e) {}
+      }
+      tcEl.textContent = fmtTc(t) + " / " + fmtTc(Number(scrub.max || 1));
+    });
+
+    inspMuteBtn.addEventListener("click", function() {
+      const clip = nleClipById[activeFileId];
+      if (!clip) return;
+      const nextM = !Boolean(clip.preview_muted);
+      clip.preview_muted = nextM;
+      const tile = root.querySelector('.clip-tile[data-file-id="' + clip.file_id + '"]');
+      if (tile) {
+        tile.dataset.muted = nextM ? "1" : "0";
+        tile.classList.toggle("tile-muted", nextM);
+        const mb = tile.querySelector(".clip-mute-btn");
+        if (mb) {
+          mb.innerHTML = '<span class="led-dot"></span><span>' + (nextM ? "MUTE" : "AAN") + "</span>";
+        }
+      }
+      renumberDOM();
+      window.__nleOnClipMute(clip.file_id, nextM);
+      setValue({
+        action: "toggle_clip_mute",
+        file_id: clip.file_id,
+        muted: nextM,
+        active_scene_name: activeSceneName
+      });
+    });
+
+    inspSoloBtn.addEventListener("click", function() {
+      if (!activeFileId) return;
+      setValue({
+        action: "preview_solo_clip",
+        file_id: activeFileId,
+        active_scene_name: activeSceneName
+      });
+    });
+
+    promptTa.addEventListener("input", function() {
+      const isDirty = promptTa.value !== savedPromptRef;
+      promptSaveBtn.classList.toggle("dirty", isDirty);
+      promptSaveBtn.textContent = isDirty ? "💾 Prompt opslaan *" : "💾 Prompt opslaan";
+    });
+    promptSaveBtn.addEventListener("click", function() {
+      if (!activeFileId) return;
+      const nextP = promptTa.value.trim();
+      if (nleClipById[activeFileId]) {
+        nleClipById[activeFileId].prompt = nextP;
+      }
+      savedPromptRef = nextP;
+      promptSaveBtn.classList.remove("dirty");
+      promptSaveBtn.textContent = "⏳ Opslaan...";
+      setValue({
+        action: "save_clip_prompt",
+        file_id: activeFileId,
+        prompt: nextP,
+        active_scene_name: activeSceneName
+      });
+    });
+
+    window.__nleTogglePlay = togglePlayPause;
+    window.__nleStepClip = stepClip;
+    window.__nleToggleActiveMute = function() { inspMuteBtn.click(); };
+
+    if (!nleKeyHookInstalled) {
+      nleKeyHookInstalled = true;
+      window.addEventListener("keydown", function(e) {
+        if (currentArgs.mode !== "nle_studio") return;
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) {
+          return;
+        }
+        if (e.code === "Space") {
+          e.preventDefault();
+          if (typeof window.__nleTogglePlay === "function") window.__nleTogglePlay();
+        } else if (e.code === "ArrowLeft") {
+          e.preventDefault();
+          if (typeof window.__nleStepClip === "function") window.__nleStepClip(-1);
+        } else if (e.code === "ArrowRight") {
+          e.preventDefault();
+          if (typeof window.__nleStepClip === "function") window.__nleStepClip(1);
+        } else if (e.code === "KeyM") {
+          e.preventDefault();
+          if (typeof window.__nleToggleActiveMute === "function") window.__nleToggleActiveMute();
+        }
+      });
+    }
+
+    // Initial Paint
+    setActiveSceneUI(activeSceneName);
+    refreshBinVisibility();
+    renumberDOM();
+    beforeSnap = snapshotOrder();
+    updatePendingUI();
+    setActiveClipUI(activeFileId);
+    renderTopPills();
+    const initClip = nleClipById[activeFileId] || null;
+    updateInspectorUI(initClip);
+    showClipOnMonitor(initClip, false);
+    renderTimelineTrack();
+
+    requestAnimationFrame(sendHeight);
+    setTimeout(sendHeight, 80);
+  }
+
   window.addEventListener("message", function(event) {
     const data = event.data;
     if (!data || data.type !== "streamlit:render") return;
     const args = data.args || {};
-    if (args.mode === "preview_console") {
+    if (args.mode === "nle_studio") {
+      renderNleStudio(args);
+    } else if (args.mode === "preview_console") {
       renderPreviewConsole(args);
     } else {
       renderBoard(args);
