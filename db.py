@@ -32,6 +32,9 @@ MEDIA_EXTRA_COLUMNS: dict[str, str] = {
     "still_motion_preset": "TEXT DEFAULT 'auto'",
     "analyzed_at": "TEXT DEFAULT ''",
     "preview_muted": "INTEGER DEFAULT 0",
+    "source_id": "TEXT DEFAULT ''",
+    "source_url": "TEXT DEFAULT ''",
+    "asset_origin": "TEXT DEFAULT ''",
 }
 
 SCENE_EXTRA_COLUMNS: dict[str, str] = {
@@ -163,6 +166,15 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_file_hash
             ON media_assets(file_hash)
             WHERE file_hash IS NOT NULL
+            """
+        )
+        did_ddl = True
+    if "idx_media_assets_source_id" not in existing_indexes:
+        c.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_media_assets_source_id
+            ON media_assets(source_id)
+            WHERE source_id IS NOT NULL AND source_id != ''
             """
         )
         did_ddl = True
@@ -643,8 +655,121 @@ def update_asset_analysis(conn: sqlite3.Connection, file_id: str, analysis: dict
 
     assignments = ", ".join(f"{k} = ?" for k in fields)
     values = list(fields.values()) + [file_id]
-    conn.execute(f"UPDATE media_assets SET {assignments} WHERE file_id = ?", values)
-    conn.commit()
+
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute(f"UPDATE media_assets SET {assignments} WHERE file_id = ?", values)
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
+
+
+def find_asset_by_source_or_hash(
+    conn: sqlite3.Connection,
+    file_hash: str = "",
+    source_id: str = "",
+    source_url: str = "",
+) -> dict[str, Any] | None:
+    """Locate an existing asset by file_hash, source_id, or source_url (zero-duplicate lookup)."""
+    fh = (file_hash or "").strip()
+    sid = (source_id or "").strip()
+    surl = (source_url or "").strip()
+
+    def _lookup(cn: sqlite3.Connection) -> sqlite3.Row | None:
+        if fh:
+            row = cn.execute("SELECT * FROM media_assets WHERE file_hash = ? LIMIT 1", (fh,)).fetchone()
+            if row is not None:
+                return row
+        if sid:
+            row = cn.execute("SELECT * FROM media_assets WHERE source_id = ? LIMIT 1", (sid,)).fetchone()
+            if row is not None:
+                return row
+        if surl:
+            row = cn.execute("SELECT * FROM media_assets WHERE source_url = ? LIMIT 1", (surl,)).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    row = _run_with_io_retry(conn, _lookup)
+    if row is None:
+        return None
+    scenes_by_name = {s["name"]: s for s in list_scenes(conn)}
+    return _decode_asset_row(row, scenes_by_name=scenes_by_name)
+
+
+def enrich_asset_prompt_if_better(
+    conn: sqlite3.Connection,
+    file_id: str,
+    new_prompt: str,
+    source_id: str = "",
+    source_url: str = "",
+    tags: str = "",
+    vault_dir: Path | None = None,
+) -> bool:
+    """Enrich an existing asset's prompt/sidecar/source metadata without duplicating the row."""
+    clean_new_prompt = (new_prompt or "").strip()
+    clean_sid = (source_id or "").strip()
+    clean_surl = (source_url or "").strip()
+    clean_tags = (tags or "").strip()
+
+    def _get(cn: sqlite3.Connection) -> sqlite3.Row | None:
+        return cn.execute("SELECT * FROM media_assets WHERE file_id = ?", (file_id,)).fetchone()
+
+    row = _run_with_io_retry(conn, _get)
+    if row is None:
+        return False
+
+    cur_prompt = (row["prompt"] or "").strip()
+    cur_sid = (row["source_id"] or "").strip() if "source_id" in row.keys() else ""
+    cur_surl = (row["source_url"] or "").strip() if "source_url" in row.keys() else ""
+    cur_tags = (row["tags"] or "").strip()
+    rel_path = (row["rel_path"] or "").strip()
+
+    updates: dict[str, Any] = {}
+    prompt_enriched = False
+    is_weak_existing = (not cur_prompt) or cur_prompt.startswith("[Archief-omschrijving:")
+    if clean_new_prompt and is_weak_existing:
+        if (not cur_prompt) or (not clean_new_prompt.startswith("[Archief-omschrijving:")):
+            updates["prompt"] = clean_new_prompt
+            prompt_enriched = True
+
+    if clean_sid and not cur_sid:
+        updates["source_id"] = clean_sid
+    if clean_surl and not cur_surl:
+        updates["source_url"] = clean_surl
+
+    if clean_tags:
+        existing_list = [t.strip() for t in cur_tags.split(",") if t.strip()]
+        seen_lower = {t.lower() for t in existing_list}
+        merged = list(existing_list)
+        for t in clean_tags.split(","):
+            ts = t.strip()
+            if ts and ts.lower() not in seen_lower:
+                merged.append(ts)
+                seen_lower.add(ts.lower())
+        merged_str = ", ".join(merged)
+        if merged_str != cur_tags:
+            updates["tags"] = merged_str
+
+    if not updates:
+        return False
+
+    assignments = ", ".join(f"{k} = ?" for k in updates)
+    values = list(updates.values()) + [file_id]
+
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute(f"UPDATE media_assets SET {assignments} WHERE file_id = ?", values)
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
+    sync_json_and_sidecar(
+        conn,
+        file_id=file_id if prompt_enriched else None,
+        new_prompt=clean_new_prompt if prompt_enriched else None,
+        rel_path=rel_path if prompt_enriched else None,
+        vault_dir=vault_dir,
+    )
+    return prompt_enriched
+
 
 
 def update_asset_order_batch(conn: sqlite3.Connection, ordered_file_ids: list[str]) -> None:

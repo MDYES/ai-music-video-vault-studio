@@ -38,7 +38,9 @@ from exporters import (
     is_resolve_available,
     push_to_resolve,
 )
-from ingest import run_ingest
+from ingest import run_full_scan, run_ingest
+from hyperframes_bridge import export_hyperframes_project
+import mcp_importer
 from preview_renderer import (
     render_storyboard_preview,
     render_timeline_preview,
@@ -47,6 +49,7 @@ from preview_renderer import (
 from still_motion import STILL_MOTION_PROFILES
 from ui_theme import (
     inject_theme,
+    render_active_clip_header,
     render_banner,
     render_category_header,
     render_chapter_header,
@@ -57,7 +60,11 @@ from ui_theme import (
     render_zone_header,
     style_psychedelic_figure,
 )
-from video_analyzer import analyze_media_asset, get_or_create_thumbnail_b64
+from video_analyzer import (
+    analyze_media_asset,
+    get_or_create_mini_preview_b64,
+    get_or_create_thumbnail_b64,
+)
 
 st.set_page_config(
     page_title="AI Video Vault — Alchemist Montage Studio",
@@ -111,6 +118,7 @@ def _collect_persistable_settings() -> dict[str, Any]:
         "preview_still_motion": st.session_state.get("preview_still_motion", "auto"),
         "preview_res_key": st.session_state.get("preview_res_key", "640x360"),
         "board_tile_size": st.session_state.get("board_tile_size", "large"),
+        "custom_mcp_dir": st.session_state.get("custom_mcp_dir", ""),
         "tile_size_v2_default": True,
     }
 
@@ -146,11 +154,14 @@ def _init_session_state(conn=None) -> None:
         "scene_preview_sig": "",
         "master_mp4_path": None,
         "last_fcpxml_path": None,
+        "last_hyperframes_dir": None,
         "project_name": "AI_Music_Video_01",
         "export_format_key": "yt_4k_24",
         "cols_per_row": 3,
         "sort_option": db.SORT_OPTIONS[0],
         "active_scene_name": "",
+        "active_clip_id": "",
+        "show_mini_preview": True,
         "preview_stills_pct": 0,
         "preview_max_stills": 0,
         "preview_clip_sec": 1.8,
@@ -158,6 +169,8 @@ def _init_session_state(conn=None) -> None:
         "preview_still_motion": "auto",
         "preview_res_key": "640x360",
         "board_tile_size": "large",
+        "custom_mcp_dir": "",
+        "_scan_feedback": None,
         "tile_size_v2_default": True,
         "_last_drag_event_id": "",
         "_last_preview_console_event_id": "",
@@ -187,6 +200,7 @@ def _init_session_state(conn=None) -> None:
                 "preview_still_motion",
                 "preview_res_key",
                 "board_tile_size",
+                "custom_mcp_dir",
                 "last_saved_at",
             ):
                 if k in saved and saved[k] is not None:
@@ -401,46 +415,194 @@ def _discover_music_files() -> list[Path]:
     return files
 
 
+def _render_scan_feedback_banner(key_prefix: str = "sb") -> None:
+    fb = st.session_state.get("_scan_feedback")
+    if not isinstance(fb, dict) or not fb.get("message"):
+        return
+    level = fb.get("level", "success")
+    msg = str(fb["message"])
+    if level == "warning":
+        st.warning(msg)
+    elif level == "info":
+        st.info(msg)
+    else:
+        st.success(msg)
+    errs = fb.get("errors") or []
+    if errs:
+        with st.expander(f"Details ({len(errs)} meldingen)", expanded=False):
+            for err in errs[:12]:
+                st.caption(f"• {err}")
+    if st.button("Verberg melding", key=f"{key_prefix}_clear_fb", use_container_width=True):
+        st.session_state["_scan_feedback"] = None
+        st.rerun()
+
+
 def _render_ingest_btn() -> None:
     if st.button("📥 Ingest Downloads & 00_inbox", use_container_width=True, help="Verwerk nieuwe AI-video's/stills uit Downloads + 00_inbox en werk catalog.db direct bij."):
         with st.spinner("Downloads & 00_inbox verwerken..."):
             res = run_ingest(notify_mac=False)
-        if res["errors"]:
-            st.warning(f"Waarschuwing: {res['errors'][0]}")
-        st.success(
+        errs = list(res.get("errors") or [])
+        msg = (
             f"Ingest klaar: {res['ingested']} nieuw, {res['duplicates']} duplicaten, "
             f"{res['audio_moved']} audio naar 04_audio_stems."
         )
-        if res["ingested"] > 0 or res["duplicates"] > 0:
-            st.rerun()
+        st.session_state["_scan_feedback"] = {
+            "level": "warning" if errs else "success",
+            "message": msg,
+            "errors": errs,
+        }
+        st.rerun()
 
 
 def _render_scanner_controls(conn, all_assets: list[dict[str, Any]], key_prefix: str = "sb") -> None:
-    if st.button("✨ Scan Clips (Motion & Kleur)", key=f"{key_prefix}_scan_btn", use_container_width=True, help="Analyseer beweging, kleur en beste in-points van alle nog ongescande clips."):
-        targets = [a for a in all_assets if not a.get("analyzed_at")] or all_assets
-        prog = st.progress(0.0, text="Analyseren...")
+    reanalyze_all = st.checkbox(
+        "Her-analyseer ook al gescande clips",
+        value=False,
+        key=f"{key_prefix}_reanalyze_all",
+        help="Standaard zoekt Scan Clips nieuwe bestanden en analyseert alleen nog ongescande clips.",
+    )
+    if st.button(
+        "✨ Scan Clips (Nieuwe files + Motion & Kleur)",
+        key=f"{key_prefix}_scan_btn",
+        use_container_width=True,
+        help="Zoek eerst nieuwe clips in Downloads, 00_inbox, Vault-mappen en lokale Kling/Flow MCP exports, en analyseer daarna beweging, kleur en beste in-points.",
+    ):
+        custom_dir = str(st.session_state.get("custom_mcp_dir") or "").strip()
+        custom_dirs = [Path(custom_dir)] if custom_dir else None
+        with st.spinner("Nieuwe files & MCP-assets scannen..."):
+            scan_res = run_full_scan(
+                notify_mac=False,
+                include_local_mcp=True,
+                custom_mcp_dirs=custom_dirs,
+            )
+        fresh_assets = db.fetch_assets(conn)
+        targets = fresh_assets if reanalyze_all else [a for a in fresh_assets if not a.get("analyzed_at")]
+        prog = st.progress(0.0, text="Clips analyseren...")
         done = 0
+        scan_errors: list[str] = list(scan_res.get("errors") or [])
         for idx, item in enumerate(targets):
             full_p = config.VAULT_DIR / item["rel_path"]
-            res = analyze_media_asset(full_p, item.get("media_type") or "video")
-            if "error" not in res:
-                db.update_asset_analysis(conn, item["file_id"], res)
-                done += 1
-            prog.progress((idx + 1) / max(1, len(targets)), text=f"{idx + 1}/{len(targets)}: {item['filename']}")
+            if not full_p.exists():
+                scan_errors.append(f"Bestand ontbreekt: {item['filename']}")
+            else:
+                res = analyze_media_asset(full_p, item.get("media_type") or "video")
+                if "error" not in res:
+                    db.update_asset_analysis(conn, item["file_id"], res)
+                    done += 1
+                else:
+                    scan_errors.append(f"{item['filename']}: {res['error']}")
+            prog.progress((idx + 1) / max(1, len(targets)), text=f"{idx + 1}/{max(1, len(targets))}: {item['filename']}")
         db.sync_json_and_sidecar(conn)
-        st.success(f"{done} clips geanalyseerd!")
+        total_new = (
+            int(scan_res.get("ingested", 0))
+            + int(scan_res.get("discovered", 0))
+            + int(scan_res.get("mcp_imported", 0))
+        )
+        dups = int(scan_res.get("duplicates", 0))
+        enriched = int(scan_res.get("prompts_enriched", 0))
+        msg = (
+            f"Scan klaar: {total_new} nieuw ({scan_res.get('ingested', 0)} ingest, "
+            f"{scan_res.get('discovered', 0)} vault, {scan_res.get('mcp_imported', 0)} MCP), "
+            f"{dups} duplicaten overgeslagen, {done}/{len(targets)} geanalyseerd"
+        )
+        if enriched:
+            msg += f", {enriched} prompts verrijkt"
+        msg += "."
+        st.session_state["_scan_feedback"] = {
+            "level": "warning" if scan_errors else "success",
+            "message": msg,
+            "errors": scan_errors,
+        }
         st.rerun()
+
+    _render_scan_feedback_banner(key_prefix=key_prefix)
 
     with st.expander("ℹ️ Wat doet de Motion & Kleur Scanner?", expanded=False):
         st.markdown(
             """
-De **Motion & Kleur Scanner** bekijkt elke video en foto één keer (zonder bestanden te wijzigen) en berekent:
+De **Motion & Kleur Scanner** ontdekt nieuwe media-bestanden (Downloads, `00_inbox`, Vault-mappen & MCP exports), voorkomt duplicaten (SHA-256 + MCP source ID) en berekent:
 - **⚡ Bewegingsenergie (`Auto E`, 1–10):** meet hoeveel beeldverandering/actie er tussen frames zit — hiermee zet *Alchemist* drukke clips op drops en rustige clips op intro's.
 - **🎯 Beste In-Point (`best_in_sec`):** slaat eventuele haperende AI-startframes over en kiest automatisch het mooiste beginmoment.
 - **🎨 Dominante Kleur & Helderheid:** berekent de hoofdkleur (`#hex`, zichtbaar als gekleurd bolletje) en lichtsterkte (luma) zodat scènes vloeiend of juist contrastrijk kunnen aansluiten.
-- **🖼️ Foto-stills:** analyseert randscherpte en kleurtint als basisscore voor Ken Burns-beweging.
+- **🖼️ Foto-stills:** analyseert randscherpte en kleurtint als basisscore voor subtiele beweging.
 """
         )
+
+
+def _render_mcp_sync_panel(conn, key_prefix: str = "sb") -> None:
+    with st.expander("☁️ Kling & Google Flow MCP Sync", expanded=False):
+        st.caption("Importeert video's, stills én bijbehorende prompts zonder duplicaten (bron-ID + SHA-256 hash).")
+        custom_dir = st.text_input(
+            "Extra lokale Kling/Flow export-map (optioneel)",
+            value=str(st.session_state.get("custom_mcp_dir") or ""),
+            placeholder="/Users/.../Downloads/kling_of_flow",
+            key=f"{key_prefix}_custom_mcp_dir_inp",
+        )
+        st.session_state["custom_mcp_dir"] = custom_dir.strip()
+
+        if st.button("☁️ Sync Kling & Flow (Lokaal + Deduplicatie)", key=f"{key_prefix}_mcp_local_sync", use_container_width=True):
+            extra_dirs = [Path(custom_dir.strip())] if custom_dir.strip() else None
+            with st.spinner("Kling & Google Flow MCP-assets synchroniseren..."):
+                res = mcp_importer.scan_local_mcp_sources(
+                    conn,
+                    vault_dir=config.VAULT_DIR,
+                    extra_dirs=extra_dirs,
+                    move_inbox=False,
+                )
+            msg = (
+                f"MCP Sync klaar: {res.get('imported', 0)} nieuw geïmporteerd, "
+                f"{res.get('duplicates', 0)} duplicaten overgeslagen, "
+                f"{res.get('prompts_enriched', 0)} prompts verrijkt."
+            )
+            st.session_state["_scan_feedback"] = {
+                "level": "warning" if res.get("errors") else "success",
+                "message": msg,
+                "errors": list(res.get("errors") or []),
+            }
+            st.rerun()
+
+        plat = st.selectbox(
+            "Standaard platform bij JSON-import",
+            ["auto", "kling", "google_flow"],
+            key=f"{key_prefix}_mcp_plat",
+        )
+        json_up = st.file_uploader("Upload MCP JSON export", type=["json"], key=f"{key_prefix}_mcp_json_up")
+        json_raw = st.text_area(
+            "Of plak Kling / Google Flow MCP JSON output",
+            height=90,
+            placeholder='[{"id": "kling_123", "prompt": "cyberpunk neon portrait", "video_url": "https://..."}]',
+            key=f"{key_prefix}_mcp_json_txt",
+        )
+        if st.button("📥 Importeer MCP JSON (Prompts + Media)", key=f"{key_prefix}_mcp_json_import", use_container_width=True):
+            raw_text = ""
+            if json_up is not None:
+                raw_text = json_up.getvalue().decode("utf-8", errors="replace")
+            elif json_raw.strip():
+                raw_text = json_raw.strip()
+            if not raw_text:
+                st.warning("Upload eerst een JSON-bestand of plak MCP JSON output.")
+            else:
+                try:
+                    payload = json.loads(raw_text)
+                    items = mcp_importer.normalize_mcp_items(
+                        payload,
+                        default_platform="" if plat == "auto" else plat,
+                    )
+                    with st.spinner(f"{len(items)} MCP-items downloaden & dedupliceren..."):
+                        imp = mcp_importer.import_mcp_assets(conn, items, vault_dir=config.VAULT_DIR)
+                    msg = (
+                        f"MCP JSON import klaar: {imp['imported']} nieuw, "
+                        f"{imp['duplicates']} duplicaten overgeslagen, "
+                        f"{imp['prompts_enriched']} prompts verrijkt."
+                    )
+                    st.session_state["_scan_feedback"] = {
+                        "level": "warning" if imp.get("errors") else "success",
+                        "message": msg,
+                        "errors": list(imp.get("errors") or []),
+                    }
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Ongeldige MCP JSON: {exc}")
 
 
 def _render_sidebar(
@@ -539,6 +701,7 @@ def _render_sidebar(
 
             _render_ingest_btn()
             _render_scanner_controls(conn, all_assets, key_prefix="vault_sb")
+            _render_mcp_sync_panel(conn, key_prefix="vault_mcp")
             if st.button("Exporteer selectie voor AI Agent", type="primary", use_container_width=True):
                 db.export_agent_manifest(filtered, sort_option, scenes=scenes)
                 st.success(f"{len(filtered)} clips + {len(scenes)} scènes geëxporteerd naar _catalog/agent_selection.json")
@@ -578,6 +741,7 @@ def _render_sidebar(
             st.divider()
             _render_ingest_btn()
             _render_scanner_controls(conn, all_assets, key_prefix="sc_sb")
+            _render_mcp_sync_panel(conn, key_prefix="sc_mcp")
 
         elif active_page == "music":
             with st.container(border=True):
@@ -753,7 +917,7 @@ def _render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], 
                 still_keys = ["auto"] + list(STILL_MOTION_PROFILES.keys())
                 cur_sp = still_preset_val if still_preset_val in still_keys else "auto"
                 still_preset_val = st.selectbox(
-                    "Cinematische Still-Beweging",
+                    "📷 Foto-beweging (alleen voor deze still)",
                     still_keys,
                     index=still_keys.index(cur_sp),
                     format_func=lambda k: "✨ Auto (Regisseur kiest)" if k == "auto" else STILL_MOTION_PROFILES[k]["label"],
@@ -1160,13 +1324,6 @@ def _render_tab_scene_studio(
     )
 
     st.markdown(
-        render_banner(
-            "🎭 Scène-Studio — SORT & PREVIEW Module",
-            "Professionele tweekolom-flow: 01 · SORT voor sorteren, scène-selectie, benaming & tekstbeschrijving — 02 · PREVIEW voor pre-render instellingen, LED mute-toggles en weergave zonder lege gaten.",
-        ),
-        unsafe_allow_html=True,
-    )
-    st.markdown(
         render_studio_pipeline_bar(
             scene_count=len(scenes),
             total_clips=len(all_assets),
@@ -1178,6 +1335,77 @@ def _render_tab_scene_studio(
         unsafe_allow_html=True,
     )
 
+    asset_by_id: dict[str, dict[str, Any]] = {a["file_id"]: a for a in all_assets}
+    color_by_name: dict[str, str] = {s["name"]: (s.get("color") or "#22d3ee") for s in scenes}
+    nav_pool = top_raw if top_raw else all_assets
+    nav_ids = [a["file_id"] for a in nav_pool]
+    active_fid = str(st.session_state.get("active_clip_id") or "").strip()
+    if active_fid not in asset_by_id and nav_ids:
+        active_fid = nav_ids[0]
+        st.session_state["active_clip_id"] = active_fid
+    active_clip = asset_by_id.get(active_fid) if active_fid else None
+
+    if active_clip:
+        with st.container(border=True):
+            act_slot = (nav_ids.index(active_fid) + 1) if active_fid in nav_ids else None
+            act_sc_col = color_by_name.get(active_clip.get("scene_label") or "", "#22d3ee")
+            st.markdown(
+                render_active_clip_header(active_clip, slot_idx=act_slot, scene_color=act_sc_col),
+                unsafe_allow_html=True,
+            )
+            fc_media, fc_ctrl = st.columns([1.15, 1.85])
+            act_abs_path = config.VAULT_DIR / str(active_clip.get("rel_path") or "")
+            act_mt = str(active_clip.get("media_type") or "video")
+            if act_abs_path.exists():
+                if act_mt == "image":
+                    fc_media.image(str(act_abs_path), use_container_width=True)
+                else:
+                    fc_media.video(str(act_abs_path))
+            else:
+                fc_media.caption(f"Bestand ontbreekt op schijf: {active_clip.get('rel_path')}")
+
+            with fc_ctrl:
+                b_prev, b_next, b_mute, b_dock = st.columns([0.85, 0.95, 1.05, 1.35])
+                if b_prev.button("◀ Vorige", key="sc_focus_prev", use_container_width=True, disabled=(len(nav_ids) < 2)):
+                    cur_i = nav_ids.index(active_fid) if active_fid in nav_ids else 0
+                    st.session_state["active_clip_id"] = nav_ids[(cur_i - 1) % len(nav_ids)]
+                    st.session_state["show_mini_preview"] = True
+                    st.rerun()
+                if b_next.button("Volgende ▶", key="sc_focus_next", use_container_width=True, disabled=(len(nav_ids) < 2)):
+                    cur_i = nav_ids.index(active_fid) if active_fid in nav_ids else 0
+                    st.session_state["active_clip_id"] = nav_ids[(cur_i + 1) % len(nav_ids)]
+                    st.session_state["show_mini_preview"] = True
+                    st.rerun()
+                is_act_muted = bool(active_clip.get("preview_muted"))
+                mute_lbl = "🔊 Unmute" if is_act_muted else "🔇 Mute"
+                if b_mute.button(mute_lbl, key="sc_focus_mute", use_container_width=True):
+                    db.set_asset_preview_muted(conn, active_fid, not is_act_muted)
+                    st.session_state["scene_preview_path"] = None
+                    st.session_state["scene_preview_sig"] = ""
+                    st.rerun()
+                dock_open = bool(st.session_state.get("show_mini_preview", True))
+                dock_lbl = "✕ Mini-Preview uit" if dock_open else "👁️ Mini-Preview aan"
+                if b_dock.button(dock_lbl, key="sc_focus_dock_toggle", use_container_width=True):
+                    st.session_state["show_mini_preview"] = not dock_open
+                    st.rerun()
+
+                act_prompt_val = st.text_area(
+                    "Clip Prompt / AI-beschrijving",
+                    value=str(active_clip.get("prompt") or ""),
+                    height=78,
+                    key=f"sc_focus_prompt_{active_fid}",
+                    placeholder="Geen prompt gevonden voor deze clip...",
+                )
+                if st.button("💾 Prompt opslaan", key=f"sc_focus_save_prompt_{active_fid}", use_container_width=False):
+                    conn.execute(
+                        "UPDATE media_assets SET prompt = ? WHERE file_id = ?",
+                        (act_prompt_val.strip(), active_fid),
+                    )
+                    conn.commit()
+                    db.sync_json_and_sidecar(conn, active_fid, act_prompt_val.strip(), str(active_clip.get("rel_path") or ""))
+                    st.toast("💾 Prompt opgeslagen!")
+                    st.rerun()
+
     # --- ZONE 1 (01 · SORT): SORTEREN, SCÈNE SELECTIE, BENAMING & BESCHRIJVING ---
     with st.container(border=True):
         st.markdown(
@@ -1185,7 +1413,7 @@ def _render_tab_scene_studio(
                 "01 · SORT",
                 "sort",
                 "Scène- & Clip-Sorteerder",
-                "Selecteer de actieve scène, hernoem direct met ✏️, typ de scène-tekst in de balk en sleep scènes (⋮⋮) & clips in exacte volgorde.",
+                "Klik een clip voor directe mini-preview, selecteer de actieve scène, hernoem direct met ✏️ en sleep scènes (⋮⋮) & clips in exacte volgorde.",
                 right_badge=f"{len(scenes)} SCÈNES · {len(all_assets)} CLIPS",
             ),
             unsafe_allow_html=True,
@@ -1245,17 +1473,49 @@ def _render_tab_scene_studio(
             for c in lst
         }
 
+        active_clip_preview: dict[str, Any] | None = None
+        if active_clip and st.session_state.get("show_mini_preview", True):
+            act_abs_p = config.VAULT_DIR / str(active_clip.get("rel_path") or "")
+            act_media_t = str(active_clip.get("media_type") or "video")
+            mini_b64 = (
+                get_or_create_mini_preview_b64(
+                    act_abs_p,
+                    act_media_t,
+                    active_clip["file_id"],
+                    max_sec=4.0,
+                    width=384,
+                )
+                if act_abs_p.exists()
+                else ""
+            )
+            active_clip_preview = {
+                "file_id": active_clip["file_id"],
+                "filename": active_clip.get("filename") or active_clip["file_id"],
+                "media_type": act_media_t,
+                "video_b64": mini_b64 if act_media_t != "image" and mini_b64.startswith("data:video/") else "",
+                "image_b64": mini_b64 if act_media_t == "image" and mini_b64 else "",
+                "thumb": thumb_by_id.get(active_clip["file_id"], ""),
+                "duration_sec": float(active_clip.get("duration_sec") or 0.0),
+                "resolution": str(active_clip.get("resolution") or ""),
+                "platform": str(active_clip.get("platform") or "vault"),
+                "scene_label": str(active_clip.get("scene_label") or ""),
+                "prompt": str(active_clip.get("prompt") or ""),
+            }
+
         board_ev = render_drag_board(
             scenes_payload,
             clips_by_scene,
             tile_size=st.session_state.get("board_tile_size", "large"),
             key="scene_studio_drag_board",
             active_scene_name=active_sc,
+            active_file_id=active_fid,
+            active_clip_preview=active_clip_preview,
         )
         if board_ev and board_ev.get("event_id") and board_ev.get("event_id") != st.session_state.get("_last_drag_event_id"):
             st.session_state["_last_drag_event_id"] = board_ev["event_id"]
             act = board_ev.get("action")
             ev_scene = (board_ev.get("active_scene_name") or "").strip()
+            ev_clip_id = (board_ev.get("active_file_id") or board_ev.get("file_id") or "").strip()
             if act == "board_reorder":
                 db.apply_board_layout(
                     conn,
@@ -1265,10 +1525,23 @@ def _render_tab_scene_studio(
                 )
                 if ev_scene and ev_scene in scene_names:
                     st.session_state["active_scene_name"] = ev_scene
+                if ev_clip_id and ev_clip_id in asset_by_id:
+                    st.session_state["active_clip_id"] = ev_clip_id
                 st.session_state["_force_preview_active_scene"] = True
                 st.session_state["scene_preview_path"] = None
                 st.session_state["scene_preview_sig"] = ""
                 st.toast("✅ SORT-volgorde & mute-status opgeslagen — PREVIEW is direct gesynchroniseerd.")
+                st.rerun()
+            elif act == "select_clip":
+                if ev_clip_id and ev_clip_id in asset_by_id:
+                    st.session_state["active_clip_id"] = ev_clip_id
+                    st.session_state["show_mini_preview"] = True
+                ev_sc2 = (board_ev.get("scene_name") or ev_scene).strip()
+                if ev_sc2 and ev_sc2 in scene_names:
+                    st.session_state["active_scene_name"] = ev_sc2
+                st.rerun()
+            elif act == "close_clip_preview":
+                st.session_state["show_mini_preview"] = False
                 st.rerun()
             elif act == "toggle_clip_mute":
                 fid = (board_ev.get("file_id") or "").strip()
@@ -1402,6 +1675,8 @@ def _render_tab_scene_studio(
             st.session_state["preview_stills_pct"] = 0
             pr2.caption("📷 **Aantal stills:** 0 beschikbaar (voeg stills toe of unmute een still)")
 
+        has_active_stills = avail_stills >= 1 and chosen_max_stills > 0
+
         clip_sec = float(
             pr3.slider(
                 "🎬 Video-duur (sec)",
@@ -1414,47 +1689,60 @@ def _render_tab_scene_studio(
         )
         st.session_state["preview_clip_sec"] = clip_sec
 
-        still_sec = float(
-            pr4.slider(
-                "📷 Still-duur (sec)",
-                0.6,
-                5.0,
-                float(st.session_state.get("sc_preview_still_sec", st.session_state.get("preview_still_sec", 1.8))),
-                0.2,
-                key="sc_preview_still_sec",
-            )
-        )
-        st.session_state["preview_still_sec"] = still_sec
-
-        ps1, ps2 = st.columns([1.5, 1.3])
-        motion_opts = ["auto"] + list(STILL_MOTION_PROFILES.keys())
-        cur_motion = st.session_state.get("preview_still_motion", "auto")
-        if cur_motion not in motion_opts:
-            cur_motion = "auto"
-        if st.session_state.get("sc_preview_still_motion_sel") not in motion_opts:
-            st.session_state["sc_preview_still_motion_sel"] = cur_motion
-        still_motion = ps1.selectbox(
-            "🎞️ Still-beweging (Ken Burns / Dolly)",
-            motion_opts,
-            index=motion_opts.index(str(st.session_state["sc_preview_still_motion_sel"])),
-            format_func=lambda k: "Auto (per clip / 35mm Push-In)" if k == "auto" else STILL_MOTION_PROFILES[k]["label"],
-            key="sc_preview_still_motion_sel",
-        )
-        st.session_state["preview_still_motion"] = still_motion
-
         res_opts = list(PREVIEW_RESOLUTIONS.keys())
         cur_res = st.session_state.get("preview_res_key", "640x360")
         if cur_res not in res_opts:
             cur_res = "640x360"
         if st.session_state.get("sc_preview_res_sel") not in res_opts:
             st.session_state["sc_preview_res_sel"] = cur_res
-        res_key = ps2.selectbox(
-            "🖥️ Preview Resolutie",
-            res_opts,
-            index=res_opts.index(str(st.session_state["sc_preview_res_sel"])),
-            format_func=lambda k: PREVIEW_RESOLUTIONS[k][0],
-            key="sc_preview_res_sel",
-        )
+
+        if has_active_stills:
+            still_sec = float(
+                pr4.slider(
+                    "📷 Still-duur (sec)",
+                    0.6,
+                    5.0,
+                    float(st.session_state.get("sc_preview_still_sec", st.session_state.get("preview_still_sec", 1.8))),
+                    0.2,
+                    key="sc_preview_still_sec",
+                )
+            )
+            st.session_state["preview_still_sec"] = still_sec
+
+            ps1, ps2 = st.columns([1.5, 1.3])
+            motion_opts = ["auto"] + list(STILL_MOTION_PROFILES.keys())
+            cur_motion = st.session_state.get("preview_still_motion", "auto")
+            if cur_motion not in motion_opts:
+                cur_motion = "auto"
+            if st.session_state.get("sc_preview_still_motion_sel") not in motion_opts:
+                st.session_state["sc_preview_still_motion_sel"] = cur_motion
+            still_motion = ps1.selectbox(
+                "🎞️ Still-beweging (Ken Burns / Dolly — alleen stills)",
+                motion_opts,
+                index=motion_opts.index(str(st.session_state["sc_preview_still_motion_sel"])),
+                format_func=lambda k: "Auto (per clip / 35mm Push-In)" if k == "auto" else STILL_MOTION_PROFILES[k]["label"],
+                key="sc_preview_still_motion_sel",
+            )
+            st.session_state["preview_still_motion"] = still_motion
+
+            res_key = ps2.selectbox(
+                "🖥️ Preview Resolutie",
+                res_opts,
+                index=res_opts.index(str(st.session_state["sc_preview_res_sel"])),
+                format_func=lambda k: PREVIEW_RESOLUTIONS[k][0],
+                key="sc_preview_res_sel",
+            )
+        else:
+            still_sec = float(st.session_state.get("preview_still_sec", 1.8))
+            still_motion = str(st.session_state.get("preview_still_motion", "auto"))
+            res_key = pr4.selectbox(
+                "🖥️ Preview Resolutie",
+                res_opts,
+                index=res_opts.index(str(st.session_state["sc_preview_res_sel"])),
+                format_func=lambda k: PREVIEW_RESOLUTIONS[k][0],
+                key="sc_preview_res_sel",
+            )
+
         st.session_state["preview_res_key"] = res_key
         res_wh = PREVIEW_RESOLUTIONS[res_key][1]
 
@@ -1480,7 +1768,6 @@ def _render_tab_scene_studio(
             "<div class='preview-settings-label'>B · CLIP MUTE CONSOLE — TOGGLE MET LED'S (GEMUTE CLIPS WORDEN ZONDER LEGE RUIMTE OVERGESLAGEN)</div>",
             unsafe_allow_html=True,
         )
-        color_by_name = {s["name"]: (s.get("color") or "#8b5cf6") for s in scenes}
         console_clips: list[dict[str, Any]] = []
         for idx_c, a in enumerate(raw_ordered, start=1):
             fid = a["file_id"]
@@ -1505,7 +1792,7 @@ def _render_tab_scene_studio(
                     "excluded_reason": reason,
                 }
             )
-        scope_color = color_by_name.get(scope_sc_name or "", "#f59e0b") if mode_k == "single_scene" else "#f59e0b"
+        scope_color = color_by_name.get(scope_sc_name or "", "#22d3ee") if mode_k == "single_scene" else "#22d3ee"
         console_ev = render_preview_mute_console(
             console_clips,
             scope_title=chosen_scope,
@@ -1513,6 +1800,7 @@ def _render_tab_scene_studio(
             clip_sec=clip_sec,
             still_sec=still_sec,
             key="scene_preview_mute_console",
+            active_file_id=active_fid,
         )
         if (
             console_ev
@@ -1521,7 +1809,16 @@ def _render_tab_scene_studio(
         ):
             st.session_state["_last_preview_console_event_id"] = console_ev["event_id"]
             c_act = console_ev.get("action")
-            if c_act == "preview_mute_toggle":
+            if c_act == "select_clip":
+                fid = (console_ev.get("file_id") or "").strip()
+                if fid and fid in asset_by_id:
+                    st.session_state["active_clip_id"] = fid
+                    st.session_state["show_mini_preview"] = True
+                sc_ev = (console_ev.get("scene_name") or console_ev.get("active_scene_name") or "").strip()
+                if sc_ev and sc_ev in scene_names:
+                    st.session_state["active_scene_name"] = sc_ev
+                st.rerun()
+            elif c_act == "preview_mute_toggle":
                 fid = (console_ev.get("file_id") or "").strip()
                 m_flag = bool(console_ev.get("muted"))
                 if fid:
@@ -1902,17 +2199,25 @@ def _render_tab_director(
             c4, c5, c6 = st.columns(3)
             s_dict["pacing_min_sec"] = c4.slider("Min. Clipduur (sec)", 0.15, 6.0, float(s_dict.get("pacing_min_sec", 0.25)), 0.05, key=f"{kp}_pmin")
             s_dict["pacing_max_sec"] = c5.slider("Max. Clipduur (sec)", 1.5, 18.0, float(s_dict.get("pacing_max_sec", 9.5)), 0.5, key=f"{kp}_pmax")
-            s_dict["stills_ratio_target"] = c6.slider(
-                "📷 Stills / Foto's inmengen (0% = Alleen video's → 100% = Gelijkwaardig aan video's)",
-                0,
-                100,
-                int(s_dict.get("stills_ratio_target", 0)),
-                key=f"{kp}_stills",
-                help="0% = gebruik alléén videoclips (tenzij er geen video's zijn). 100% = foto-stills en videoclips even zwaar meewegen.",
-            )
+            if n_i > 0:
+                s_dict["stills_ratio_target"] = c6.slider(
+                    "📷 Stills / Foto's inmengen (0% = Alleen video's → 100% = Gelijkwaardig aan video's)",
+                    0,
+                    100,
+                    int(s_dict.get("stills_ratio_target", 0)),
+                    key=f"{kp}_stills",
+                    help="0% = gebruik alléén videoclips (tenzij er geen video's zijn). 100% = foto-stills en videoclips even zwaar meewegen.",
+                )
+            else:
+                s_dict["stills_ratio_target"] = 0
+                c6.caption("📷 Alleen video's in deze bron (0 stills)")
 
             c7, c8, c9 = st.columns(3)
-            s_dict["still_subtlety"] = c7.slider("Cinematische Still-Beweging Kracht", 0.5, 1.5, float(s_dict.get("still_subtlety", 1.0)), 0.05, key=f"{kp}_subtle")
+            if n_i > 0 and int(s_dict.get("stills_ratio_target", 0)) > 0:
+                s_dict["still_subtlety"] = c7.slider("📷 Still-Beweging Kracht (alleen stills)", 0.5, 1.5, float(s_dict.get("still_subtlety", 1.0)), 0.05, key=f"{kp}_subtle")
+            else:
+                s_dict["still_subtlety"] = float(s_dict.get("still_subtlety", 1.0))
+                c7.caption("🎞️ Video's blijven origineel (geen Ken Burns op videoclips).")
             s_dict["cross_dissolve_calm"] = c8.slider("Cross-Dissolves op Rustige Delen (%)", 0, 100, int(s_dict.get("cross_dissolve_calm", 40)), key=f"{kp}_dissolve")
             color_modes = ["smooth", "drop_contrast", "psychedelic_contrast", "neutral"]
             cur_cm = s_dict.get("color_flow_mode", "smooth")
@@ -2313,6 +2618,43 @@ def _render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] |
                     mime="video/mp4",
                     use_container_width=True,
                 )
+
+            st.divider()
+            if st.button("⚡ Exporteer HyperFrames Project (HTML)", use_container_width=True):
+                hf_clips: list[dict[str, Any]] = []
+                for slot in timeline.get("slots") or []:
+                    item = dict(slot)
+                    fid = str(item.get("v1_file_id") or item.get("file_id") or "")
+                    asset = assets_by_id.get(fid) or {}
+                    if not item.get("v1_rel_path") and asset.get("rel_path"):
+                        item["v1_rel_path"] = asset["rel_path"]
+                    if not item.get("duration_sec"):
+                        s_sec = float(item.get("start_sec") or 0.0)
+                        e_sec = float(item.get("end_sec") or 0.0)
+                        item["duration_sec"] = max(0.1, round(e_sec - s_sec, 4) if e_sec > s_sec else 2.0)
+                    hf_clips.append(item)
+                audio_src = (
+                    Path(track["abs_path"])
+                    if track.get("abs_path") and Path(track["abs_path"]).exists()
+                    else None
+                )
+                res_hf = export_hyperframes_project(
+                    hf_clips,
+                    config.EXPORTS_DIR / f"{safe_name}_{active_key}_hyperframes",
+                    vault_dir=config.VAULT_DIR,
+                    project_name=proj_name,
+                    width=int(fmt_info["width"]),
+                    height=int(fmt_info["height"]),
+                    fps=int(fmt_info["fps"]),
+                    audio_src_path=audio_src,
+                )
+                st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
+                st.success(f"HyperFrames HTML-project geëxporteerd naar: `{res_hf['index_html']}`")
+
+            hf_dir = str(st.session_state.get("last_hyperframes_dir") or "").strip()
+            if hf_dir and Path(hf_dir).exists():
+                st.code(f'npx hyperframes preview "{hf_dir}"', language="bash")
+                st.caption(f"Open `{Path(hf_dir) / 'index.html'}` in je browser of inspecteer frame-voor-frame met HyperFrames.")
 
     with c2:
         with st.container(border=True):

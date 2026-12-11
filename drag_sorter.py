@@ -30,8 +30,10 @@ def render_drag_board(
     tile_size: str = "large",
     key: str = "drag_board",
     active_scene_name: str = "",
+    active_file_id: str = "",
+    active_clip_preview: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Render full visual scene & clip drag-and-drop board."""
+    """Render full visual scene & clip drag-and-drop board with click-to-mini-preview & active highlight."""
     comp = _get_component()
     if comp is None:
         return None
@@ -41,6 +43,8 @@ def render_drag_board(
         clips_by_scene=clips_by_scene,
         tile_size=tile_size,
         active_scene_name=active_scene_name or "",
+        active_file_id=active_file_id or "",
+        active_clip_preview=active_clip_preview,
         key=key,
         default=None,
     )
@@ -50,9 +54,11 @@ def render_drag_board(
 def render_scene_clip_sorter(
     scene_name: str,
     clips_payload: list[dict[str, Any]],
-    scene_color: str = "#8b5cf6",
+    scene_color: str = "#3b82f6",
     tile_size: str = "large",
     key: str = "drag_scene_clips",
+    active_file_id: str = "",
+    active_clip_preview: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Render horizontal drag-and-drop clip sorter for a single focused scene."""
     comp = _get_component()
@@ -64,6 +70,8 @@ def render_scene_clip_sorter(
         scene_color=scene_color,
         clips=clips_payload,
         tile_size=tile_size,
+        active_file_id=active_file_id or "",
+        active_clip_preview=active_clip_preview,
         key=key,
         default=None,
     )
@@ -77,6 +85,7 @@ def render_preview_mute_console(
     clip_sec: float = 1.8,
     still_sec: float = 1.8,
     key: str = "preview_mute_console",
+    active_file_id: str = "",
 ) -> dict[str, Any] | None:
     """Render LED mute/solo console for Scene-Studio Preview Module."""
     comp = _get_component()
@@ -89,8 +98,8 @@ def render_preview_mute_console(
         scope_color=scope_color,
         clip_sec=float(clip_sec),
         still_sec=float(still_sec),
+        active_file_id=active_file_id or "",
         key=key,
         default=None,
     )
     return res if isinstance(res, dict) else None
-

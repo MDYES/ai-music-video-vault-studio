@@ -25,7 +25,9 @@ mkdir -p \
     "$CATALOG_DIR/components/drag_sorter" \
     "$CATALOG_DIR/projects" \
     "$CATALOG_DIR/cache/segments" \
-    "$CATALOG_DIR/cache/thumbs"
+    "$CATALOG_DIR/cache/thumbs" \
+    "$CATALOG_DIR/cache/mini_previews" \
+    "$CATALOG_DIR/cache/mcp_tmp"
 
 # Maak altijd eerst een veilige backup van bestaande studio_ui.py, ingest.py, catalog.db en gebruikersinstellingen
 BACKUP_DIR="$CATALOG_DIR/_backups/$STAMP"
@@ -40,7 +42,7 @@ if [ -f "$CATALOG_DIR/studio_ui.py" ] || [ -f "$CATALOG_DIR/ingest.py" ] || [ -f
 fi
 
 # Kopieer alle studio-modules naar _catalog
-for f in config.py db.py still_motion.py audio_analyzer.py video_analyzer.py edit_engine.py preview_renderer.py ingest.py ui_theme.py drag_sorter.py studio_ui.py requirements.txt README.md; do
+for f in config.py db.py still_motion.py audio_analyzer.py video_analyzer.py edit_engine.py preview_renderer.py ingest.py mcp_importer.py hyperframes_bridge.py ui_theme.py drag_sorter.py studio_ui.py requirements.txt README.md; do
     cp "$SRC_DIR/$f" "$CATALOG_DIR/$f"
 done
 

@@ -356,6 +356,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             PROJECT_ROOT / "edit_engine.py",
             PROJECT_ROOT / "preview_renderer.py",
             PROJECT_ROOT / "ingest.py",
+            PROJECT_ROOT / "mcp_importer.py",
+            PROJECT_ROOT / "hyperframes_bridge.py",
             PROJECT_ROOT / "ui_theme.py",
             PROJECT_ROOT / "drag_sorter.py",
             PROJECT_ROOT / "studio_ui.py",
@@ -405,6 +407,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             def info(self, *a, **kw): pass
             def success(self, *a, **kw): pass
             def warning(self, *a, **kw): pass
+            def error(self, *a, **kw): pass
+            def code(self, *a, **kw): pass
             def divider(self, *a, **kw): pass
             def metric(self, *a, **kw): pass
             def image(self, *a, **kw): pass
@@ -1142,6 +1146,298 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         self.assertLessEqual(frames_mix, 96)
 
         db.set_asset_preview_muted(conn, vids[1]["file_id"], False)
+        conn.close()
+
+    def test_16_scan_clips_discovery_and_pyav_fallback(self) -> None:
+        """Verify Scan Clips discovers untracked Vault files & 00_inbox items without duplicating, and PyAV fallback analyzes video."""
+        import shutil
+        import db
+        import ingest
+        import video_analyzer
+        from tests.generate_synthetic_vault import _write_test_mp4, _write_test_png
+
+        untracked_dir = self.vault_dir / "03_video_clips" / "uncategorized_broll"
+        inbox_dir = self.vault_dir / "00_inbox"
+        empty_dl = self.vault_dir / "_empty_scan_dl"
+        empty_dl.mkdir(parents=True, exist_ok=True)
+
+        v_untracked = _write_test_mp4(untracked_dir / "google_flow_untracked_01.mp4", 1.8, (30, 190, 210), 2.5)
+        v_untracked.with_suffix(".txt").write_text("Neon highway dolly camera @tessa", encoding="utf-8")
+
+        i_inbox = _write_test_png(inbox_dir / "kling_inbox_still.png", (190, 120, 40), high_detail=True)
+        i_inbox.with_suffix(".txt").write_text("Atmospheric rain keyframe", encoding="utf-8")
+
+        conn = db.get_conn()
+        before_cnt = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+        conn.close()
+
+        scan1 = ingest.run_full_scan(
+            downloads_dir=empty_dl,
+            vault_dir=self.vault_dir,
+            notify_mac=False,
+            include_local_mcp=False,
+        )
+        self.assertEqual(scan1["errors"], [])
+        self.assertGreaterEqual(scan1["discovered"], 1)
+        self.assertGreaterEqual(scan1["ingested"], 1)
+
+        conn = db.get_conn()
+        after_cnt = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+        self.assertEqual(after_cnt, before_cnt + 2)
+        conn.close()
+
+        # Running full scan a second time must add zero duplicates
+        scan2 = ingest.run_full_scan(
+            downloads_dir=empty_dl,
+            vault_dir=self.vault_dir,
+            notify_mac=False,
+            include_local_mcp=False,
+        )
+        self.assertEqual(scan2["discovered"], 0)
+        self.assertEqual(scan2["ingested"], 0)
+
+        # Dropping identical bytes with a different name must be flagged as duplicate
+        dup_inbox = inbox_dir / "google_flow_dup_copy.mp4"
+        shutil.copyfile(v_untracked, dup_inbox)
+        scan3 = ingest.run_full_scan(
+            downloads_dir=empty_dl,
+            vault_dir=self.vault_dir,
+            notify_mac=False,
+            include_local_mcp=False,
+        )
+        self.assertGreaterEqual(scan3["duplicates"], 1)
+        self.assertFalse(dup_inbox.exists())
+
+        conn = db.get_conn()
+        row_cnt = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+        self.assertEqual(row_cnt, after_cnt)
+        conn.close()
+
+        # Verify analyze_media_asset succeeds cleanly via PyAV fallback when HAS_CV2=False
+        orig_cv2 = video_analyzer.HAS_CV2
+        try:
+            video_analyzer.HAS_CV2 = False
+            res = video_analyzer.analyze_media_asset(v_untracked, "video")
+            self.assertNotIn("error", res)
+            self.assertGreaterEqual(int(res.get("auto_motion_energy") or 0), 1)
+            self.assertGreater(float(res.get("duration_sec") or 0.0), 0.5)
+            self.assertEqual(res.get("resolution"), "320x180")
+            self.assertRegex(str(res.get("dominant_color") or ""), r"^#[0-9a-f]{6}$")
+        finally:
+            video_analyzer.HAS_CV2 = orig_cv2
+
+    def test_17_sorter_mini_preview_active_clip_and_conditional_still_motion(self) -> None:
+        """Verify click-to-preview mini-preview generation/caching and conditional Still-beweging UI gating."""
+        import db
+        import video_analyzer
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        conn.close()
+        vid = next(a for a in assets if a["media_type"] != "image")
+        img = next(a for a in assets if a["media_type"] == "image")
+
+        v_uri_1 = video_analyzer.get_or_create_mini_preview_b64(
+            self.vault_dir / vid["rel_path"],
+            "video",
+            vid["file_id"],
+            max_sec=2.0,
+            width=320,
+        )
+        self.assertTrue(v_uri_1.startswith("data:video/mp4;base64,"))
+        v_uri_2 = video_analyzer.get_or_create_mini_preview_b64(
+            self.vault_dir / vid["rel_path"],
+            "video",
+            vid["file_id"],
+            max_sec=2.0,
+            width=320,
+        )
+        self.assertEqual(v_uri_1, v_uri_2)
+
+        i_uri = video_analyzer.get_or_create_mini_preview_b64(
+            self.vault_dir / img["rel_path"],
+            "image",
+            img["file_id"],
+        )
+        self.assertTrue(i_uri.startswith("data:image/jpeg;base64,"))
+
+        html_txt = (PROJECT_ROOT / "components" / "drag_sorter" / "index.html").read_text(encoding="utf-8")
+        for needle in ("tile-active", "cc-selected", "mini-preview-dock", "select_clip", "close_clip_preview"):
+            self.assertIn(needle, html_txt)
+
+        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        for needle in (
+            "if avail_stills >= 1:",
+            "if has_active_stills:",
+            "if n_i > 0:",
+            'int(s_dict.get("stills_ratio_target", 0)) > 0',
+            "render_active_clip_header",
+            "active_clip_preview",
+        ):
+            self.assertIn(needle, ui_txt)
+
+    def test_18_hyperframes_export_and_mcp_importer_dedup(self) -> None:
+        """Verify HyperFrames export separates video vs still Ken Burns, and MCP importer enforces 3-layer deduplication + prompt enrichment."""
+        import shutil
+        import db
+        import hyperframes_bridge
+        import mcp_importer
+        from tests.generate_synthetic_vault import _write_test_mp4, _write_test_png
+
+        conn = db.get_conn()
+        assets = db.fetch_assets(conn)
+        vid = next(a for a in assets if a["media_type"] != "image")
+        img = next(a for a in assets if a["media_type"] == "image")
+
+        with tempfile.TemporaryDirectory(prefix="hf_export_") as hf_tmp:
+            mix_dir = Path(hf_tmp) / "mixed"
+            res_mix = hyperframes_bridge.export_hyperframes_project(
+                [vid, img],
+                mix_dir,
+                vault_dir=self.vault_dir,
+                project_name="TestMixHF",
+                width=1280,
+                height=720,
+                fps=24,
+                still_sec=2.0,
+            )
+            mix_html = Path(res_mix["index_html"]).read_text(encoding="utf-8")
+            self.assertTrue(Path(res_mix["manifest"]).exists())
+            self.assertTrue((mix_dir / "media").exists())
+            self.assertIn("@keyframes hfStillMove_", mix_html)
+            self.assertIn("hf-still-media", mix_html)
+            self.assertIn("hf-video-media", mix_html)
+
+            vid_dir = Path(hf_tmp) / "vid_only"
+            res_vid = hyperframes_bridge.export_hyperframes_project(
+                [vid],
+                vid_dir,
+                vault_dir=self.vault_dir,
+                project_name="TestVidOnlyHF",
+            )
+            vid_html = Path(res_vid["index_html"]).read_text(encoding="utf-8")
+            self.assertNotIn("@keyframes hfStillMove_", vid_html)
+
+        # Normalize Kling Elements + Kling Task + Google Flow JSON
+        raw_payload = [
+            {
+                "id": "el_999",
+                "name": "tessa",
+                "description": "Portrait reference @tessa",
+                "resource": {"cover": "https://cdn.example.com/tessa_cover.png"},
+            },
+            {
+                "task_id": "task_42",
+                "prompt": "Wide cyberpunk rain shot",
+                "videos": [{"url": "https://cdn.example.com/kling_42.mp4"}],
+            },
+            {
+                "generation_id": "flow_88",
+                "prompt": "Slow dolly shot over golden dunes",
+                "video_url": "https://cdn.example.com/flow_88.mp4",
+            },
+        ]
+        norm = mcp_importer.normalize_mcp_items(raw_payload)
+        self.assertEqual(len(norm), 3)
+        self.assertEqual(norm[0]["platform"], "kling")
+        self.assertIn("kling:element:el_999", norm[0]["source_id"])
+        self.assertEqual(norm[2]["platform"], "google_flow")
+
+        # Test local MCP import + 3-layer deduplication + prompt enrichment
+        mcp_src = self.vault_dir / "_mock_mcp_src"
+        mcp_src.mkdir(parents=True, exist_ok=True)
+        loc_vid = _write_test_mp4(mcp_src / "kling_mcp_clip_1.mp4", 1.5, (120, 40, 200), 2.0)
+        loc_img = _write_test_png(mcp_src / "flow_mcp_still_1.png", (40, 200, 140), high_detail=True)
+
+        items_first = [
+            {
+                "file_path": str(loc_vid),
+                "source_id": "kling:task:test_1",
+                "prompt": "",
+                "platform": "kling",
+                "media_type": "video",
+            },
+            {
+                "file_path": str(loc_img),
+                "source_id": "google_flow:gen:test_2",
+                "prompt": "Flow golden horizon portrait",
+                "platform": "google_flow",
+                "media_type": "image",
+            },
+        ]
+        before_n = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+        imp1 = mcp_importer.import_mcp_assets(conn, items_first, vault_dir=self.vault_dir)
+        self.assertEqual(imp1["errors"], [])
+        self.assertEqual(imp1["imported"], 2)
+        after_n = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+        self.assertEqual(after_n, before_n + 2)
+
+        # Verify source_id, asset_origin, and .txt prompt sidecar stored
+        row_vid = db.find_asset_by_source_or_hash(conn, source_id="kling:task:test_1")
+        row_img = db.find_asset_by_source_or_hash(conn, source_id="google_flow:gen:test_2")
+        self.assertIsNotNone(row_vid)
+        self.assertIsNotNone(row_img)
+        self.assertEqual(row_vid["asset_origin"], "kling_mcp")
+        self.assertEqual(row_img["asset_origin"], "google_flow_mcp")
+        sidecar_img = (self.vault_dir / row_img["rel_path"]).with_suffix(".txt")
+        self.assertEqual(sidecar_img.read_text(encoding="utf-8").strip(), "Flow golden horizon portrait")
+        sidecar_vid = (self.vault_dir / row_vid["rel_path"]).with_suffix(".txt")
+
+        # Layer 1 duplicate: same source_id -> zero new rows
+        imp2 = mcp_importer.import_mcp_assets(conn, items_first, vault_dir=self.vault_dir)
+        self.assertEqual(imp2["imported"], 0)
+        self.assertEqual(imp2["duplicates"], 2)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0], after_n)
+
+        # Layer 2 + Layer 3: different source_id, same SHA-256 content bytes, richer prompt -> dedup + prompt enrichment
+        dup_copy = mcp_src / "renamed_duplicate_kling.mp4"
+        shutil.copyfile(loc_vid, dup_copy)
+        richer_prompt = "Ultra detailed cyberpunk wide lens tracking shot through misty alley @tessa"
+        imp3 = mcp_importer.import_mcp_assets(
+            conn,
+            [
+                {
+                    "file_path": str(dup_copy),
+                    "source_id": "kling:task:different_id_999",
+                    "prompt": richer_prompt,
+                    "platform": "kling",
+                    "media_type": "video",
+                }
+            ],
+            vault_dir=self.vault_dir,
+        )
+        self.assertEqual(imp3["imported"], 0)
+        self.assertEqual(imp3["duplicates"], 1)
+        self.assertEqual(imp3["prompts_enriched"], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0], after_n)
+
+        updated_row = conn.execute(
+            "SELECT prompt FROM media_assets WHERE file_id = ?", (row_vid["file_id"],)
+        ).fetchone()
+        self.assertEqual(updated_row[0], richer_prompt)
+        self.assertEqual(sidecar_vid.read_text(encoding="utf-8").strip(), richer_prompt)
+
+        # Existing non-empty prompt must be preserved if a later duplicate arrives with another prompt
+        imp4 = mcp_importer.import_mcp_assets(
+            conn,
+            [
+                {
+                    "file_path": str(dup_copy),
+                    "source_id": "kling:task:another_id_777",
+                    "prompt": "Different prompt should not overwrite curated text",
+                    "platform": "kling",
+                    "media_type": "video",
+                }
+            ],
+            vault_dir=self.vault_dir,
+        )
+        self.assertEqual(imp4["imported"], 0)
+        self.assertEqual(imp4["duplicates"], 1)
+        self.assertEqual(imp4["prompts_enriched"], 0)
+        preserved_row = conn.execute(
+            "SELECT prompt FROM media_assets WHERE file_id = ?", (row_vid["file_id"],)
+        ).fetchone()
+        self.assertEqual(preserved_row[0], richer_prompt)
         conn.close()
 
 

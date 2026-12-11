@@ -1,4 +1,4 @@
-"""High-contrast subtle-psychedelic Obsidian Aurora UI theme & Plotly chart styling."""
+"""HyperFrames-inspired high-contrast dark studio UI theme & Plotly chart styling."""
 from __future__ import annotations
 
 from html import escape
@@ -6,31 +6,34 @@ from typing import Any
 
 OBSIDIAN_AURORA_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap');
 
 :root {
-    --bg-obsidian: #0a0914;
-    --bg-surface: #131126;
-    --bg-card: rgba(21, 19, 38, 0.90);
-    --bg-input: #17152c;
-    --border-subtle: rgba(167, 139, 250, 0.24);
-    --border-glow: rgba(34, 211, 238, 0.55);
-    --accent-violet: #8b5cf6;
+    --bg-obsidian: #0a0a0a;
+    --bg-surface: #141414;
+    --bg-surface-2: #1a1a1a;
+    --bg-card: #141414;
+    --bg-input: #1a1a1a;
+    --border-subtle: #2a2a2a;
+    --border-light: #3a3a3a;
+    --border-glow: #22d3ee;
+    --accent-blue: #3b82f6;
     --accent-cyan: #22d3ee;
-    --accent-magenta: #ec4899;
+    --accent-green: #22c55e;
     --accent-amber: #f59e0b;
-    --text-primary: #f6f4ff;
-    --text-secondary: #d4cef2;
-    --text-placeholder: #b8b0de;
+    --accent-red: #ef4444;
+    --text-primary: #f5f5f5;
+    --text-secondary: #a0a0a0;
+    --text-placeholder: #737373;
 }
 
 @keyframes auroraBreath {
-    0%   { background-position: 0% 50%; }
-    50%  { background-position: 100% 50%; }
-    100% { background-position: 0% 50%; }
+    0%   { opacity: 0.96; }
+    50%  { opacity: 1.0; }
+    100% { opacity: 0.96; }
 }
 
-/* Force crisp dark obsidian base & pure bright text globally */
+/* Flat HyperFrames dark base & high-contrast typography */
 html, body, .stApp {
     background-color: var(--bg-obsidian) !important;
     color: var(--text-primary) !important;
@@ -38,14 +41,10 @@ html, body, .stApp {
 }
 
 .stApp {
-    background-image:
-        radial-gradient(circle at 12% 16%, rgba(139, 92, 246, 0.16) 0%, transparent 42%),
-        radial-gradient(circle at 88% 20%, rgba(6, 182, 212, 0.12) 0%, transparent 44%),
-        radial-gradient(circle at 50% 90%, rgba(236, 72, 153, 0.10) 0%, transparent 48%);
-    background-attachment: fixed;
+    background-image: none !important;
 }
 
-/* Eliminate faint/unreadable gray text anywhere in main view or sidebar */
+/* Eliminate low-contrast gray text anywhere in main view or sidebar */
 .stApp p, .stApp li, .stApp span, .stApp div,
 h1, h2, h3, h4, h5, h6,
 label,
@@ -72,41 +71,39 @@ label,
     opacity: 1 !important;
 }
 
-/* Sidebar crystal-clear surface */
+/* Flat HyperFrames sidebar */
 [data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #100e20 0%, #15112c 100%) !important;
-    border-right: 1px solid rgba(167, 139, 250, 0.25) !important;
+    background: #101010 !important;
+    border-right: 1px solid var(--border-subtle) !important;
 }
 
 [data-testid="stSidebar"] * {
     color: var(--text-primary);
 }
 
-/* Glassmorphic media & panel cards with specular top highlight */
+/* Flat minimal HyperFrames containers — borders over heavy shadows */
 [data-testid="stVerticalBlockBorderWrapper"] {
     background: var(--bg-card) !important;
     border: 1px solid var(--border-subtle) !important;
-    border-radius: 14px !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px rgba(4, 3, 12, 0.45);
-    backdrop-filter: blur(12px);
-    transition: border-color 0.26s ease, box-shadow 0.26s ease, transform 0.22s ease;
+    border-radius: 10px !important;
+    box-shadow: none !important;
+    transition: border-color 0.18s ease;
 }
 
 [data-testid="stVerticalBlockBorderWrapper"]:hover {
-    border-color: var(--border-glow) !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 10px 30px rgba(139, 92, 246, 0.20), 0 0 16px rgba(34, 211, 238, 0.12);
+    border-color: var(--border-light) !important;
 }
 
-/* Inputs, textareas, selectboxes — dark high-contrast wells with crisp white text */
+/* Inputs, textareas, selectboxes — crisp dark wells */
 input, textarea,
 [data-baseweb="input"] input,
 [data-baseweb="textarea"] textarea,
 [data-baseweb="select"] > div {
     background-color: var(--bg-input) !important;
-    color: #ffffff !important;
-    -webkit-text-fill-color: #ffffff !important;
-    border-color: rgba(167, 139, 250, 0.36) !important;
-    border-radius: 9px !important;
+    color: #f5f5f5 !important;
+    -webkit-text-fill-color: #f5f5f5 !important;
+    border-color: var(--border-subtle) !important;
+    border-radius: 6px !important;
 }
 
 input::placeholder, textarea::placeholder {
@@ -118,115 +115,153 @@ input::placeholder, textarea::placeholder {
 input:focus, textarea:focus,
 [data-baseweb="select"] > div:focus-within {
     border-color: var(--accent-cyan) !important;
-    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.24) !important;
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.35) !important;
 }
 
-/* Selectbox dropdown menu popovers */
+/* Selectbox dropdown popovers */
 [data-baseweb="popover"],
 [data-baseweb="menu"],
 [role="listbox"] {
-    background-color: #16142a !important;
-    border: 1px solid rgba(167, 139, 250, 0.38) !important;
+    background-color: #141414 !important;
+    border: 1px solid var(--border-light) !important;
 }
 
 [role="option"], [data-baseweb="menu"] li {
-    background-color: #16142a !important;
+    background-color: #141414 !important;
     color: var(--text-primary) !important;
 }
 
 [role="option"]:hover, [role="option"][aria-selected="true"], [data-baseweb="menu"] li:hover {
-    background-color: rgba(139, 92, 246, 0.32) !important;
+    background-color: #1f2937 !important;
     color: #ffffff !important;
 }
 
-/* Uniform 16:9 media heights ONLY inside Storyboard grid cards; Preview players keep full cinema size */
+/* Uniform 16:9 media heights inside Storyboard grid cards only */
 [data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-video) [data-testid="stImage"] img,
 [data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-still) [data-testid="stImage"] img,
 [data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-video) video,
 [data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-still) video {
-    height: 205px !important;
+    height: 196px !important;
     width: 100% !important;
     object-fit: cover !important;
-    border-radius: 9px;
-    background-color: #0e0c18;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    background-color: #050505;
+    border: 1px solid var(--border-subtle);
 }
 
 video {
-    max-height: 480px;
-    border-radius: 10px;
-    background-color: #0e0c18;
+    max-height: 460px;
+    border-radius: 8px;
+    background-color: #050505;
 }
 
-/* Secondary & default buttons — crisp dark indigo glass */
+/* Flat crisp buttons */
 button[kind="secondary"], .stButton > button:not([kind="primary"]), [data-testid="stFormSubmitButton"] > button:not([kind="primary"]) {
-    background: #1c1836 !important;
-    color: #f6f4ff !important;
-    border: 1px solid rgba(167, 139, 250, 0.42) !important;
-    border-radius: 9px !important;
+    background: var(--bg-surface-2) !important;
+    color: #f5f5f5 !important;
+    border: 1px solid var(--border-subtle) !important;
+    border-radius: 6px !important;
     font-weight: 500 !important;
-    transition: all 0.2s ease !important;
+    transition: border-color 0.16s ease, background 0.16s ease !important;
 }
 
 button[kind="secondary"]:hover, .stButton > button:not([kind="primary"]):hover {
     border-color: var(--accent-cyan) !important;
-    background: #252048 !important;
-    box-shadow: 0 0 14px rgba(34, 211, 238, 0.20) !important;
+    background: #202020 !important;
 }
 
-/* Primary luminous aurora buttons */
+/* Primary action buttons */
 button[kind="primary"] {
-    background: linear-gradient(135deg, #7c3aed 0%, #2563eb 52%, #0891b2 100%) !important;
-    background-size: 180% 180% !important;
-    border: 1px solid rgba(196, 181, 253, 0.55) !important;
+    background: #0891b2 !important;
+    border: 1px solid #22d3ee !important;
     color: #ffffff !important;
     font-weight: 600 !important;
-    border-radius: 9px !important;
-    box-shadow: 0 4px 18px rgba(124, 58, 237, 0.34) !important;
-    transition: all 0.24s ease !important;
+    border-radius: 6px !important;
+    box-shadow: none !important;
+    transition: background 0.16s ease !important;
 }
 
 button[kind="primary"]:hover {
-    box-shadow: 0 6px 24px rgba(34, 211, 238, 0.38), 0 0 18px rgba(236, 72, 153, 0.26) !important;
-    transform: translateY(-1px);
+    background: #06b6d4 !important;
 }
 
-/* Prismatic hairline studio banner */
+/* Compact HyperFrames header banner */
 .aurora-banner {
     position: relative;
-    background: linear-gradient(125deg, rgba(124,58,237,0.22), rgba(6,182,212,0.14), rgba(236,72,153,0.16));
-    background-size: 200% 200%;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-left: 3px solid var(--accent-cyan);
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 10px;
     animation: auroraBreath 16s ease infinite;
-    border: 1px solid rgba(167, 139, 250, 0.36);
-    border-radius: 14px;
-    padding: 15px 20px;
-    margin-bottom: 14px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-
-.aurora-banner::before {
-    content: "";
-    position: absolute;
-    left: 16px;
-    right: 16px;
-    top: 0;
-    height: 2px;
-    background: linear-gradient(90deg, #8b5cf6, #22d3ee, #ec4899, #f59e0b);
-    border-radius: 999px;
 }
 
 .aurora-title {
-    font-size: 1.38rem;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    color: #f8f6ff !important;
+    font-size: 1.15rem;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: #f5f5f5 !important;
     margin: 0;
 }
 
 .aurora-subtitle {
-    font-size: 0.86rem;
+    font-size: 0.80rem;
     color: var(--text-secondary) !important;
-    margin-top: 3px;
+    margin-top: 2px;
+}
+
+/* Active Clip Inspector Frame */
+[data-testid="stVerticalBlockBorderWrapper"]:has(.active-clip-marker) {
+    background: #11161b !important;
+    border: 1.5px solid var(--accent-cyan) !important;
+}
+
+.active-clip-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+    background: #0d1d24;
+    border: 1px solid rgba(34, 211, 238, 0.45);
+}
+
+.active-clip-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+}
+
+.active-clip-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.70rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    background: #22d3ee;
+    color: #04131a !important;
+}
+
+.active-clip-name {
+    font-weight: 600;
+    font-size: 0.90rem;
+    color: #ffffff !important;
+}
+
+.active-clip-meta {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.74rem;
+    color: #a5f3fc !important;
 }
 
 /* Chapter strip & headers */
@@ -234,73 +269,72 @@ button[kind="primary"]:hover {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    background: rgba(20, 18, 38, 0.85);
-    border: 1px solid rgba(167, 139, 250, 0.28);
-    border-radius: 12px;
-    margin-bottom: 12px;
+    gap: 6px;
+    padding: 8px 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    margin-bottom: 10px;
 }
 
 .chapter-pill {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 4px 11px;
-    border-radius: 999px;
-    font-size: 0.80rem;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    font-size: 0.76rem;
     font-weight: 600;
-    background: rgba(34, 30, 62, 0.95);
-    border: 1px solid rgba(196, 181, 253, 0.35);
-    color: #f6f4ff !important;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: #f5f5f5 !important;
 }
 
 .chapter-arrow {
-    color: #a5b4fc !important;
-    font-size: 0.85rem;
-    font-weight: 600;
+    color: var(--text-secondary) !important;
+    font-size: 0.80rem;
 }
 
 .scene-chapter-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 16px;
-    margin: 14px 0 10px 0;
-    background: linear-gradient(90deg, rgba(139, 92, 246, 0.18), rgba(19, 17, 38, 0.88));
-    border-radius: 10px;
-    border: 1px solid rgba(167, 139, 250, 0.26);
-    color: #f6f4ff !important;
+    padding: 8px 12px;
+    margin: 12px 0 8px 0;
+    background: var(--bg-surface);
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    color: #f5f5f5 !important;
 }
 
 .scene-chip {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 0.76rem;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 0.74rem;
     font-weight: 600;
-    color: #f6f4ff !important;
-    background: rgba(28, 24, 54, 0.95);
-    border: 1px solid rgba(167, 139, 250, 0.42);
+    color: #f5f5f5 !important;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
 }
 
 .card-title {
-    font-size: 0.94rem;
+    font-size: 0.90rem;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     margin-bottom: 3px;
-    color: #f8f6ff !important;
+    color: #f5f5f5 !important;
 }
 
 .card-meta {
-    font-size: 0.76rem;
+    font-size: 0.74rem;
     color: var(--text-secondary) !important;
-    font-family: 'JetBrains Mono', monospace;
-    margin-bottom: 8px;
+    font-family: 'IBM Plex Mono', monospace;
+    margin-bottom: 6px;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -309,86 +343,80 @@ button[kind="primary"]:hover {
 
 .color-dot {
     display: inline-block;
-    width: 10px;
-    height: 10px;
+    width: 9px;
+    height: 9px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.45);
     vertical-align: middle;
 }
 
 .pill-badge {
     display: inline-block;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 0.71rem;
-    font-family: 'JetBrains Mono', monospace;
-    background: rgba(139, 92, 246, 0.28);
-    border: 1px solid rgba(196, 181, 253, 0.45);
-    color: #f3e8ff !important;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 0.69rem;
+    font-family: 'IBM Plex Mono', monospace;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: #e5e5e5 !important;
 }
 
 .pill-cyan {
-    background: rgba(6, 182, 212, 0.24);
-    border-color: rgba(34, 211, 238, 0.48);
+    background: rgba(34, 211, 238, 0.14);
+    border-color: rgba(34, 211, 238, 0.45);
     color: #cffafe !important;
 }
 
 .pill-pink {
-    background: rgba(236, 72, 153, 0.24);
-    border-color: rgba(244, 114, 182, 0.48);
-    color: #fce7f3 !important;
+    background: rgba(59, 130, 246, 0.14);
+    border-color: rgba(59, 130, 246, 0.45);
+    color: #dbeafe !important;
 }
 
 /* Tabs refinement */
 [data-baseweb="tab-list"] {
-    gap: 8px;
-    border-bottom: 1px solid rgba(167, 139, 250, 0.28);
+    gap: 6px;
+    border-bottom: 1px solid var(--border-subtle);
     padding-bottom: 4px;
 }
 
 [data-baseweb="tab"] {
-    border-radius: 9px 9px 0 0;
-    padding: 9px 16px;
+    border-radius: 6px 6px 0 0;
+    padding: 8px 14px;
     font-weight: 600;
     color: var(--text-secondary) !important;
 }
 
 [aria-selected="true"][data-baseweb="tab"] {
-    background: rgba(139, 92, 246, 0.24) !important;
-    border-bottom: 2px solid #22d3ee !important;
+    background: var(--bg-surface-2) !important;
+    border-bottom: 2px solid var(--accent-cyan) !important;
     color: #ffffff !important;
 }
 
-/* Color-coded category containers & section headers */
+/* Subtle flat left-accent markers */
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-sort) {
-    border-left: 5px solid #8b5cf6 !important;
-    background: linear-gradient(180deg, rgba(139, 92, 246, 0.10) 0%, rgba(20, 18, 38, 0.92) 100%) !important;
+    border-left: 3px solid var(--accent-blue) !important;
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-text) {
-    border-left: 5px solid #06b6d4 !important;
-    background: linear-gradient(180deg, rgba(6, 182, 212, 0.10) 0%, rgba(16, 22, 40, 0.92) 100%) !important;
+    border-left: 3px solid var(--accent-cyan) !important;
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-preview) {
-    border: 1.5px solid rgba(245, 158, 11, 0.55) !important;
-    border-left: 6px solid #f59e0b !important;
-    background: linear-gradient(180deg, rgba(245, 158, 11, 0.14) 0%, rgba(22, 16, 32, 0.96) 100%) !important;
-    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.52), 0 0 22px rgba(245, 158, 11, 0.14) !important;
+    border: 1px solid var(--border-light) !important;
+    border-left: 3px solid var(--accent-amber) !important;
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-preview) video {
     height: auto !important;
-    max-height: 480px !important;
+    max-height: 460px !important;
     width: 100% !important;
     object-fit: contain !important;
-    border-radius: 10px;
-    border: 1px solid rgba(245, 158, 11, 0.42);
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-music) {
-    border-left: 5px solid #ec4899 !important;
-    background: linear-gradient(180deg, rgba(236, 72, 153, 0.10) 0%, rgba(26, 16, 38, 0.92) 100%) !important;
+    border-left: 3px solid var(--accent-green) !important;
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(.cat-marker-export) {
-    border-left: 5px solid #10b981 !important;
-    background: linear-gradient(180deg, rgba(16, 185, 129, 0.10) 0%, rgba(15, 25, 36, 0.92) 100%) !important;
+    border-left: 3px solid var(--accent-green) !important;
 }
 
 .cat-header-box {
@@ -397,190 +425,179 @@ button[kind="primary"]:hover {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 8px 12px;
-    margin-bottom: 10px;
-    border-radius: 9px;
+    padding: 7px 10px;
+    margin-bottom: 8px;
+    border-radius: 6px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
 }
 
 [data-testid="stSidebar"] .cat-header-box {
     flex-direction: column;
     align-items: flex-start;
-    gap: 6px;
-    padding: 8px 10px;
+    gap: 5px;
+    padding: 7px 9px;
 }
 
 .cat-pill {
     display: inline-block;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 0.70rem;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    font-family: 'JetBrains Mono', monospace;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 0.66rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    font-family: 'IBM Plex Mono', monospace;
     color: #ffffff !important;
     white-space: nowrap;
 }
 
 [data-testid="stSidebar"] .cat-pill {
-    font-size: 0.65rem;
+    font-size: 0.63rem;
     max-width: 100%;
     white-space: normal;
 }
 
-/* Unmistakable Video vs Still card identification */
+/* Video vs Still card top edge */
 [data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-video) {
-    border-top: 3px solid #22d3ee !important;
+    border-top: 2px solid var(--accent-cyan) !important;
 }
 
 [data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-still) {
-    border-top: 3px dashed #f59e0b !important;
-    border-color: rgba(245, 158, 11, 0.45) !important;
+    border-top: 2px dashed var(--accent-amber) !important;
 }
 
 .pill-video {
-    background: #0891b2 !important;
-    border-color: #67e8f9 !important;
-    color: #ffffff !important;
-    font-weight: 700;
+    background: rgba(34, 211, 238, 0.16) !important;
+    border-color: rgba(34, 211, 238, 0.55) !important;
+    color: #cffafe !important;
+    font-weight: 600;
 }
 
 .pill-still {
-    background: #d97706 !important;
-    border-color: #fde68a !important;
-    color: #ffffff !important;
-    font-weight: 700;
+    background: rgba(245, 158, 11, 0.16) !important;
+    border-color: rgba(245, 158, 11, 0.55) !important;
+    color: #fef3c7 !important;
+    font-weight: 600;
 }
 
 .pill-muted {
-    background: rgba(185, 28, 28, 0.85) !important;
-    border-color: #fca5a5 !important;
-    color: #ffffff !important;
-    font-weight: 700;
+    background: rgba(239, 68, 68, 0.22) !important;
+    border-color: rgba(239, 68, 68, 0.6) !important;
+    color: #fecaca !important;
+    font-weight: 600;
 }
 
-/* Preview playback queue strip inside Preview Module */
+/* Preview playback queue strip */
 .preview-queue-strip {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    padding: 8px 11px;
-    margin: 8px 0 10px 0;
-    background: rgba(12, 10, 24, 0.76);
-    border: 1px solid rgba(245, 158, 11, 0.34);
-    border-radius: 10px;
+    gap: 5px;
+    padding: 7px 10px;
+    margin: 6px 0 8px 0;
+    background: #0f0f0f;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
 }
 
 .pq-chip {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-size: 0.75rem;
-    font-weight: 600;
-    background: rgba(8, 145, 178, 0.24);
-    border: 1px solid rgba(34, 211, 238, 0.55);
-    color: #ecfeff !important;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 0.72rem;
+    font-weight: 500;
+    background: var(--bg-surface-2);
+    border: 1px solid rgba(34, 211, 238, 0.40);
+    color: #e5e5e5 !important;
 }
 
 .pq-chip-still {
-    background: rgba(217, 119, 6, 0.24);
-    border: 1px dashed rgba(245, 158, 11, 0.65);
-    color: #fef3c7 !important;
+    background: rgba(245, 158, 11, 0.10);
+    border: 1px dashed rgba(245, 158, 11, 0.50);
+    color: #fde68a !important;
 }
 
 .pq-arrow {
-    color: #fbbf24 !important;
-    font-size: 0.82rem;
-    font-weight: 700;
+    color: var(--text-secondary) !important;
+    font-size: 0.78rem;
 }
 
 .pq-scene-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     display: inline-block;
-    border: 1px solid rgba(255, 255, 255, 0.55);
 }
 
 .card-zone-label {
-    font-size: 0.72rem;
-    font-weight: 700;
+    font-size: 0.69rem;
+    font-weight: 600;
     letter-spacing: 0.04em;
-    padding: 3px 8px;
+    padding: 3px 7px;
     margin: 6px 0 4px 0;
-    border-radius: 6px;
-    font-family: 'JetBrains Mono', monospace;
+    border-radius: 4px;
+    font-family: 'IBM Plex Mono', monospace;
 }
 
 .card-zone-sort {
-    border-left: 3px solid #8b5cf6;
-    background: rgba(139, 92, 246, 0.16);
-    color: #e9d5ff !important;
+    border-left: 2px solid var(--accent-blue);
+    background: rgba(59, 130, 246, 0.10);
+    color: #dbeafe !important;
 }
 
 .card-zone-text {
-    border-left: 3px solid #06b6d4;
-    background: rgba(6, 182, 212, 0.16);
+    border-left: 2px solid var(--accent-cyan);
+    background: rgba(34, 211, 238, 0.10);
     color: #cffafe !important;
 }
 
 .card-zone-meta {
-    border-left: 3px solid #f59e0b;
-    background: rgba(245, 158, 11, 0.15);
+    border-left: 2px solid var(--accent-amber);
+    background: rgba(245, 158, 11, 0.10);
     color: #fef3c7 !important;
 }
 
-/* Pro NLE Scène-Studio: Pipeline Header, SORT vs PREVIEW Bridge & Broadcast Monitor */
+/* Compact HyperFrames Studio Pipeline Header & Zone Headers */
 .studio-pipeline-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 10px 16px;
-    margin-bottom: 12px;
-    border-radius: 12px;
-    background: rgba(13, 14, 28, 0.94);
-    border: 1px solid rgba(148, 163, 184, 0.24);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px rgba(0, 0, 0, 0.42);
+    gap: 8px;
+    padding: 8px 12px;
+    margin-bottom: 10px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
 }
 
 .sp-step {
     display: inline-flex;
     align-items: center;
-    gap: 9px;
-    padding: 6px 12px;
-    border-radius: 9px;
-    font-size: 0.80rem;
-    font-weight: 600;
-}
-
-.sp-step-sort {
-    background: rgba(139, 92, 246, 0.14);
-    border: 1px solid rgba(139, 92, 246, 0.48);
-    color: #ede9fe !important;
-}
-
-.sp-step-preview {
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.50);
-    color: #fef3c7 !important;
+    gap: 8px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 0.78rem;
+    font-weight: 500;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary) !important;
 }
 
 .sp-code {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.72rem;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    padding: 2px 7px;
-    border-radius: 5px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.69rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    padding: 2px 6px;
+    border-radius: 4px;
     color: #ffffff !important;
 }
 
 .sp-code-sort {
-    background: #7c3aed;
+    background: #2563eb;
 }
 
 .sp-code-preview {
@@ -590,22 +607,21 @@ button[kind="primary"]:hover {
 .sp-link {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.74rem;
-    color: #67e8f9 !important;
-    padding: 4px 11px;
-    border-radius: 999px;
-    background: rgba(6, 182, 212, 0.12);
-    border: 1px solid rgba(34, 211, 238, 0.36);
+    gap: 6px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.72rem;
+    color: #cffafe !important;
+    padding: 3px 10px;
+    border-radius: 4px;
+    background: rgba(34, 211, 238, 0.12);
+    border: 1px solid rgba(34, 211, 238, 0.35);
 }
 
 .sp-led-cyan {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: #22d3ee;
-    box-shadow: 0 0 8px #22d3ee;
     display: inline-block;
 }
 
@@ -614,117 +630,112 @@ button[kind="primary"]:hover {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 11px 14px;
-    margin-bottom: 12px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    gap: 8px;
+    padding: 8px 12px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
 }
 
 .zone-header-sort {
-    border-left: 4px solid #8b5cf6;
-    background: linear-gradient(90deg, rgba(139, 92, 246, 0.18), rgba(20, 18, 38, 0.85));
+    border-left: 3px solid var(--accent-blue);
 }
 
 .zone-header-preview {
-    border-left: 4px solid #f59e0b;
-    background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(22, 16, 32, 0.88));
+    border-left: 3px solid var(--accent-amber);
 }
 
 .zone-left {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     min-width: 0;
 }
 
 .zone-code-badge {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.76rem;
-    font-weight: 700;
-    letter-spacing: 0.07em;
-    padding: 5px 10px;
-    border-radius: 7px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    padding: 4px 8px;
+    border-radius: 4px;
     color: #ffffff !important;
     white-space: nowrap;
 }
 
 .zone-code-sort {
-    background: linear-gradient(135deg, #7c3aed, #0891b2);
-    box-shadow: 0 2px 10px rgba(124, 58, 237, 0.36);
+    background: #2563eb;
 }
 
 .zone-code-preview {
-    background: linear-gradient(135deg, #d97706, #ea580c);
-    box-shadow: 0 2px 10px rgba(217, 119, 6, 0.36);
+    background: #d97706;
 }
 
 .zone-title {
-    font-size: 1.02rem;
-    font-weight: 700;
+    font-size: 0.96rem;
+    font-weight: 600;
     color: #ffffff !important;
-    letter-spacing: -0.01em;
 }
 
 .zone-sub {
-    font-size: 0.80rem;
-    color: #d4cef2 !important;
-    margin-top: 2px;
+    font-size: 0.77rem;
+    color: var(--text-secondary) !important;
+    margin-top: 1px;
 }
 
 .zone-right-pill {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.73rem;
-    font-weight: 700;
-    padding: 4px 11px;
-    border-radius: 999px;
-    background: rgba(10, 9, 20, 0.75);
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    color: #f8f6ff !important;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.71rem;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 4px;
+    background: var(--bg-obsidian);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary) !important;
     white-space: nowrap;
 }
 
 .sort-preview-bridge {
     display: flex;
     align-items: center;
-    gap: 12px;
-    margin: 14px 4px;
-    padding: 8px 14px;
-    border-radius: 10px;
-    background: linear-gradient(90deg, rgba(139, 92, 246, 0.12), rgba(34, 211, 238, 0.14), rgba(245, 158, 11, 0.14));
-    border: 1px solid rgba(34, 211, 238, 0.32);
+    gap: 10px;
+    margin: 10px 0;
+    padding: 6px 12px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
 }
 
 .bridge-line {
     flex: 1;
     height: 1px;
-    background: linear-gradient(90deg, rgba(139, 92, 246, 0.6), rgba(34, 211, 238, 0.8), rgba(245, 158, 11, 0.6));
+    background: var(--border-subtle);
 }
 
 .bridge-pill {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.73rem;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    color: #ecfeff !important;
-    background: rgba(11, 14, 28, 0.92);
-    border: 1px solid rgba(34, 211, 238, 0.48);
-    padding: 4px 12px;
-    border-radius: 999px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.71rem;
+    font-weight: 600;
+    color: #cffafe !important;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-light);
+    padding: 3px 10px;
+    border-radius: 4px;
     white-space: nowrap;
 }
 
 .preview-settings-label {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.72rem;
-    font-weight: 700;
-    letter-spacing: 0.07em;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.70rem;
+    font-weight: 600;
+    letter-spacing: 0.05em;
     color: #fbbf24 !important;
-    padding: 5px 10px;
-    margin: 10px 0 8px 0;
-    border-left: 3px solid #f59e0b;
-    background: rgba(245, 158, 11, 0.10);
-    border-radius: 0 6px 6px 0;
+    padding: 4px 9px;
+    margin: 8px 0 6px 0;
+    border-left: 2px solid var(--accent-amber);
+    background: rgba(245, 158, 11, 0.08);
+    border-radius: 0 4px 4px 0;
 }
 
 .monitor-topbar {
@@ -733,39 +744,37 @@ button[kind="primary"]:hover {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 8px 12px;
-    margin: 10px 0 6px 0;
-    border-radius: 9px 9px 0 0;
-    background: #0c0e1c;
-    border: 1px solid rgba(245, 158, 11, 0.42);
+    padding: 7px 11px;
+    margin: 8px 0 5px 0;
+    border-radius: 6px 6px 0 0;
+    background: #0f0f0f;
+    border: 1px solid var(--border-subtle);
     border-bottom: none;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.75rem;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.73rem;
 }
 
 .monitor-status-live {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    color: #6ee7b7 !important;
-    font-weight: 700;
+    color: #4ade80 !important;
+    font-weight: 600;
 }
 
 .monitor-led-live {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    background: #10b981;
-    box-shadow: 0 0 9px #10b981;
+    background: #22c55e;
     display: inline-block;
 }
 
 .monitor-led-standby {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: #f59e0b;
-    box-shadow: 0 0 9px #f59e0b;
     display: inline-block;
 }
 
@@ -775,49 +784,86 @@ button[kind="primary"]:hover {
     align-items: center;
     justify-content: center;
     text-align: center;
-    gap: 8px;
-    padding: 28px 20px;
-    margin-top: 8px;
-    border-radius: 10px;
-    background: radial-gradient(circle at center, rgba(245, 158, 11, 0.08) 0%, rgba(9, 10, 20, 0.96) 72%);
-    border: 1px dashed rgba(245, 158, 11, 0.45);
+    gap: 6px;
+    padding: 20px 16px;
+    margin-top: 6px;
+    border-radius: 8px;
+    background: #0f0f0f;
+    border: 1px dashed var(--border-light);
 }
 
 .monitor-standby-title {
-    font-size: 0.95rem;
-    font-weight: 700;
-    color: #fef3c7 !important;
+    font-size: 0.90rem;
+    font-weight: 600;
+    color: #fde68a !important;
 }
 
 .monitor-standby-meta {
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 0.78rem;
-    color: #d4cef2 !important;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 0.75rem;
+    color: var(--text-secondary) !important;
 }
 </style>
 """
 
 _CATEGORY_META: dict[str, tuple[str, str, str]] = {
-    "sort": ("SORTEREN & VOLGORDE", "#8b5cf6", "rgba(139, 92, 246, 0.16)"),
-    "text": ("TEKST & AI-BESCHRIJVING", "#06b6d4", "rgba(6, 182, 212, 0.16)"),
-    "preview": ("PREVIEW & STILLS-MIX", "#f59e0b", "rgba(245, 158, 11, 0.16)"),
-    "music": ("MUZIEK, SCANNER & REGIE", "#ec4899", "rgba(236, 72, 153, 0.16)"),
-    "export": ("EXPORT & OPSLAAN", "#10b981", "rgba(16, 185, 129, 0.16)"),
+    "sort": ("SORTEREN & VOLGORDE", "#3b82f6", "rgba(59, 130, 246, 0.12)"),
+    "text": ("TEKST & AI-BESCHRIJVING", "#22d3ee", "rgba(34, 211, 238, 0.12)"),
+    "preview": ("PREVIEW & STILLS-MIX", "#f59e0b", "rgba(245, 158, 11, 0.12)"),
+    "music": ("MUZIEK, SCANNER & REGIE", "#22c55e", "rgba(34, 197, 94, 0.12)"),
+    "export": ("EXPORT & HYPERFRAMES", "#22c55e", "rgba(34, 197, 94, 0.12)"),
 }
 
 
 def render_category_header(category: str, icon: str, title: str, subtitle: str = "") -> str:
-    tag, col, bg = _CATEGORY_META.get(category, _CATEGORY_META["sort"])
-    sub_html = f"<div style='font-size:0.79rem;color:#d4cef2;margin-top:2px;'>{escape(subtitle)}</div>" if subtitle else ""
+    tag, col, _ = _CATEGORY_META.get(category, _CATEGORY_META["sort"])
+    sub_html = f"<div style='font-size:0.77rem;color:#a0a0a0;margin-top:2px;'>{escape(subtitle)}</div>" if subtitle else ""
     return (
         f"<div class='cat-header-box cat-marker-{escape(category)}' "
-        f"style='border-left:4px solid {col};background:{bg};'>"
+        f"style='border-left:3px solid {col};'>"
         f"<div>"
-        f"<div style='font-weight:700;font-size:0.96rem;color:#ffffff;'>{escape(icon)} {escape(title)}</div>"
+        f"<div style='font-weight:600;font-size:0.92rem;color:#f5f5f5;'>{escape(icon)} {escape(title)}</div>"
         f"{sub_html}"
         f"</div>"
         f"<span class='cat-pill' style='background:{col};'>{escape(tag)}</span>"
         f"</div>"
+    )
+
+
+def render_active_clip_header(
+    clip: dict[str, Any],
+    slot_idx: int | None = None,
+    scene_color: str = "#22d3ee",
+) -> str:
+    """Render unmistakable HyperFrames Active Clip Inspector bar."""
+    fname = str(clip.get("filename") or clip.get("file_id") or "")
+    plat = str(clip.get("platform") or "vault").upper()
+    mtype = str(clip.get("media_type") or "video")
+    type_ico = "📷 STILL" if mtype == "image" else "🎬 VIDEO"
+    dur_val = float(clip.get("duration_sec") or 0.0)
+    dur_txt = "FOTO" if mtype == "image" else f"{dur_val:.1f}s"
+    res_txt = str(clip.get("resolution") or "").strip()
+    sc_lbl = str(clip.get("scene_label") or "").strip() or "Niet ingedeeld"
+    is_muted = bool(clip.get("preview_muted"))
+    mute_badge = (
+        "<span class='pill-badge pill-muted'>🔇 GEMUTE</span>"
+        if is_muted
+        else "<span class='pill-badge pill-cyan'>🔊 ACTIEF</span>"
+    )
+    slot_txt = f"#{slot_idx} · " if slot_idx is not None else ""
+    meta_parts = [p for p in (type_ico, plat, dur_txt, res_txt) if p]
+    col = scene_color if (scene_color and scene_color.startswith("#") and len(scene_color) == 7) else "#22d3ee"
+    return (
+        "<div class='active-clip-bar active-clip-marker'>"
+        "<div class='active-clip-left'>"
+        "<span class='active-clip-pill'>● ACTIEVE CLIP</span>"
+        f"<span class='active-clip-name'>{escape(slot_txt + fname)}</span>"
+        f"<span class='scene-chip' style='border-color:{col};'>"
+        f"<span class='color-dot' style='background:{col};'></span>{escape(sc_lbl)}</span>"
+        f"{mute_badge}"
+        "</div>"
+        f"<div class='active-clip-meta'>{' • '.join(escape(x) for x in meta_parts)}</div>"
+        "</div>"
     )
 
 
@@ -858,7 +904,7 @@ def render_studio_pipeline_bar(
         "<div class='studio-pipeline-bar'>"
         "<div class='sp-step sp-step-sort'>"
         "<span class='sp-code sp-code-sort'>01 · SORT</span>"
-        f"<span>{scene_count} scènes · {total_clips} clips ordenen, benoemen &amp; beschrijven</span>"
+        f"<span>{scene_count} scènes · {total_clips} clips</span>"
         "</div>"
         "<span class='sp-link'>"
         "<span class='sp-led-cyan'></span>"
@@ -866,7 +912,7 @@ def render_studio_pipeline_bar(
         "</span>"
         "<div class='sp-step sp-step-preview'>"
         "<span class='sp-code sp-code-preview'>02 · PREVIEW</span>"
-        f"<span>{active_preview_clips} klaar · {muted_preview_clips} gemute · ~{est_sec:.1f}s</span>"
+        f"<span>{active_preview_clips} actief · {muted_preview_clips} gemute · ~{est_sec:.1f}s</span>"
         "</div>"
         "</div>"
     )
@@ -883,7 +929,7 @@ def render_sort_preview_bridge(
         "<span class='sp-code sp-code-sort'>SORT</span>"
         "<div class='bridge-line'></div>"
         "<span class='bridge-pill'>"
-        f"▼ LIVE GESYNCT MET PREVIEW · {sc_txt} ({active_count} actief / {muted_count} gemute)"
+        f"▼ GESYNCT · {sc_txt} ({active_count} actief / {muted_count} gemute)"
         "</span>"
         "<div class='bridge-line'></div>"
         "<span class='sp-code sp-code-preview'>PREVIEW</span>"
@@ -892,7 +938,7 @@ def render_sort_preview_bridge(
 
 
 def inject_theme(st_module: Any) -> None:
-    """Inject the high-contrast Obsidian Aurora theme CSS into Streamlit."""
+    """Inject the high-contrast HyperFrames-style dark studio CSS into Streamlit."""
     st_module.markdown(OBSIDIAN_AURORA_CSS, unsafe_allow_html=True)
 
 
@@ -905,10 +951,10 @@ def render_banner(title: str, subtitle: str) -> str:
     )
 
 
-def render_scene_chip(name: str, color: str = "#8b5cf6") -> str:
+def render_scene_chip(name: str, color: str = "#3b82f6") -> str:
     if not name or not name.strip():
-        return "<span class='scene-chip' style='border-color:rgba(212,206,242,0.28);color:#d4cef2;'>⚪ Geen scène</span>"
-    col = color if (color and color.startswith("#") and len(color) == 7) else "#8b5cf6"
+        return "<span class='scene-chip' style='border-color:#2a2a2a;color:#a0a0a0;'>⚪ Geen scène</span>"
+    col = color if (color and color.startswith("#") and len(color) == 7) else "#3b82f6"
     return (
         f"<span class='scene-chip' style='border-color:{col};'>"
         f"<span class='color-dot' style='background:{col};'></span>"
@@ -921,19 +967,19 @@ def render_chapter_strip(scenes: list[dict[str, Any]], counts_by_name: dict[str,
     if not scenes:
         return (
             "<div class='chapter-strip'>"
-            "<span style='color:#d4cef2;font-size:0.84rem;'>Nog geen scènes in je collectie — gebruik <b>Add scene</b> op een clip of voeg hieronder een nieuw hoofdstuk toe.</span>"
+            "<span style='color:#a0a0a0;font-size:0.82rem;'>Nog geen scènes in je collectie — gebruik <b>Add scene</b> op een clip of voeg een nieuw hoofdstuk toe.</span>"
             "</div>"
         )
     parts: list[str] = ["<div class='chapter-strip'>"]
     for idx, sc in enumerate(scenes, start=1):
         name = sc["name"]
-        col = sc.get("color") or "#8b5cf6"
+        col = sc.get("color") or "#3b82f6"
         cnt = counts_by_name.get(name, 0)
         parts.append(
             f"<span class='chapter-pill' style='border-color:{col};'>"
             f"<span class='color-dot' style='background:{col};'></span>"
             f"<span>{idx}. {escape(name)}</span>"
-            f"<span style='color:#d4cef2;font-size:0.74rem;'>({cnt})</span>"
+            f"<span style='color:#a0a0a0;font-size:0.72rem;'>({cnt})</span>"
             f"</span>"
         )
         if idx < len(scenes):
@@ -942,7 +988,7 @@ def render_chapter_strip(scenes: list[dict[str, Any]], counts_by_name: dict[str,
     if unassigned > 0:
         parts.append(
             f"<span class='chapter-arrow'>•</span>"
-            f"<span class='chapter-pill' style='border-style:dashed;border-color:rgba(212,206,242,0.38);'>"
+            f"<span class='chapter-pill' style='border-style:dashed;border-color:#3a3a3a;'>"
             f"Niet ingedeeld ({unassigned})</span>"
         )
     parts.append("</div>")
@@ -956,15 +1002,15 @@ def render_chapter_header(
     clip_count: int,
     total_dur_sec: float,
 ) -> str:
-    col = color if (color and color.startswith("#") and len(color) == 7) else "#8b5cf6"
+    col = color if (color and color.startswith("#") and len(color) == 7) else "#3b82f6"
     prefix = f"{chapter_idx}. " if chapter_idx is not None else ""
     return (
-        f"<div class='scene-chapter-header' style='border-left:4px solid {col};'>"
-        f"<div style='display:flex;align-items:center;gap:10px;font-weight:700;font-size:1.0rem;color:#f8f6ff;'>"
-        f"<span class='color-dot' style='background:{col};width:12px;height:12px;'></span>"
+        f"<div class='scene-chapter-header' style='border-left:3px solid {col};'>"
+        f"<div style='display:flex;align-items:center;gap:9px;font-weight:600;font-size:0.96rem;color:#f5f5f5;'>"
+        f"<span class='color-dot' style='background:{col};width:10px;height:10px;'></span>"
         f"<span>{escape(prefix + name)}</span>"
         f"</div>"
-        f"<div style='font-size:0.82rem;color:#d4cef2;font-family:\"JetBrains Mono\",monospace;'>"
+        f"<div style='font-size:0.78rem;color:#a0a0a0;font-family:\"IBM Plex Mono\",monospace;'>"
         f"{clip_count} clips • {round(total_dur_sec, 1)}s video"
         f"</div>"
         f"</div>"
@@ -972,14 +1018,14 @@ def render_chapter_header(
 
 
 def style_psychedelic_figure(fig: Any, title: str = "", height: int = 340) -> Any:
-    """Apply crisp high-contrast Obsidian Aurora styling to a Plotly figure."""
+    """Apply crisp high-contrast HyperFrames dark styling to a Plotly figure."""
     fig.update_layout(
-        title=dict(text=title, font=dict(color="#f6f4ff", size=14)),
+        title=dict(text=title, font=dict(color="#f5f5f5", size=14)),
         height=height,
         margin=dict(l=42, r=20, t=42 if title else 20, b=36),
-        paper_bgcolor="rgba(16, 14, 32, 0.92)",
-        plot_bgcolor="rgba(10, 9, 20, 0.96)",
-        font=dict(color="#e5e0ff", family="Inter, sans-serif", size=11),
+        paper_bgcolor="#141414",
+        plot_bgcolor="#0a0a0a",
+        font=dict(color="#e5e5e5", family="Inter, sans-serif", size=11),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -987,19 +1033,19 @@ def style_psychedelic_figure(fig: Any, title: str = "", height: int = 340) -> An
             xanchor="right",
             x=1,
             bgcolor="rgba(0,0,0,0)",
-            font=dict(color="#f6f4ff"),
+            font=dict(color="#f5f5f5"),
         ),
         xaxis=dict(
-            gridcolor="rgba(167, 139, 250, 0.16)",
-            zerolinecolor="rgba(167, 139, 250, 0.28)",
-            tickfont=dict(color="#d4cef2"),
-            title_font=dict(color="#f6f4ff"),
+            gridcolor="#222222",
+            zerolinecolor="#333333",
+            tickfont=dict(color="#a0a0a0"),
+            title_font=dict(color="#f5f5f5"),
         ),
         yaxis=dict(
-            gridcolor="rgba(167, 139, 250, 0.16)",
-            zerolinecolor="rgba(167, 139, 250, 0.28)",
-            tickfont=dict(color="#d4cef2"),
-            title_font=dict(color="#f6f4ff"),
+            gridcolor="#222222",
+            zerolinecolor="#333333",
+            tickfont=dict(color="#a0a0a0"),
+            title_font=dict(color="#f5f5f5"),
         ),
     )
     return fig

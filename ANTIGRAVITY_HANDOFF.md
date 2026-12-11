@@ -19,18 +19,20 @@ Dit document is bedoeld voor **toekomstige Antigravity-sessies** die openen in d
 ## 2. Architectuur-Overzicht (Modules)
 
 - [config.py](config.py): Pad-resolutie (`VAULT_DIR`, `CATALOG_DIR`, `DB_PATH`, `JSON_PATH`, `SCENES_JSON_PATH`, `SETTINGS_JSON_PATH`, `MANIFEST_PATH`, `THUMBS_CACHE_DIR`).
-- [db.py](db.py): Zero-data-loss SQLite laag, migraties (`media_assets`, `scenes`, `music_tracks`, `edit_projects`, `studio_settings`), iCloud/macOS PRAGMAs, `apply_board_layout`, `set_asset_preview_muted`, `set_assets_preview_muted_batch`, **`order_assets_by_scene_sorter`**, en JSON/sidecar synchronisatie.
-- [ingest.py](ingest.py): Verplaatst AI-video's/stills + `.txt`-sidecars uit `Downloads` / `00_inbox` naar de Vault, routet audio naar `04_audio_stems/`, voorkomt bestandsnaam-botsingen bij gelijke mtime, en schrijft fouten naar `_catalog/ingest_error.log`.
-- [still_motion.py](still_motion.py): 10 non-cheesy cinematische foto-stills profielen + `zoompan` filter-builder met wiskundige nul-zwarte-randen garantie.
+- [db.py](db.py): Zero-data-loss SQLite laag, migraties (`media_assets` incl. `source_id`/`source_url`/`asset_origin`, `scenes`, `music_tracks`, `edit_projects`, `studio_settings`), iCloud/macOS PRAGMAs, `find_asset_by_source_or_hash`, `enrich_asset_prompt_if_better`, `apply_board_layout`, `set_asset_preview_muted`, `set_assets_preview_muted_batch`, **`order_assets_by_scene_sorter`**, en JSON/sidecar synchronisatie.
+- [ingest.py](ingest.py): Verplaatst AI-video's/stills + `.txt`-sidecars uit `Downloads` / `00_inbox` naar de Vault, ontdekt ongeregistreerde Vault-bestanden (`scan_vault_untracked_files`), draait volledige detectie + lokale MCP-import via **`run_full_scan`**, en routet audio naar `04_audio_stems/`.
+- [mcp_importer.py](mcp_importer.py): Normaliseert & downloadt **Kling AI** en **Google Flow** MCP-exports (video/still + prompt naar `.txt` sidecar + SQLite) met 3-laags deduplicatie (`source_id`, SHA-256 `file_hash`, en prompt-verrijking zonder dubbele DB-rijen) + CLI/lokaal JSON & SQLite index-herkenning.
+- [hyperframes_bridge.py](hyperframes_bridge.py): Genereert HyperFrames HTML-composities + `hyperframes_manifest.json` via `export_hyperframes_project` (video's ongemoeid, CSS Ken Burns keyframes alleen op stills).
+- [still_motion.py](still_motion.py): 10 non-cheesy cinematische foto-stills profielen + `zoompan` filter-builder met wiskundige nul-zwarte-randen garantie (alleen getoond/gebruikt wanneer stills actief zijn).
 - [audio_analyzer.py](audio_analyzer.py): Dual-backend (`librosa` + pure-Python DSP fallback) voor BPM, beats, downbeats, phrases, energiecurves en beat-driven vs. ambient detectie.
-- [video_analyzer.py](video_analyzer.py): Clip-scanner (`Auto E`, `best_in_sec`, `dominant_color`) en 4-traps `get_or_create_thumbnail_b64` (`ffmpeg` CLI → sequentiële `cv2` → `PyAV` → macOS `qlmanage`).
+- [video_analyzer.py](video_analyzer.py): Clip-scanner (`Auto E`, `best_in_sec`, `dominant_color`) met `cv2` → `PyAV` fallback, 4-traps `get_or_create_thumbnail_b64`, en `get_or_create_mini_preview_b64` (lichtgewicht mini-preview cache in `cache/mini_previews/`).
 - [edit_engine.py](edit_engine.py): Alchemist Auto-Director met 5 presets, `stills_ratio_target` (`0%` = alleen video's standaard), Muziek-Adherentie, Strobe/BPM Exploratie, Verhaalvolgorde Vasthouden en A/B/C Takes.
 - [preview_renderer.py](preview_renderer.py): Dual-backend MP4 preview renderer (`ffmpeg` met segment-cache + `PyAV` fallback), `select_assets_for_preview(..., exclude_muted=True)` en `render_storyboard_preview(..., exclude_muted=True)`.
-- [drag_sorter.py](drag_sorter.py) & [components/drag_sorter/index.html](components/drag_sorter/index.html): Zero-dependency natieve Streamlit custom component op basis van **Pointer Events**.
-- [ui_theme.py](ui_theme.py) & [.streamlit/config.toml](.streamlit/config.toml): Hoog-contrast **Obsidian Aurora** dark theme, gekleurde categorieblokken (`sort`, `text`, `preview`, `music`, `export`) en Video-vs-Still onderscheid.
-- [studio_ui.py](studio_ui.py): Hoofdinterface met 5 pagina's (`vault`, `scene_studio`, `music`, `director`, `export`).
+- [drag_sorter.py](drag_sorter.py) & [components/drag_sorter/index.html](components/drag_sorter/index.html): Zero-dependency natieve Streamlit custom component op basis van **Pointer Events** met HyperFrames dark styling, `.tile-active`/`.cc-selected` highlight en inline `.mini-preview-dock` bij klik op een clip.
+- [ui_theme.py](ui_theme.py) & [.streamlit/config.toml](.streamlit/config.toml): HyperFrames flat dark studio theme (`#0a0a0a` / `#141414`, `#22d3ee` actieve focus), `render_active_clip_header` en duidelijke Video-vs-Still badges.
+- [studio_ui.py](studio_ui.py): Hoofdinterface met 5 pagina's (`vault`, `scene_studio`, `music`, `director`, `export`), Active Clip Focus Deck, Kling/Flow MCP Sync paneel en HyperFrames HTML export.
 - [exporters/fcpxml_exporter.py](exporters/fcpxml_exporter.py) & [exporters/resolve_bridge.py](exporters/resolve_bridge.py): FCPXML 1.10 YouTube 4K exporter (`V1`/`V2`/`V3` + `A1`) en optionele DaVinci Resolve Studio Scripting Bridge.
-- [tests/generate_synthetic_vault.py](tests/generate_synthetic_vault.py) & [tests/test_pipeline.py](tests/test_pipeline.py): Geïsoleerde 14-delige test-suite met synthetische video's/audio/stills (raakt nooit de echte Vault).
+- [tests/generate_synthetic_vault.py](tests/generate_synthetic_vault.py) & [tests/test_pipeline.py](tests/test_pipeline.py): Geïsoleerde test-suite (18 unit tests) met synthetische video's/audio/stills (raakt nooit de echte Vault).
 
 ---
 

@@ -22,6 +22,8 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 AI_KEYWORDS = (
     "kling",
     "flow",
+    "google_flow",
+    "googleflow",
     "veo",
     "kaiber",
     "imagen",
@@ -33,6 +35,7 @@ AI_KEYWORDS = (
     "runway",
     "sora",
     "luma",
+    "hyperframes",
 )
 
 
@@ -444,6 +447,236 @@ def run_ingest(
         "duplicates": total_dup,
         "audio_moved": aud_i,
         "errors": all_errs,
+    }
+
+
+def scan_vault_untracked_files(conn: Any, vault_dir: Path | None = None) -> dict[str, Any]:
+    """Discover new/untracked media files placed directly inside Vault folders without creating duplicates."""
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    discovered = 0
+    duplicates = 0
+    prompts_enriched = 0
+    errors: list[str] = []
+
+    c = conn.cursor()
+    existing_rel_paths = {
+        Path(str(r[0])).as_posix()
+        for r in c.execute("SELECT rel_path FROM media_assets WHERE rel_path IS NOT NULL").fetchall()
+        if r[0]
+    }
+    existing_file_ids = {
+        str(r[0])
+        for r in c.execute("SELECT file_id FROM media_assets").fetchall()
+        if r[0]
+    }
+
+    scan_roots = ("01_references", "02_stills_keyframes", "03_video_clips")
+    candidates: list[Path] = []
+    for folder_name in scan_roots:
+        root_dir = v_dir / folder_name
+        if not root_dir.exists():
+            continue
+        for p in sorted(root_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(v_dir).parts
+            if any(part.startswith(".") or part in ("_catalog", "cache") for part in rel_parts):
+                continue
+            ext = p.suffix.lower()
+            if ext not in VIDEO_EXTS and ext not in IMAGE_EXTS:
+                continue
+            candidates.append(p)
+
+    for src_path in candidates:
+        rel_posix = src_path.relative_to(v_dir).as_posix()
+        if rel_posix in existing_rel_paths:
+            continue
+
+        txt_sidecar = _find_sidecar(src_path)
+        prompt_text = ""
+        if txt_sidecar and txt_sidecar.exists():
+            try:
+                prompt_text = txt_sidecar.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                prompt_text = ""
+
+        try:
+            file_hash = calculate_sha256(src_path)
+            existing = c.execute(
+                "SELECT file_id, filename FROM media_assets WHERE file_hash = ?",
+                (file_hash,),
+            ).fetchone()
+            if existing:
+                duplicates += 1
+                if prompt_text:
+                    if db.enrich_asset_prompt_if_better(
+                        conn,
+                        str(existing[0]),
+                        prompt_text,
+                        vault_dir=v_dir,
+                    ):
+                        prompts_enriched += 1
+                continue
+
+            ext = src_path.suffix.lower()
+            media_type = "video" if ext in VIDEO_EXTS else "image"
+            name_lower = src_path.name.lower()
+            platform = detect_platform(name_lower)
+            clean_stem = sanitize_name(src_path.stem)
+
+            mtime = datetime.fromtimestamp(src_path.stat().st_mtime)
+            timestamp = mtime.strftime("%Y%m%d_%H%M%S")
+            file_id = f"{media_type[:3]}_{timestamp}_{file_hash[:8]}"
+            if file_id in existing_file_ids:
+                file_id = f"{media_type[:3]}_{timestamp}_{file_hash[:12]}"
+
+            if media_type == "video":
+                dur, fps, res = get_video_metadata(src_path)
+            else:
+                dur, fps = 0.0, 24.0
+                res = get_image_resolution(src_path)
+
+            camera_move, tags = parse_prompt_insights(prompt_text, clean_stem, src_path.stem)
+            analysis = analyze_media_asset(src_path, media_type)
+            if "error" in analysis:
+                analysis = {}
+
+            if media_type == "video" and dur <= 0.0 and analysis.get("duration_sec"):
+                dur = float(analysis["duration_sec"])
+            if media_type == "video" and (not res or res == "unknown") and analysis.get("resolution"):
+                res = str(analysis["resolution"])
+            if analysis.get("fps"):
+                fps = float(analysis["fps"])
+            if media_type == "image" and (not res or res == "unknown") and analysis.get("resolution"):
+                res = str(analysis["resolution"])
+
+            now_iso = datetime.now().isoformat()
+
+            def _insert(cn: Any) -> None:
+                cn.execute(
+                    """
+                    INSERT INTO media_assets (
+                        file_id, file_hash, filename, rel_path, media_type, platform, prompt,
+                        duration_sec, fps, resolution, camera_move, tags, created_at,
+                        auto_motion_energy, motion_curve_json, best_in_sec,
+                        usable_start_sec, usable_end_sec, avg_brightness, dominant_color,
+                        analyzed_at, asset_origin
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        file_id,
+                        file_hash,
+                        src_path.name,
+                        rel_posix,
+                        media_type,
+                        platform,
+                        prompt_text,
+                        dur,
+                        fps,
+                        res,
+                        camera_move,
+                        tags,
+                        now_iso,
+                        analysis.get("auto_motion_energy"),
+                        json.dumps(analysis.get("motion_curve", [])),
+                        analysis.get("best_in_sec", 0.0),
+                        analysis.get("usable_start_sec", 0.0),
+                        analysis.get("usable_end_sec"),
+                        analysis.get("avg_brightness"),
+                        analysis.get("dominant_color", ""),
+                        now_iso if analysis else "",
+                        "vault_scan",
+                    ),
+                )
+                cn.commit()
+
+            db._run_with_io_retry(conn, _insert)
+            existing_rel_paths.add(rel_posix)
+            existing_file_ids.add(file_id)
+            discovered += 1
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            errors.append(f"Vault scan fout ({src_path.name}): {exc}")
+
+    if discovered > 0 or prompts_enriched > 0:
+        db.sync_json_and_sidecar(
+            conn,
+            vault_dir=v_dir,
+            json_path=v_dir / "_catalog" / "catalog.json",
+        )
+
+    return {
+        "discovered": discovered,
+        "duplicates": duplicates,
+        "prompts_enriched": prompts_enriched,
+        "errors": errors,
+    }
+
+
+def run_full_scan(
+    downloads_dir: Path | None = None,
+    vault_dir: Path | None = None,
+    notify_mac: bool = False,
+    include_local_mcp: bool = True,
+    custom_mcp_dirs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Scan Downloads, 00_inbox, untracked Vault folders, and local Kling/Flow MCP dirs with zero duplicates."""
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    d_dir = Path(downloads_dir).expanduser().resolve() if downloads_dir is not None else config.DOWNLOADS_DIR
+
+    mcp_res: dict[str, Any] = {
+        "imported": 0,
+        "duplicates": 0,
+        "prompts_enriched": 0,
+        "errors": [],
+    }
+    if include_local_mcp:
+        conn_mcp = db.get_conn(v_dir / "_catalog" / "catalog.db")
+        try:
+            import mcp_importer
+
+            mcp_res = mcp_importer.scan_local_mcp_sources(
+                conn_mcp,
+                vault_dir=v_dir,
+                extra_dirs=custom_mcp_dirs,
+                move_inbox=True,
+            )
+        except Exception as exc:
+            mcp_res["errors"] = [f"MCP local scan fout: {exc}"]
+        finally:
+            conn_mcp.close()
+
+    ing_res = run_ingest(downloads_dir=d_dir, vault_dir=v_dir, notify_mac=notify_mac)
+
+    conn = db.get_conn(v_dir / "_catalog" / "catalog.db")
+    try:
+        vault_res = scan_vault_untracked_files(conn, vault_dir=v_dir)
+    finally:
+        conn.close()
+
+    all_errors = (
+        list(mcp_res.get("errors") or [])
+        + list(ing_res.get("errors") or [])
+        + list(vault_res.get("errors") or [])
+    )
+    return {
+        "ingested": int(ing_res.get("ingested") or 0),
+        "discovered": int(vault_res.get("discovered") or 0),
+        "mcp_imported": int(mcp_res.get("imported") or 0),
+        "duplicates": (
+            int(ing_res.get("duplicates") or 0)
+            + int(vault_res.get("duplicates") or 0)
+            + int(mcp_res.get("duplicates") or 0)
+        ),
+        "prompts_enriched": (
+            int(vault_res.get("prompts_enriched") or 0)
+            + int(mcp_res.get("prompts_enriched") or 0)
+        ),
+        "audio_moved": int(ing_res.get("audio_moved") or 0),
+        "errors": all_errors,
     }
 
 

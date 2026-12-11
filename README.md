@@ -6,22 +6,20 @@ Een modulaire Streamlit-studio bovenop jouw `ai_music_video_vault` (`catalog.db`
 
 ## Kernfuncties
 
-1. **🎭 Overzichtelijke Scène-Studio & Pointer-Events Sorter**:
-   - **Vloeiend slepen zonder vastlopen**: sleep scènes (`1, 2, 3...`) én individuele clips tussen/binnen scènes met 60fps Pointer Events en sla atomisch op met **💾 Volgorde Opslaan**.
-   - **Duidelijk Video vs. Still onderscheid**: filmclips (`🎬 VIDEO`, cyaan) staan standaard vóór stills (`📷 STILL / FOTO`, goud gestippeld).
-   - **Inline Beschrijving (`📝 Tekst`-icoon)**: klik direct rechts naast de clips van een scène om scène-naam, kleur, mood-tags en AI-beschrijving bij te werken.
-   - **Per-clip Mute (`🔇` / `🔊`)**: sluit losse clips uit van previews zonder ze uit je Vault te verwijderen.
-   - **Separaat Preview Module Blok**: speelt precies in de volgorde van je Scène-Sorteerder (`1 → 2 → 3...`), met live wachtrij en `0%–100%` Stills-Mix.
-2. **🎞️ Alle Media (Vault), Auto-Ingest & 4-Traps Video Thumbnails**:
-   - Behoudt 100% van jouw bestaande `catalog.db`, `catalog.json`, `.txt`-sidecars en `agent_selection.json` export.
-   - **Foutloze `ingest.py`**: pakt nieuwe AI-video's/stills + `.txt`-sidecars uit `Downloads` (via je macOS Shortcut of vanuit de zijbalk) en `00_inbox`, en routet audio naar `04_audio_stems/`.
-   - **4-Traps Thumbnail Extractor** (`ffmpeg` → `cv2` → `PyAV` → macOS `qlmanage`) + **Motion & Kleur Scanner** (`Auto E`, `best_in_sec`, dominante `#hex` kleur).
-3. **📷 Cinematische Foto-Stills (Non-Cheesy)**:
-   - 10 filmische camerabewegingen (`35mm Slow Push-In`, `Dolly Slider L→R / R→L`, `Anamorphic Breathe`, `Steadicam Float`, `Subtle Beat Punch + Drift`, etc.) met wiskundige nul-zwarte-randen garantie.
+1. **🎭 HyperFrames Scène-Studio, Active Clip Focus Deck & Click-to-Preview**:
+   - **Strakke HyperFrames-look (`ui_theme.py`)**: donker studio-raster (`#0a0a0a` / `#141414`), directe cyaan-accent (`#22d3ee`) op de actieve clip en een **Active Clip Focus Deck** bovenaan voor video/still-weergave, mute/unmute en prompt-bewerking.
+   - **Klik-voor-mini-preview in SORT & Mute Console**: klik op een cliptegel (of console-kaart) om direct een lichtgewicht MP4/still mini-preview te openen en door clips heen te bladeren (`◀ Vorige` / `Volgende ▶`).
+   - **Vloeiend slepen zonder vastlopen**: sleep scènes (`1, 2, 3...`) én individuele clips met 60fps Pointer Events; video's (`🎬 VIDEO`) blijven standaard vóór stills (`📷 STILL`).
+   - **Conditionele Still-beweging**: `Still-duur` en `Still-beweging (Ken Burns / Dolly)` verschijnen alléén wanneer je daadwerkelijk stills in je render/mix hebt — videoclips blijven ongemoeid.
+2. **🎞️ Volledige Scan Clips, Auto-Ingest & 4-Traps Thumbnails**:
+   - **✨ Scan Clips (Nieuwe files + Motion & Kleur)** voert eerst `run_full_scan()` uit over `Downloads`, `00_inbox`, ongeregistreerde Vault-mappen (`01_references`, `02_stills_keyframes`, `03_video_clips`) en lokale MCP-exports, synchroniseert de database en analyseert daarna met `cv2` → `PyAV` fallback.
+   - **☁️ Kling & Google Flow MCP Sync (`mcp_importer.py`)**: importeert assets + prompts (`.txt`-sidecars + SQLite) uit Kling & Google Flow zonder duplicaten via 3-laags deduplicatie (`source_id`, SHA-256 `file_hash`, en prompt-verrijking op bestaande rijen).
+3. **📷 Cinematische Foto-Stills (Alleen op Stills)**:
+   - 10 filmische camerabewegingen (`35mm Slow Push-In`, `Dolly Slider`, `Anamorphic Breathe`, etc.) met nul-zwarte-randen garantie — worden uitsluitend op foto-stills toegepast.
 4. **🎵 Muziek & Dynamiek Analyzer (`04_audio_stems/`)**:
    - Analyseert zowel **strak beat-gedreven tracks** (BPM, beats, downbeats, percussieve drops) als **lange cinematische projecties** (harmonische swells & phrases) met interactieve Plotly-grafieken.
-5. **🌀 Alchemist Montage-Regisseur & DaVinci Resolve 4K Export (`05_exports/`)**:
-   - **Automate Everything** + **A/B/C Takes** met **Muziek-Adherentie (%)**, **Strobe & BPM Exploratie (%)**, **Verhaalvolgorde Vasthouden (%)**, **0%–100% Stills-Mix**, `V1`/`V2`/`V3` tracks & **FCPXML 1.10 (YouTube 4K UHD 3840×2160 @ 24 fps)**.
+5. **🌀 Alchemist Regisseur, DaVinci Resolve 4K & HyperFrames HTML Export (`05_exports/`)**:
+   - **Automate Everything** + **A/B/C Takes** + **FCPXML 1.10 (YouTube 4K UHD)** én **⚡ HyperFrames Project (HTML)** (`hyperframes_bridge.py` met relatieve `media/`-symlinks en `npx hyperframes preview`).
 
 ---
 

@@ -287,13 +287,19 @@ def analyze_media_asset(abs_path: Path, media_type: str) -> dict[str, Any]:
         if media_type == "image":
             return _analyze_image(p)
         if HAS_CV2:
-            return _analyze_video_cv2(p)
+            try:
+                return _analyze_video_cv2(p)
+            except Exception as cv_exc:
+                if HAS_PYAV:
+                    return _analyze_video_pyav(p)
+                raise cv_exc
         return _analyze_video_pyav(p)
     except Exception as exc:
         return {"error": str(exc)}
 
 
 _THUMB_MEM_CACHE: dict[str, tuple[float, str]] = {}
+_MINI_PREVIEW_MEM_CACHE: dict[str, tuple[float, str]] = {}
 
 
 def get_or_create_thumbnail_b64(
@@ -458,4 +464,179 @@ def get_or_create_thumbnail_b64(
         return uri
     except Exception:
         return ""
+
+
+def get_or_create_mini_preview_b64(
+    abs_path: Path,
+    media_type: str,
+    file_id: str,
+    cache_dir: Path | None = None,
+    max_sec: float = 4.0,
+    width: int = 384,
+) -> str:
+    """Return a cached compact base64 MP4 (or JPEG for stills) data-URI for instant sorter click-preview."""
+    import base64
+    from fractions import Fraction
+    import config
+
+    src = Path(abs_path)
+    safe_id = "".join(ch for ch in str(file_id) if ch.isalnum() or ch in ("_", "-")) or "clip"
+    c_dir = Path(cache_dir) if cache_dir is not None else (config.CACHE_DIR / "mini_previews")
+    c_dir.mkdir(parents=True, exist_ok=True)
+
+    if media_type == "image":
+        return get_or_create_thumbnail_b64(
+            src,
+            "image",
+            f"{safe_id}_still",
+            thumbs_dir=c_dir,
+            size=(480, 270),
+        )
+
+    mp4_path = c_dir / f"{safe_id}.mp4"
+    src_mtime = 0.0
+    try:
+        if src.exists():
+            src_mtime = float(src.stat().st_mtime)
+    except OSError:
+        src_mtime = 0.0
+
+    mem_key = f"{mp4_path.resolve()}::{int(width)}::{float(max_sec):.2f}"
+    cached_mem = _MINI_PREVIEW_MEM_CACHE.get(mem_key)
+    if cached_mem is not None and cached_mem[0] == src_mtime and cached_mem[1]:
+        return cached_mem[1]
+
+    max_bytes = 2_500_000
+    try:
+        if mp4_path.exists() and mp4_path.stat().st_size > 500 and mp4_path.stat().st_mtime >= src_mtime:
+            raw = mp4_path.read_bytes()
+            if len(raw) <= max_bytes:
+                uri = "data:video/mp4;base64," + base64.b64encode(raw).decode("ascii")
+                _MINI_PREVIEW_MEM_CACHE[mem_key] = (src_mtime, uri)
+                return uri
+    except OSError:
+        pass
+
+    if not src.exists():
+        return ""
+
+    out_w = max(160, int(width) // 2 * 2)
+    dur_cap = max(0.5, float(max_sec))
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+            if Path(cand).exists():
+                ffmpeg_bin = cand
+                break
+
+    if ffmpeg_bin:
+        try:
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(src),
+                    "-t",
+                    f"{dur_cap:.2f}",
+                    "-vf",
+                    f"scale={out_w}:-2",
+                    "-r",
+                    "20",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "28",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                    "-movflags",
+                    "+faststart",
+                    str(mp4_path),
+                ],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            if mp4_path.exists() and mp4_path.stat().st_size > 500:
+                raw = mp4_path.read_bytes()
+                if len(raw) <= max_bytes:
+                    uri = "data:video/mp4;base64," + base64.b64encode(raw).decode("ascii")
+                    _MINI_PREVIEW_MEM_CACHE[mem_key] = (src_mtime, uri)
+                    return uri
+        except Exception:
+            pass
+        try:
+            if mp4_path.exists() and mp4_path.stat().st_size <= 500:
+                mp4_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if HAS_PYAV:
+        try:
+            with av.open(str(src)) as in_c:
+                vstream = next((s for s in in_c.streams if s.type == "video"), None)
+                if vstream is not None:
+                    src_w = int(vstream.codec_context.width or out_w)
+                    src_h = int(vstream.codec_context.height or int(out_w * 9 / 16))
+                    out_h = max(90, int(round(src_h * out_w / max(1, src_w))) // 2 * 2)
+                    target_fps = 20
+                    max_frames = max(1, int(round(dur_cap * target_fps)))
+                    step_t = 1.0 / float(target_fps)
+                    next_t = 0.0
+                    written = 0
+
+                    with av.open(str(mp4_path), mode="w", format="mp4") as out_c:
+                        codec_name = "libx264"
+                        try:
+                            out_stream = out_c.add_stream(codec_name, rate=target_fps)
+                        except Exception:
+                            out_stream = out_c.add_stream("mpeg4", rate=target_fps)
+                        out_stream.width = out_w
+                        out_stream.height = out_h
+                        out_stream.pix_fmt = "yuv420p"
+                        out_stream.time_base = Fraction(1, target_fps)
+                        if out_stream.codec_context.name == "libx264":
+                            out_stream.codec_context.options = {"preset": "ultrafast", "crf": "28"}
+
+                        last_t = 0.0
+                        in_fps = float(vstream.average_rate) if vstream.average_rate else 24.0
+                        for frame in in_c.decode(vstream):
+                            t_val = float(frame.time) if frame.time is not None else last_t + (1.0 / max(1.0, in_fps))
+                            last_t = t_val
+                            if t_val > dur_cap + 0.05 or written >= max_frames:
+                                break
+                            if t_val + 1e-6 < next_t:
+                                continue
+                            next_t += step_t
+                            pil_img = frame.to_image().convert("RGB").resize((out_w, out_h), Image.Resampling.BILINEAR)
+                            vf = av.VideoFrame.from_image(pil_img)
+                            vf.pts = written
+                            for pkt in out_stream.encode(vf):
+                                out_c.mux(pkt)
+                            written += 1
+
+                        for pkt in out_stream.encode():
+                            out_c.mux(pkt)
+
+            if mp4_path.exists() and mp4_path.stat().st_size > 500:
+                raw = mp4_path.read_bytes()
+                if len(raw) <= max_bytes:
+                    uri = "data:video/mp4;base64," + base64.b64encode(raw).decode("ascii")
+                    _MINI_PREVIEW_MEM_CACHE[mem_key] = (src_mtime, uri)
+                    return uri
+        except Exception:
+            try:
+                mp4_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return ""
+
 

@@ -5,18 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <style>
   :root {
-    --bg: #0b0917;
-    --lane: rgba(20, 18, 38, 0.94);
-    --tile-vid-bg: #0f1d2e;
-    --tile-still-bg: #24190d;
-    --border: rgba(167, 139, 250, 0.28);
+    --bg: #0a0a0a;
+    --surface: #141414;
+    --surface2: #1a1a1a;
+    --lane: #141414;
+    --tile-vid-bg: #12171b;
+    --tile-still-bg: #1c160e;
+    --border: #2a2a2a;
+    --border-light: #3a3a3a;
     --cyan: #22d3ee;
     --amber: #f59e0b;
-    --violet: #8b5cf6;
-    --emerald: #10b981;
+    --violet: #3b82f6;
+    --emerald: #22c55e;
     --crimson: #ef4444;
-    --text: #f8f6ff;
-    --sub: #d4cef2;
+    --text: #f5f5f5;
+    --sub: #a0a0a0;
   }
 
   * {
@@ -64,12 +67,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 9px 12px;
-    border-radius: 11px;
-    background: rgba(13, 14, 28, 0.96);
-    backdrop-filter: blur(8px);
-    border: 1px solid rgba(139, 92, 246, 0.42);
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: #141414;
+    border: 1px solid #2a2a2a;
   }
 
   .legend-row {
@@ -78,123 +79,237 @@
     align-items: center;
     gap: 7px;
     font-size: 11px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 
   .legend-video {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: rgba(8, 145, 178, 0.22);
-    border: 1.5px solid #22d3ee;
+    padding: 3px 8px;
+    border-radius: 4px;
+    background: rgba(34, 211, 238, 0.12);
+    border: 1px solid rgba(34, 211, 238, 0.55);
     color: #cffafe;
-    font-weight: 700;
+    font-weight: 600;
   }
 
   .legend-still {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: rgba(217, 119, 6, 0.22);
-    border: 1.5px dashed #f59e0b;
+    padding: 3px 8px;
+    border-radius: 4px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px dashed rgba(245, 158, 11, 0.65);
     color: #fef3c7;
-    font-weight: 700;
+    font-weight: 600;
   }
 
   .legend-muted {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: rgba(185, 28, 28, 0.22);
-    border: 1.5px dashed #f87171;
+    padding: 3px 8px;
+    border-radius: 4px;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px dashed rgba(239, 68, 68, 0.65);
     color: #fecaca;
-    font-weight: 700;
+    font-weight: 600;
   }
 
   .bar-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
   }
 
   .tool-btn {
     appearance: none;
-    border: 1px solid rgba(167, 139, 250, 0.45);
-    background: rgba(26, 24, 52, 0.95);
-    color: #f8f6ff;
+    border: 1px solid #2a2a2a;
+    background: #1a1a1a;
+    color: #f5f5f5;
     font-size: 11.5px;
     font-weight: 600;
-    padding: 6px 11px;
-    border-radius: 8px;
+    padding: 5px 10px;
+    border-radius: 6px;
     cursor: pointer;
-    transition: all 0.16s ease;
+    transition: border-color 0.14s ease, background 0.14s ease;
     white-space: nowrap;
   }
 
   .tool-btn:hover {
     border-color: var(--cyan);
-    background: rgba(34, 211, 238, 0.20);
+    background: #202020;
   }
 
   .btn-save {
-    border: 1px solid rgba(16, 185, 129, 0.55);
-    background: rgba(16, 185, 129, 0.16);
-    color: #d1fae5;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.12);
+    color: #bbf7d0;
   }
 
   .btn-save.dirty {
-    background: linear-gradient(135deg, #10b981, #0891b2);
-    border-color: #6ee7b7;
+    background: #0891b2;
+    border-color: #22d3ee;
     color: #ffffff;
-    box-shadow: 0 0 16px rgba(16, 185, 129, 0.52);
+  }
+
+  /* Inline HyperFrames Mini-Preview Dock */
+  .mini-preview-dock {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #11161b;
+    border: 1.5px solid #22d3ee;
+  }
+
+  .mini-preview-media {
+    width: 272px;
+    flex: 0 0 272px;
+    aspect-ratio: 16 / 9;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #050505;
+    border: 1px solid #2a2a2a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mini-preview-video,
+  .mini-preview-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    background: #050505;
+  }
+
+  .mini-preview-info {
+    flex: 1;
+    min-width: 220px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .mini-preview-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .mini-preview-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .mini-preview-badge {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: #22d3ee;
+    color: #04131a;
+    white-space: nowrap;
+  }
+
+  .mini-preview-fname {
+    font-size: 13px;
+    font-weight: 600;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 340px;
+  }
+
+  .mini-preview-meta {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    color: #a5f3fc;
+  }
+
+  .mini-preview-prompt {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #d4d4d4;
+    background: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 6px;
+    padding: 6px 8px;
+    max-height: 54px;
+    overflow: auto;
+  }
+
+  .mini-preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mini-close-btn {
+    appearance: none;
+    border: 1px solid #3a3a3a;
+    background: #1a1a1a;
+    color: #e5e5e5;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .mini-close-btn:hover {
+    border-color: #ef4444;
+    color: #fecaca;
   }
 
   .scene-row {
     position: relative;
-    background: rgba(15, 16, 30, 0.96);
-    border: 1px solid rgba(148, 163, 184, 0.24);
-    border-left: 5px solid var(--violet);
-    border-radius: 13px;
+    background: #141414;
+    border: 1px solid #2a2a2a;
+    border-left: 4px solid var(--violet);
+    border-radius: 8px;
     padding: 10px 12px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-    transition: box-shadow 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    transition: border-color 0.14s ease, background 0.14s ease;
   }
 
   .scene-row.scene-active {
     border-color: #22d3ee;
-    background: rgba(12, 34, 52, 0.96);
-    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.85), 0 0 22px rgba(34, 211, 238, 0.55);
-    animation: activeGlow 2.4s ease-in-out infinite;
-  }
-
-  @keyframes activeGlow {
-    0%, 100% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.85), 0 0 14px rgba(34, 211, 238, 0.40); }
-    50% { box-shadow: 0 0 0 2px rgba(34, 211, 238, 1.0), 0 0 28px rgba(34, 211, 238, 0.70); }
+    background: #11181e;
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.55);
   }
 
   .active-scene-badge {
     display: none;
     align-items: center;
     gap: 5px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10px;
-    font-weight: 800;
-    letter-spacing: 0.05em;
-    color: #06281e;
-    background: linear-gradient(135deg, #6ee7b7, #22d3ee);
-    padding: 2px 9px;
-    border-radius: 999px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #04131a;
+    background: #22d3ee;
+    padding: 2px 8px;
+    border-radius: 4px;
     white-space: nowrap;
     flex-shrink: 0;
     pointer-events: none;
-    box-shadow: 0 0 12px rgba(34, 211, 238, 0.45);
   }
 
   .scene-row.scene-active .active-scene-badge {
@@ -202,8 +317,8 @@
   }
 
   .scene-row.unassigned {
-    border-left: 5px dashed #64748b;
-    background: rgba(17, 16, 30, 0.74);
+    border-left: 4px dashed #525252;
+    background: #111111;
   }
 
   .scene-row.dragging-source {
@@ -527,31 +642,43 @@
   .clip-tile {
     position: relative;
     width: var(--tile-w, 134px);
-    border-radius: 10px;
+    border-radius: 7px;
     overflow: hidden;
-    cursor: grab;
+    cursor: pointer;
     touch-action: none;
     flex: 0 0 auto;
-    transition: transform 0.12s ease, box-shadow 0.12s ease, opacity 0.15s ease;
+    transition: transform 0.12s ease, border-color 0.14s ease, opacity 0.15s ease;
+  }
+
+  .board-wrap.has-active-clip .clip-tile:not(.tile-active):not(:hover) {
+    opacity: 0.72;
   }
 
   .clip-tile.tile-video {
     background: var(--tile-vid-bg);
-    border: 2px solid #22d3ee;
-    box-shadow: 0 3px 10px rgba(8, 145, 178, 0.22);
+    border: 1.5px solid rgba(34, 211, 238, 0.55);
   }
 
   .clip-tile.tile-still {
     background: var(--tile-still-bg);
-    border: 2px dashed #f59e0b;
-    box-shadow: 0 3px 10px rgba(217, 119, 6, 0.22);
+    border: 1.5px dashed rgba(245, 158, 11, 0.65);
+  }
+
+  .clip-tile.tile-active {
+    border: 2.5px solid #22d3ee !important;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.32) !important;
+    opacity: 1 !important;
+  }
+
+  .clip-tile.tile-active .clip-foot {
+    background: #0d2631 !important;
+    border-top-color: #22d3ee !important;
   }
 
   .clip-tile.tile-muted {
-    border: 2px dashed #ef4444 !important;
-    background: #1e1318 !important;
-    opacity: 0.62;
-    box-shadow: 0 2px 8px rgba(239, 68, 68, 0.22);
+    border: 1.5px dashed #ef4444 !important;
+    background: #1a1113 !important;
+    opacity: 0.55 !important;
   }
 
   .clip-tile.tile-muted .thumb-box img,
@@ -568,18 +695,66 @@
   }
 
   .clip-tile.drop-before {
-    box-shadow: -5px 0 0 0 #22d3ee, 0 0 14px rgba(34, 211, 238, 0.45);
+    box-shadow: -4px 0 0 0 #22d3ee;
   }
 
   .clip-tile.drop-after {
-    box-shadow: 5px 0 0 0 #22d3ee, 0 0 14px rgba(34, 211, 238, 0.45);
+    box-shadow: 4px 0 0 0 #22d3ee;
+  }
+
+  .active-clip-badge {
+    display: none;
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 4px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: #22d3ee;
+    color: #04131a;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+    z-index: 4;
+    pointer-events: none;
+  }
+
+  .clip-tile.tile-active .active-clip-badge {
+    display: inline-block;
+  }
+
+  .clip-hover-play {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: rgba(10, 10, 10, 0.78);
+    border: 1px solid rgba(34, 211, 238, 0.85);
+    color: #ffffff;
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity 0.14s ease;
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .clip-tile:not(.tile-muted):hover .clip-hover-play {
+    opacity: 1;
   }
 
   .thumb-box {
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
-    background: #0e0c1a;
+    background: #050505;
     overflow: hidden;
   }
 
@@ -973,11 +1148,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 9px 12px;
-    border-radius: 11px;
-    background: rgba(14, 14, 28, 0.96);
-    border: 1px solid rgba(245, 158, 11, 0.42);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: #141414;
+    border: 1px solid #2a2a2a;
   }
 
   .console-meta-group {
@@ -988,34 +1162,34 @@
   }
 
   .console-zone-pill {
-    padding: 3px 9px;
-    border-radius: 6px;
-    background: linear-gradient(135deg, #d97706, #ea580c);
+    padding: 3px 8px;
+    border-radius: 4px;
+    background: #d97706;
     color: #ffffff;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10.5px;
-    font-weight: 800;
-    letter-spacing: 0.06em;
+    font-weight: 700;
+    letter-spacing: 0.05em;
   }
 
   .console-scope-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 3px 10px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 3px 9px;
+    border-radius: 4px;
+    background: #1a1a1a;
+    border: 1px solid #2a2a2a;
     font-size: 11.5px;
-    font-weight: 700;
-    color: #f8fafc;
+    font-weight: 600;
+    color: #f5f5f5;
   }
 
   .console-scope-dot {
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.6);
+    border: 1px solid rgba(255, 255, 255, 0.5);
     display: inline-block;
   }
 
@@ -1023,35 +1197,35 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 10.5px;
-    font-weight: 700;
+    font-weight: 600;
   }
 
   .led-pill-on {
-    background: rgba(16, 185, 129, 0.16);
-    border: 1px solid rgba(16, 185, 129, 0.48);
-    color: #a7f3d0;
+    background: rgba(34, 197, 94, 0.14);
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    color: #bbf7d0;
   }
 
   .led-pill-muted {
-    background: rgba(239, 68, 68, 0.16);
-    border: 1px solid rgba(239, 68, 68, 0.48);
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
     color: #fecaca;
   }
 
   .led-pill-still-out {
-    background: rgba(245, 158, 11, 0.16);
+    background: rgba(245, 158, 11, 0.14);
     border: 1px dashed rgba(245, 158, 11, 0.50);
     color: #fde68a;
   }
 
   .led-pill-time {
-    background: rgba(30, 41, 59, 0.85);
-    border: 1px solid rgba(148, 163, 184, 0.32);
-    color: #e2e8f0;
+    background: #1a1a1a;
+    border: 1px solid #2a2a2a;
+    color: #e5e5e5;
   }
 
   .console-led {
@@ -1063,18 +1237,15 @@
   }
 
   .console-led.led-on {
-    background: #10b981;
-    box-shadow: 0 0 9px #10b981;
+    background: #22c55e;
   }
 
   .console-led.led-muted {
     background: #ef4444;
-    box-shadow: 0 0 9px #ef4444;
   }
 
   .console-led.led-still-out {
     background: #f59e0b;
-    box-shadow: 0 0 7px rgba(245, 158, 11, 0.75);
   }
 
   .console-actions {
@@ -1089,20 +1260,20 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    background: rgba(24, 24, 46, 0.94);
-    color: #f8fafc;
+    border: 1px solid #2a2a2a;
+    background: #1a1a1a;
+    color: #f5f5f5;
     font-size: 11px;
-    font-weight: 700;
-    padding: 5px 10px;
-    border-radius: 7px;
+    font-weight: 600;
+    padding: 5px 9px;
+    border-radius: 6px;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: border-color 0.14s ease, background 0.14s ease;
   }
 
   .console-act-btn:hover:not(:disabled) {
-    border-color: #fbbf24;
-    background: rgba(245, 158, 11, 0.20);
+    border-color: #f59e0b;
+    background: #222222;
   }
 
   .console-act-btn:disabled {
@@ -1113,48 +1284,55 @@
   .console-empty {
     padding: 20px;
     text-align: center;
-    border-radius: 10px;
-    background: rgba(12, 13, 26, 0.80);
-    border: 1px dashed rgba(245, 158, 11, 0.35);
-    color: #d4cef2;
+    border-radius: 8px;
+    background: #141414;
+    border: 1px dashed #2a2a2a;
+    color: #a0a0a0;
     font-size: 12.5px;
   }
 
   .console-grid {
     display: flex;
     flex-wrap: wrap;
-    gap: 9px;
-    padding: 9px;
-    border-radius: 11px;
-    background: rgba(10, 10, 22, 0.76);
-    border: 1px solid rgba(245, 158, 11, 0.22);
+    gap: 8px;
+    padding: 8px;
+    border-radius: 8px;
+    background: #0f0f0f;
+    border: 1px solid #2a2a2a;
   }
 
   .console-card {
     width: 176px;
-    border-radius: 10px;
+    border-radius: 7px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    background: #121526;
-    border: 1.5px solid rgba(16, 185, 129, 0.55);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.40);
-    transition: transform 0.12s ease, opacity 0.14s ease, border-color 0.14s ease;
+    background: #141414;
+    border: 1.5px solid rgba(34, 197, 94, 0.45);
+    cursor: pointer;
+    transition: transform 0.12s ease, opacity 0.14s ease, border-color 0.14s ease, background 0.14s ease;
   }
 
   .console-card:hover {
     transform: translateY(-1px);
   }
 
+  .console-card.cc-selected {
+    border: 2.5px solid #22d3ee !important;
+    background: #0d2230 !important;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.30) !important;
+    opacity: 1 !important;
+  }
+
   .console-card.cc-muted {
     border: 1.5px dashed #ef4444;
-    background: #1c1116;
+    background: #1a1113;
     opacity: 0.65;
   }
 
   .console-card.cc-stills-out {
     border: 1.5px dashed rgba(245, 158, 11, 0.65);
-    background: #1d170f;
+    background: #1a160e;
     opacity: 0.78;
   }
 
@@ -1384,6 +1562,7 @@
   let activeDrag = null;
   let muteSyncTimer = null;
   let activeSceneName = "";
+  let activeFileId = "";
 
   function postToStreamlit(type, extra) {
     window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, extra || {}), "*");
@@ -1511,7 +1690,8 @@
         action: "scene_clips_reorder",
         scene_name: currentArgs.scene_name || "",
         file_ids: fileIds,
-        muted_ids: parsed.mutedIds
+        muted_ids: parsed.mutedIds,
+        active_file_id: activeFileId
       });
       return;
     }
@@ -1521,7 +1701,8 @@
       scene_order: parsed.sceneIds,
       clips_by_scene: parsed.clipsMap,
       muted_ids: parsed.mutedIds,
-      active_scene_name: activeSceneName
+      active_scene_name: activeSceneName,
+      active_file_id: activeFileId
     });
   }
 
@@ -1546,6 +1727,17 @@
     });
   }
 
+  function setActiveClipUI(fileId) {
+    activeFileId = fileId || "";
+    root.classList.toggle("has-active-clip", Boolean(activeFileId));
+    Array.from(root.querySelectorAll(".clip-tile")).forEach(t => {
+      t.classList.toggle("tile-active", Boolean(activeFileId) && t.dataset.fileId === activeFileId);
+    });
+    Array.from(root.querySelectorAll(".console-card")).forEach(c => {
+      c.classList.toggle("cc-selected", Boolean(activeFileId) && c.dataset.fileId === activeFileId);
+    });
+  }
+
   function sceneNameOf(el) {
     const row = el && el.closest ? el.closest(".scene-row") : null;
     return row ? (row.dataset.sceneName || "") : "";
@@ -1560,6 +1752,24 @@
       commitLayout();
     } else {
       setValue({ action: "select_scene", active_scene_name: nm });
+    }
+  }
+
+  function selectClipById(fileId, sceneName) {
+    if (!fileId) return;
+    setActiveClipUI(fileId);
+    if (sceneName) {
+      activeSceneName = sceneName;
+      setActiveSceneUI(activeSceneName);
+    }
+    if (snapshotOrder() !== beforeSnap) {
+      commitLayout();
+    } else {
+      setValue({
+        action: "select_clip",
+        file_id: fileId,
+        active_scene_name: activeSceneName
+      });
     }
   }
 
@@ -1689,6 +1899,9 @@
       if (drag.kind === "clip") {
         const touched = sceneNameOf(drag.el);
         if (touched) activeSceneName = touched;
+        if (drag.el && drag.el.dataset.fileId) {
+          setActiveClipUI(drag.el.dataset.fileId);
+        }
       } else if (drag.kind === "scene" && drag.el && drag.el.dataset.sceneName) {
         activeSceneName = drag.el.dataset.sceneName;
       }
@@ -1698,6 +1911,8 @@
       if (snapshotOrder() !== beforeSnap) {
         scheduleAutoSave(600);
       }
+    } else if (drag.kind === "clip" && drag.el && drag.el.dataset.fileId) {
+      selectClipById(drag.el.dataset.fileId, sceneNameOf(drag.el));
     } else if (drag.kind === "scene" && drag.el && drag.el.dataset.sceneName && currentArgs.mode !== "scene_clips") {
       selectSceneByName(drag.el.dataset.sceneName);
     }
@@ -1711,14 +1926,20 @@
   function makeClipTile(clip, idx) {
     const isStill = clip.media_type === "image";
     const isMuted = Boolean(clip.preview_muted);
+    const isActive = Boolean(activeFileId) && clip.file_id === activeFileId;
     const tile = document.createElement("div");
-    tile.className = "clip-tile " + (isStill ? "tile-still" : "tile-video") + (isMuted ? " tile-muted" : "");
+    tile.className =
+      "clip-tile " +
+      (isStill ? "tile-still" : "tile-video") +
+      (isMuted ? " tile-muted" : "") +
+      (isActive ? " tile-active" : "");
     tile.dataset.fileId = clip.file_id;
     tile.dataset.mediaType = clip.media_type || "video";
     tile.dataset.durationSec = String(clip.duration_sec || 0);
     tile.dataset.muted = isMuted ? "1" : "0";
     const tipParts = [(isStill ? "[STILL] " : "[VIDEO] ") + (clip.filename || "")];
     if (clip.prompt) tipParts.push(clip.prompt.slice(0, 140));
+    tipParts.push("Klik voor mini-preview • Sleep om te sorteren");
     tile.title = tipParts.join(" — ");
 
     const box = document.createElement("div");
@@ -1748,6 +1969,16 @@
     typ.className = "clip-type";
     typ.textContent = isStill ? "📷 STILL" : "🎬 VIDEO";
     box.appendChild(typ);
+
+    const hoverPlay = document.createElement("span");
+    hoverPlay.className = "clip-hover-play";
+    hoverPlay.textContent = isStill ? "🔍" : "▶";
+    box.appendChild(hoverPlay);
+
+    const activeBadge = document.createElement("span");
+    activeBadge.className = "active-clip-badge";
+    activeBadge.textContent = "● ACTIEF";
+    box.appendChild(activeBadge);
 
     const mutedOv = document.createElement("span");
     mutedOv.className = "muted-overlay";
@@ -2269,6 +2500,119 @@
     return row;
   }
 
+  function renderMiniPreviewDock(preview) {
+    if (!preview || !preview.file_id) return null;
+    const dock = document.createElement("div");
+    dock.className = "mini-preview-dock";
+    dock.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+
+    const mediaWrap = document.createElement("div");
+    mediaWrap.className = "mini-preview-media";
+    const isStill = preview.media_type === "image";
+    if (!isStill && preview.video_b64) {
+      const vid = document.createElement("video");
+      vid.className = "mini-preview-video";
+      vid.src = preview.video_b64;
+      vid.autoplay = true;
+      vid.loop = true;
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.controls = true;
+      vid.onloadeddata = sendHeight;
+      mediaWrap.appendChild(vid);
+    } else if (preview.image_b64 || preview.thumb) {
+      const img = document.createElement("img");
+      img.className = "mini-preview-img";
+      img.src = preview.image_b64 || preview.thumb;
+      img.alt = preview.filename || "";
+      img.onload = sendHeight;
+      mediaWrap.appendChild(img);
+    } else {
+      const fb = document.createElement("div");
+      fb.className = "thumb-fallback";
+      fb.textContent = isStill ? "📷" : "🎬";
+      mediaWrap.appendChild(fb);
+    }
+    dock.appendChild(mediaWrap);
+
+    const info = document.createElement("div");
+    info.className = "mini-preview-info";
+
+    const head = document.createElement("div");
+    head.className = "mini-preview-head";
+
+    const tWrap = document.createElement("div");
+    tWrap.className = "mini-preview-title-wrap";
+    const bdg = document.createElement("span");
+    bdg.className = "mini-preview-badge";
+    bdg.textContent = "● ACTIEVE CLIP";
+    tWrap.appendChild(bdg);
+
+    const fname = document.createElement("span");
+    fname.className = "mini-preview-fname";
+    fname.textContent = preview.filename || preview.file_id;
+    tWrap.appendChild(fname);
+    head.appendChild(tWrap);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "mini-close-btn";
+    closeBtn.textContent = "✕ Sluiten";
+    closeBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+    closeBtn.addEventListener("click", function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      dock.remove();
+      sendHeight();
+      setValue({ action: "close_clip_preview" });
+    });
+    head.appendChild(closeBtn);
+    info.appendChild(head);
+
+    const meta = document.createElement("div");
+    meta.className = "mini-preview-meta";
+    const mParts = [
+      isStill ? "📷 STILL" : "🎬 VIDEO",
+      String(preview.platform || "vault").toUpperCase(),
+      isStill ? "FOTO" : (Number(preview.duration_sec || 0).toFixed(1) + "s"),
+    ];
+    if (preview.resolution) mParts.push(String(preview.resolution));
+    if (preview.scene_label) mParts.push("🎭 " + String(preview.scene_label));
+    meta.textContent = mParts.join(" · ");
+    info.appendChild(meta);
+
+    const prBox = document.createElement("div");
+    prBox.className = "mini-preview-prompt";
+    prBox.textContent = (preview.prompt && String(preview.prompt).trim())
+      ? String(preview.prompt).trim()
+      : "Geen prompt opgeslagen voor deze clip.";
+    info.appendChild(prBox);
+
+    const acts = document.createElement("div");
+    acts.className = "mini-preview-actions";
+    const mBtn = document.createElement("button");
+    mBtn.type = "button";
+    mBtn.className = "tool-btn";
+    const curMuted = Boolean(preview.preview_muted);
+    mBtn.textContent = curMuted ? "🔊 Unmute clip" : "🔇 Mute clip";
+    mBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+    mBtn.addEventListener("click", function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      setValue({
+        action: "toggle_clip_mute",
+        file_id: preview.file_id,
+        muted: !curMuted,
+        active_scene_name: preview.scene_label || activeSceneName
+      });
+    });
+    acts.appendChild(mBtn);
+    info.appendChild(acts);
+
+    dock.appendChild(info);
+    return dock;
+  }
+
   function renderBoard(args) {
     // A Streamlit re-render while an auto-save is pending: flush the local order first so it is never lost.
     if (muteSyncTimer !== null && currentArgs.mode !== "preview_console" && root.childElementCount > 0 && snapshotOrder() !== beforeSnap) {
@@ -2279,8 +2623,10 @@
     cleanupDrag();
     currentArgs = args || {};
     activeSceneName = currentArgs.active_scene_name || "";
+    activeFileId = currentArgs.active_file_id || "";
     root.style.setProperty("--tile-w", tileWidthPx(currentArgs.tile_size || "large"));
     root.innerHTML = "";
+    root.classList.toggle("has-active-clip", Boolean(activeFileId));
 
     const top = document.createElement("div");
     top.className = "board-topbar";
@@ -2321,13 +2667,18 @@
     top.appendChild(acts);
     root.appendChild(top);
 
+    if (currentArgs.active_clip_preview) {
+      const dock = renderMiniPreviewDock(currentArgs.active_clip_preview);
+      if (dock) root.appendChild(dock);
+    }
+
     const clipsByScene = currentArgs.clips_by_scene || {};
     if (currentArgs.mode === "scene_clips") {
       const scName = currentArgs.scene_name || "";
       const scObj = {
         scene_id: "focus",
         name: scName || "Niet ingedeeld",
-        color: currentArgs.scene_color || "#8b5cf6"
+        color: currentArgs.scene_color || "#3b82f6"
       };
       root.appendChild(makeSceneRow(scObj, 0, currentArgs.clips || [], false));
     } else {
@@ -2340,6 +2691,7 @@
     }
 
     setActiveSceneUI(activeSceneName);
+    setActiveClipUI(activeFileId);
     beforeSnap = snapshotOrder();
     updatePendingUI();
     requestAnimationFrame(sendHeight);
@@ -2350,6 +2702,7 @@
     clearMuteTimer();
     cleanupDrag();
     currentArgs = args || {};
+    activeFileId = currentArgs.active_file_id || "";
     root.innerHTML = "";
 
     const clips = Array.isArray(currentArgs.clips) ? currentArgs.clips : [];
@@ -2475,15 +2828,27 @@
         const isStill = clip.media_type === "image";
         const isMuted = Boolean(clip.preview_muted);
         const isIncluded = Boolean(clip.included_in_render);
+        const isSelected = Boolean(activeFileId) && clip.file_id === activeFileId;
         const reason = clip.excluded_reason || (isMuted ? "muted" : (isIncluded ? "" : "stills_limit"));
 
         const card = document.createElement("div");
         card.className =
           "console-card " +
           (isStill ? "tile-still " : "tile-video ") +
-          (isMuted ? "cc-muted" : (isIncluded ? "cc-active" : "cc-stills-out"));
+          (isMuted ? "cc-muted" : (isIncluded ? "cc-active" : "cc-stills-out")) +
+          (isSelected ? " cc-selected" : "");
         card.dataset.fileId = clip.file_id;
-        card.title = (clip.scene_label || "Geen scène") + " • " + (clip.filename || clip.file_id);
+        card.title = (clip.scene_label || "Geen scène") + " • " + (clip.filename || clip.file_id) + " (klik om actief te maken)";
+
+        card.addEventListener("click", function(e) {
+          if (e.target && e.target.closest && e.target.closest(".console-mute-btn, .console-solo-btn")) return;
+          setActiveClipUI(clip.file_id);
+          setValue({
+            action: "select_clip",
+            file_id: clip.file_id,
+            active_scene_name: clip.scene_label || ""
+          });
+        });
 
         // Top LED & slot strip
         const cHead = document.createElement("div");
