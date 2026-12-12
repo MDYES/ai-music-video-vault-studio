@@ -2420,6 +2420,227 @@ console.log("NLE_JS_SMOKE_OK");
                             self.assertIn("3179", url2)
                             self.assertEqual(m_run2.call_count, 2)
 
+    def test_26_header_clearance_timeline_audio_and_strobe_stills(self) -> None:
+        """Verify top-nav header clearance CSS, non-overlapping NLE chart, synced audio playbar, and default-ON Strobe using all project stills."""
+        import audio_analyzer
+        import db
+        import edit_engine
+        import ui_theme
+        from ui import tab_director
+
+        # 1. Header clearance CSS keeps top navigation buttons clear below [data-testid="stHeader"]
+        css = ui_theme.OBSIDIAN_AURORA_CSS
+        self.assertIn('header[data-testid="stHeader"]', css)
+        self.assertIn('[data-testid="stMainBlockContainer"]', css)
+        self.assertIn("padding-top: 3.6rem !important;", css)
+
+        # 2. Strobe toggle defaults ON in EditSettings, all presets, and ui/tab_director.py
+        self.assertTrue(edit_engine.EditSettings().enable_v3_flashes)
+        for p_key in edit_engine.PRESETS:
+            self.assertTrue(edit_engine.settings_from_preset(p_key).enable_v3_flashes, f"Preset {p_key} should default strobe ON")
+
+        dir_src = (PROJECT_ROOT / "ui" / "tab_director.py").read_text(encoding="utf-8")
+        self.assertIn('st_col1.toggle(', dir_src)
+        self.assertIn('s_dict.get("enable_v3_flashes", True)', dir_src)
+        self.assertIn('config={"displayModeBar": False}', dir_src)
+        self.assertIn('st.audio(str(audio_abs), start_time=audio_start, end_time=audio_end)', dir_src)
+        self.assertIn('highlight_range=(pre_s, pre_e) if pre_partial else None', dir_src)
+
+        # 3. Strobe ON uses ALL project stills even when clip source is video-only single scene, and raises stills_pct > 0
+        conn = db.get_conn()
+        all_assets = db.fetch_assets(conn)
+        conn.close()
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+
+        video_only_scene = [a for a in all_assets if a.get("media_type") != "image"]
+        project_stills = [a for a in all_assets if a.get("media_type") == "image"]
+        self.assertGreater(len(video_only_scene), 0)
+        self.assertGreater(len(project_stills), 0)
+
+        s_on = edit_engine.settings_from_preset("alchemist_auto")
+        self.assertTrue(s_on.enable_v3_flashes)
+        tl_on = edit_engine.generate_timeline(
+            video_only_scene,
+            beat_trk,
+            s_on,
+            project_stills=project_stills,
+        )
+        self.assertGreater(len(tl_on["v3_flashes"]), 0)
+        still_ids = {a["file_id"] for a in project_stills}
+        self.assertTrue(all(vf["file_id"] in still_ids for vf in tl_on["v3_flashes"]))
+        self.assertTrue(all(vf["media_type"] == "image" for vf in tl_on["v3_flashes"]))
+        self.assertGreater(tl_on["summary"]["stills_pct"], 0.0)
+
+        # 4. Strobe OFF produces zero strobe flashes and keeps stills_pct at 0.0% when stills_ratio_target=0
+        s_off = edit_engine.settings_from_preset("alchemist_auto")
+        s_off.enable_v3_flashes = False
+        tl_off = edit_engine.generate_timeline(
+            video_only_scene,
+            beat_trk,
+            s_off,
+            project_stills=project_stills,
+        )
+        self.assertEqual(tl_off["v3_flashes"], [])
+        self.assertEqual(tl_off["summary"]["stills_pct"], 0.0)
+
+        # 5. plot_nle_timeline renders non-overlapping legend below chart, clear track separation, Muziek line, and highlight zone
+        fig = tab_director.plot_nle_timeline(
+            tl_on,
+            beat_trk,
+            highlight_range=(2.0, 6.0),
+            highlight_label="🎯 2. Drop (2.0–6.0s)",
+        )
+        self.assertIsNotNone(fig)
+        self.assertGreaterEqual(int(fig.layout.height), 400)
+        self.assertEqual(fig.layout.legend.orientation, "h")
+        self.assertLess(float(fig.layout.legend.y), 0.0)
+        self.assertEqual(list(fig.layout.yaxis.ticktext), ["V2 Runner-Up", "V1 Montage", "V3 Flashes", "Muziek"])
+        trace_names = [tr.name for tr in fig.data if getattr(tr, "name", None)]
+        self.assertIn("Muziek Energie", trace_names)
+        self.assertIn("V3 Beat Flashes", trace_names)
+        music_trace = next(tr for tr in fig.data if getattr(tr, "name", None) == "Muziek Energie")
+        self.assertEqual(music_trace.fill, "tonexty")
+        self.assertTrue(all(float(y) >= 4.85 for y in music_trace.y))
+        vrect_shapes = [
+            sh for sh in fig.layout.shapes
+            if getattr(sh, "x0", None) == 2.0 and getattr(sh, "x1", None) == 6.0
+        ]
+        self.assertGreaterEqual(len(vrect_shapes), 1)
+
+    def test_27_director_scene_scoped_stills_mute_and_tooltips(self) -> None:
+        """Verify scene-scoped stills (no cross-scene leaks), consistent mute filtering for montage+Strobe, and help tooltips on all director controls."""
+        import audio_analyzer
+        import copy
+        import db
+        import edit_engine
+
+        # 1. Verify every interactive widget in ui/tab_director.py has a non-empty help tooltip & 3 clear blocks exist
+        dir_src = (PROJECT_ROOT / "ui" / "tab_director.py").read_text(encoding="utf-8")
+        for block_title in ("1. Bron & Filter", "2. Stijl, Strobe & Stills", "3. Tijdlijn & Preview"):
+            self.assertIn(block_title, dir_src)
+        self.assertIn("Ook stills uit andere scènes gebruiken", dir_src)
+        self.assertIn("bevat **0 eigen actieve stills**", dir_src)
+
+        tree = ast.parse(dir_src)
+        widget_methods = {"selectbox", "slider", "toggle", "checkbox", "radio", "number_input", "text_input", "button"}
+        missing_help: list[str] = []
+        widget_count = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in widget_methods:
+                widget_count += 1
+                has_help = any(kw.arg == "help" for kw in node.keywords)
+                if not has_help:
+                    missing_help.append(f"L{node.lineno}:{node.func.attr}")
+        self.assertGreaterEqual(widget_count, 20)
+        self.assertEqual(missing_help, [], f"Director widgets missing help tooltip: {missing_help}")
+
+        # 2. Build a 2-scene test set: 'forrestlanding' (with 1 active still + 1 muted still) & 'other_scene' (with active still)
+        conn = db.get_conn()
+        base_assets = db.fetch_assets(conn)
+        conn.close()
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+
+        vids = [copy.deepcopy(a) for a in base_assets if a.get("media_type") != "image"]
+        imgs = [copy.deepcopy(a) for a in base_assets if a.get("media_type") == "image"]
+        self.assertGreaterEqual(len(vids), 2)
+        self.assertGreaterEqual(len(imgs), 2)
+
+        # Assign scene labels and mute flags
+        for v in vids:
+            v["scene_label"] = "forrestlanding"
+            v["preview_muted"] = 0
+        v_muted = copy.deepcopy(vids[0])
+        v_muted["file_id"] = "vid_forrest_muted"
+        v_muted["filename"] = "forrest_muted.mp4"
+        v_muted["preview_muted"] = 1
+
+        still_forrest_active = copy.deepcopy(imgs[0])
+        still_forrest_active["file_id"] = "still_forrest_ok"
+        still_forrest_active["filename"] = "forrest_still_ok.png"
+        still_forrest_active["scene_label"] = "forrestlanding"
+        still_forrest_active["preview_muted"] = 0
+
+        still_forrest_muted = copy.deepcopy(imgs[1])
+        still_forrest_muted["file_id"] = "still_forrest_muted"
+        still_forrest_muted["filename"] = "forrest_still_muted.png"
+        still_forrest_muted["scene_label"] = "forrestlanding"
+        still_forrest_muted["preview_muted"] = 1
+
+        still_other_scene = copy.deepcopy(imgs[0])
+        still_other_scene["file_id"] = "still_other_scene"
+        still_other_scene["filename"] = "neon_city_still.png"
+        still_other_scene["scene_label"] = "neon_city"
+        still_other_scene["preview_muted"] = 0
+
+        still_other_muted = copy.deepcopy(imgs[1])
+        still_other_muted["file_id"] = "still_other_muted"
+        still_other_muted["filename"] = "neon_city_muted.png"
+        still_other_muted["scene_label"] = "neon_city"
+        still_other_muted["is_muted"] = True
+
+        all_two_scenes = vids + [v_muted, still_forrest_active, still_forrest_muted, still_other_scene, still_other_muted]
+        forrest_scoped = [a for a in all_two_scenes if a.get("scene_label") == "forrestlanding"]
+
+        # Case A: Single scene 'forrestlanding' + exclude_muted=True + allow_cross_scene_stills=False
+        pools_a = edit_engine.select_director_pools(
+            scoped_assets=forrest_scoped,
+            all_assets=all_two_scenes,
+            scope_mode="scene",
+            exclude_muted=True,
+            allow_cross_scene_stills=False,
+        )
+        self.assertEqual([a["file_id"] for a in pools_a["strobe_stills"]], ["still_forrest_ok"])
+        self.assertNotIn("vid_forrest_muted", [a["file_id"] for a in pools_a["active_pool"]])
+        self.assertNotIn("still_forrest_muted", [a["file_id"] for a in pools_a["active_pool"]])
+
+        s_mix = edit_engine.settings_from_preset("alchemist_auto")
+        s_mix.stills_ratio_target = 50
+        s_mix.enable_v3_flashes = True
+        tl_a = edit_engine.generate_timeline(
+            pools_a["active_pool"],
+            beat_trk,
+            s_mix,
+            project_stills=pools_a["strobe_stills"],
+            exclude_muted=True,
+        )
+        self.assertGreater(len(tl_a["v3_flashes"]), 0)
+        self.assertTrue(all(vf["file_id"] == "still_forrest_ok" for vf in tl_a["v3_flashes"]))
+        used_all_a = {sl["v1_file_id"] for sl in tl_a["slots"]} | {vf["file_id"] for vf in tl_a["v3_flashes"]}
+        self.assertNotIn("still_other_scene", used_all_a)
+        self.assertNotIn("still_forrest_muted", used_all_a)
+        self.assertNotIn("vid_forrest_muted", used_all_a)
+
+        # Case B: Single scene with 0 active own stills -> NO random cross-scene stills used
+        forrest_no_active_stills = vids + [still_forrest_muted]
+        pools_b = edit_engine.select_director_pools(
+            scoped_assets=forrest_no_active_stills,
+            all_assets=vids + [still_forrest_muted, still_other_scene],
+            scope_mode="scene",
+            exclude_muted=True,
+            allow_cross_scene_stills=False,
+        )
+        self.assertEqual(pools_b["strobe_stills"], [])
+        tl_b = edit_engine.generate_timeline(
+            pools_b["active_pool"],
+            beat_trk,
+            edit_engine.settings_from_preset("alchemist_auto"),
+            project_stills=pools_b["strobe_stills"],
+            exclude_muted=True,
+        )
+        self.assertEqual(tl_b["v3_flashes"], [])
+        self.assertEqual(tl_b["summary"]["stills_pct"], 0.0)
+
+        # Case C: Explicit opt-in allow_cross_scene_stills=True includes non-muted other-scene stills but STILL excludes muted stills
+        pools_c = edit_engine.select_director_pools(
+            scoped_assets=forrest_scoped,
+            all_assets=all_two_scenes,
+            scope_mode="scene",
+            exclude_muted=True,
+            allow_cross_scene_stills=True,
+        )
+        strobe_ids_c = {a["file_id"] for a in pools_c["strobe_stills"]}
+        self.assertEqual(strobe_ids_c, {"still_forrest_ok", "still_other_scene"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

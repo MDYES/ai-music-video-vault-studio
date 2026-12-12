@@ -69,6 +69,7 @@ def collect_persistable_settings() -> dict[str, Any]:
         "board_tile_size": st.session_state.get("board_tile_size", "large"),
         "auto_sync_on_startup": bool(st.session_state.get("auto_sync_on_startup", False)),
         "tile_size_v2_default": True,
+        "strobe_default_v2": True,
     }
 
 
@@ -124,6 +125,7 @@ def init_session_state(conn=None) -> None:
         "_scan_feedback": None,
         "_cloud_sync_feedback": None,
         "tile_size_v2_default": True,
+        "strobe_default_v2": True,
         "_last_drag_event_id": "",
         "_last_preview_console_event_id": "",
         "last_saved_at": "",
@@ -171,6 +173,9 @@ def init_session_state(conn=None) -> None:
             if isinstance(saved.get("settings_dict"), dict):
                 merged = settings_from_preset(st.session_state.get("active_preset", "alchemist_auto")).to_dict()
                 merged.update(saved["settings_dict"])
+                if not saved.get("strobe_default_v2"):
+                    # One-time upgrade: enable project-still Strobe Flashes by default.
+                    merged["enable_v3_flashes"] = True
                 st.session_state["settings_dict"] = merged
         st.session_state["persisted_settings_snapshot"] = collect_persistable_settings()
         st.session_state["_hydrated"] = True

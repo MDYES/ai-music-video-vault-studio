@@ -33,7 +33,7 @@ class EditSettings:
     beat_anticipation_ms: int = -33     # -80..0ms shift before beat for perceptual tightness
     allow_subtle_retime: bool = True    # 0.85x..1.15x micro-retime when clip is slightly short
     enable_v2_runner_ups: bool = True
-    enable_v3_flashes: bool = False
+    enable_v3_flashes: bool = True
     seed: int = 42
 
     def to_dict(self) -> dict[str, Any]:
@@ -56,7 +56,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "cross_dissolve_calm": 40,
             "color_flow_mode": "smooth",
             "build_up_riser": True,
-            "enable_v3_flashes": False,
+            "enable_v3_flashes": True,
         },
     },
     "cinematic_projection": {
@@ -75,7 +75,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "color_flow_mode": "smooth",
             "build_up_riser": False,
             "beat_anticipation_ms": 0,
-            "enable_v3_flashes": False,
+            "enable_v3_flashes": True,
         },
     },
     "narrative_arc": {
@@ -93,7 +93,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "cross_dissolve_calm": 35,
             "color_flow_mode": "drop_contrast",
             "build_up_riser": True,
-            "enable_v3_flashes": False,
+            "enable_v3_flashes": True,
         },
     },
     "beat_locked": {
@@ -112,7 +112,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "color_flow_mode": "drop_contrast",
             "build_up_riser": True,
             "beat_anticipation_ms": -35,
-            "enable_v3_flashes": False,
+            "enable_v3_flashes": True,
         },
     },
     "psychedelic_strobe": {
@@ -177,6 +177,55 @@ def _get_effective_energy(asset: dict[str, Any]) -> float:
     if manual is not None:
         return float(manual)
     return 5.0
+
+
+def is_asset_muted(asset: dict[str, Any]) -> bool:
+    """Return True if an asset (video or still) is muted via either preview_muted or is_muted."""
+    return bool(asset.get("preview_muted") or asset.get("is_muted"))
+
+
+def select_director_pools(
+    scoped_assets: list[dict[str, Any]],
+    all_assets: list[dict[str, Any]],
+    scope_mode: str = "vault",
+    exclude_muted: bool = True,
+    allow_cross_scene_stills: bool = False,
+) -> dict[str, Any]:
+    """Build consistent active montage pool + strobe still pool respecting scene scope & mute filter.
+
+    - When ``exclude_muted=True``, muted videos AND muted stills are excluded from BOTH
+      the regular montage pool and the strobe still pool.
+    - When ``scope_mode == "scene"`` (or ``"filtered"``) and ``allow_cross_scene_stills=False``,
+      ONLY stills belonging to ``scoped_assets`` are eligible for regular montage and strobe flashes.
+    - Vault-wide stills are only used when ``scope_mode == "vault"`` or ``allow_cross_scene_stills=True``.
+    """
+    muted_skipped = sum(1 for a in scoped_assets if is_asset_muted(a)) if exclude_muted else 0
+    muted_stills_skipped = (
+        sum(1 for a in scoped_assets if a.get("media_type") == "image" and is_asset_muted(a))
+        if exclude_muted
+        else 0
+    )
+    active_pool = [a for a in scoped_assets if not (exclude_muted and is_asset_muted(a))]
+
+    scene_own_stills = [a for a in active_pool if a.get("media_type") == "image"]
+    use_vault_stills = (scope_mode == "vault") or bool(allow_cross_scene_stills)
+    if use_vault_stills:
+        strobe_stills = [
+            a
+            for a in all_assets
+            if a.get("media_type") == "image" and not (exclude_muted and is_asset_muted(a))
+        ]
+    else:
+        strobe_stills = list(scene_own_stills)
+
+    return {
+        "active_pool": active_pool,
+        "scene_own_stills": scene_own_stills,
+        "strobe_stills": strobe_stills,
+        "muted_skipped": muted_skipped,
+        "muted_stills_skipped": muted_stills_skipped,
+        "uses_cross_scene_stills": use_vault_stills and scope_mode != "vault",
+    }
 
 
 def _build_cut_grid(track: dict[str, Any], settings: EditSettings) -> list[dict[str, Any]]:
@@ -553,26 +602,208 @@ def _generate_markers(track: dict[str, Any], slots: list[dict[str, Any]]) -> lis
     return markers
 
 
+def _score_strobe_still(
+    asset: dict[str, Any],
+    slot: dict[str, Any],
+    v1_color: str,
+    usage_counts: dict[str, int],
+    last_flash_fid: str | None,
+    rng: random.Random,
+) -> float:
+    """Score a project still candidate for a BPM- and mood/energy-aligned V3 strobe flash."""
+    fid = asset["file_id"]
+    slot_e = float(slot.get("energy") or 5.0)
+    clip_e = _get_effective_energy(asset)
+
+    # 1. Energy match (0..24 pts)
+    energy_score = max(0.0, 24.0 - abs(clip_e - slot_e) * 2.8)
+
+    # 2. Mood / atmosphere / section keyword match (0..22 pts)
+    hay = " ".join(
+        str(asset.get(k) or "") for k in ("mood", "tags", "prompt", "scene_label", "filename")
+    ).lower()
+    sec_name = (slot.get("section_name") or "").lower()
+    scene_target = (slot.get("scene_target") or "").lower()
+
+    mood_score = 0.0
+    if scene_target and scene_target in hay:
+        mood_score += 14.0
+    if slot_e >= 7.0 or any(k in sec_name for k in ("drop", "climax", "peak")):
+        mood_tokens = ("neon", "electric", "intense", "psychedelic", "vivid", "fire", "flash", "bright", "energy", "rave", "cyber", "storm")
+    elif any(k in sec_name for k in ("build", "riser")) or slot_e >= 5.5:
+        mood_tokens = ("glow", "pulse", "tension", "rising", "mist", "laser", "kinetic", "motion", "warm", "aura")
+    else:
+        mood_tokens = ("dream", "calm", "ambient", "ethereal", "mist", "forest", "dark", "soft", "cosmic", "still", "serene")
+    hits = sum(1 for tok in mood_tokens if tok in hay)
+    mood_score += min(12.0, hits * 4.0)
+
+    # 3. Visual color contrast against underlying V1 clip (0..12 pts)
+    still_col = asset.get("dominant_color") or ""
+    contrast_score = _color_distance(v1_color, still_col) * 12.0 if (v1_color and still_col) else 4.0
+
+    # 4. Rating quality (0..10 pts)
+    rating_score = (float(asset.get("rating") or 3) - 1.0) * 2.5
+
+    # 5. Rotation across ALL project stills so every still gets featured
+    uses = usage_counts.get(fid, 0)
+    rot_penalty = -28.0 * uses - (85.0 if fid == last_flash_fid else 0.0)
+
+    return energy_score + mood_score + contrast_score + rating_score + rot_penalty + rng.uniform(-1.0, 1.0)
+
+
+def _generate_strobe_flashes(
+    populated_slots: list[dict[str, Any]],
+    track: dict[str, Any],
+    settings: EditSettings,
+    still_candidates: list[dict[str, Any]],
+    fallback_by_slot: dict[int, tuple[dict[str, Any], float]],
+    rng: random.Random,
+    require_stills: bool = False,
+) -> list[dict[str, Any]]:
+    """Generate BPM- and mood/energy-driven V3 strobe flashes using scoped/project stills when enabled."""
+    if not settings.enable_v3_flashes or not populated_slots:
+        return []
+    if require_stills and not still_candidates:
+        return []
+
+    fps = float(settings.fps or 24.0)
+    bpm = max(40.0, float(track.get("bpm") or 120.0))
+    beat_sec = 60.0 / bpm
+    beats = sorted(float(b) for b in (track.get("beats") or []))
+    strobe_lvl = max(0.0, min(1.0, float(settings.strobe_bpm_exploration) / 100.0))
+
+    energies = [float(s.get("energy") or 5.0) for s in populated_slots]
+    avg_e = sum(energies) / max(1, len(energies))
+    peak_e = max(energies) if energies else 5.0
+
+    # BPM-adaptive flash duration (2..4 frames, tighter on fast BPM)
+    base_frames = 2.0 if bpm >= 132.0 else (3.0 if bpm >= 95.0 else 4.0)
+    flash_dur = _quantize_time(max(2.0 / fps, min(base_frames / fps, beat_sec * 0.28)), fps)
+
+    # BPM-adaptive minimum spacing between flashes (scales with BPM & strobe exploration)
+    base_beats_gap = 1.0 if strobe_lvl >= 0.70 else (2.0 if strobe_lvl >= 0.35 else 3.0)
+    min_gap_sec = max(flash_dur * 2.5, beat_sec * base_beats_gap * 0.85)
+
+    flashes: list[dict[str, Any]] = []
+    usage_counts: dict[str, int] = {}
+    last_flash_t = -999.0
+    last_flash_fid: str | None = None
+
+    def _emit_flash(slot: dict[str, Any], start_t: float) -> None:
+        nonlocal last_flash_t, last_flash_fid
+        s_idx = int(slot["slot_idx"])
+        v1_col = slot.get("v1_color") or "#6d28d9"
+        if still_candidates:
+            cand = max(
+                still_candidates,
+                key=lambda a: _score_strobe_still(a, slot, v1_col, usage_counts, last_flash_fid, rng),
+            )
+            in_sec = 0.0
+        else:
+            cand, in_sec = fallback_by_slot[s_idx]
+        fid = cand["file_id"]
+        usage_counts[fid] = usage_counts.get(fid, 0) + 1
+        last_flash_t = start_t
+        last_flash_fid = fid
+        dur_clamped = _quantize_time(min(flash_dur, max(1.0 / fps, float(slot["end_sec"]) - start_t)), fps)
+        if dur_clamped <= 0:
+            return
+        flashes.append(
+            {
+                "slot_idx": s_idx,
+                "start_sec": _quantize_time(start_t, fps),
+                "duration_sec": dur_clamped,
+                "file_id": fid,
+                "filename": cand["filename"],
+                "media_type": cand.get("media_type") or "image",
+                "in_sec": 0.0 if (cand.get("media_type") == "image") else in_sec,
+                "energy": round(float(slot.get("energy") or 5.0), 2),
+                "bpm": round(bpm, 1),
+                "mood_tag": str(cand.get("mood") or slot.get("section_name") or ""),
+            }
+        )
+
+    for idx, slot in enumerate(populated_slots):
+        s_t = float(slot["start_sec"])
+        e_t = float(slot["end_sec"])
+        dur = float(slot["duration_sec"])
+        e_val = float(slot.get("energy") or 5.0)
+        p_val = float(slot.get("percussive") or e_val)
+        sec_name = (slot.get("section_name") or "").lower()
+        is_drop = any(k in sec_name for k in ("drop", "climax", "peak"))
+        is_buildup = "build" in sec_name
+        is_burst = bool(slot.get("is_strobe_burst"))
+
+        if idx == 0 and not is_burst and not is_drop:
+            continue
+
+        # Effective gap tightens on strobe bursts & drops
+        eff_gap = min_gap_sec * (0.55 if is_burst else (0.75 if is_drop else 1.0))
+        high_energy_hit = (
+            is_burst
+            or (is_drop and e_val >= max(4.8, avg_e - 0.3))
+            or (is_buildup and e_val >= max(5.2, avg_e))
+            or e_val >= max(6.2, avg_e + 0.6)
+            or p_val >= max(6.4, avg_e + 0.7)
+        )
+
+        if high_energy_hit and (s_t - last_flash_t) >= eff_gap and dur >= flash_dur * 1.1:
+            _emit_flash(slot, s_t)
+            # On longer high-energy slots, also fire BPM-synced flashes on interior beats
+            if dur >= beat_sec * 1.8 and (is_drop or e_val >= 6.8 or strobe_lvl >= 0.45):
+                interior_beats = [b for b in beats if (s_t + eff_gap) <= b <= (e_t - flash_dur * 1.5)]
+                for bt in interior_beats:
+                    if (bt - last_flash_t) >= eff_gap:
+                        _emit_flash(slot, bt)
+
+    # Ambient / calm fallback: if strobe is ON and project stills exist, accent the peak atmosphere moments
+    if not flashes and still_candidates and populated_slots:
+        peak_threshold = max(3.0, peak_e - 1.2)
+        ambient_gap = max(beat_sec * 4.0, 2.5)
+        for idx, slot in enumerate(populated_slots):
+            s_t = float(slot["start_sec"])
+            e_val = float(slot.get("energy") or 5.0)
+            if (idx > 0 or len(populated_slots) == 1) and e_val >= peak_threshold and (s_t - last_flash_t) >= ambient_gap:
+                _emit_flash(slot, s_t)
+
+    flashes.sort(key=lambda vf: vf["start_sec"])
+    return flashes
+
+
 def generate_timeline(
     assets: list[dict[str, Any]],
     track: dict[str, Any],
     settings: EditSettings,
     locked_slots: dict[int, dict[str, Any]] | None = None,
+    project_stills: list[dict[str, Any]] | None = None,
+    exclude_muted: bool = False,
 ) -> dict[str, Any]:
     """Generate a complete multi-track (V1 + V2 Runner-Ups + V3 Flashes + A1 + Markers) montage timeline."""
-    if not assets:
+    working_assets = [a for a in assets if not (exclude_muted and is_asset_muted(a))]
+    if not working_assets:
         raise ValueError("Geen media-clips beschikbaar in je selectie.")
 
     rng = random.Random(int(settings.seed))
     slots = _build_cut_grid(track, settings)
     total_slots = len(slots)
 
-    asset_map = {a["file_id"]: a for a in assets}
-    if int(settings.stills_ratio_target) <= 0:
-        video_only = [a for a in assets if a.get("media_type") != "image"]
-        pool = video_only if video_only else list(assets)
+    asset_map = {a["file_id"]: a for a in working_assets}
+    if project_stills is not None:
+        still_candidates = [
+            a
+            for a in project_stills
+            if a.get("media_type") == "image" and not (exclude_muted and is_asset_muted(a))
+        ]
+        require_stills = True
     else:
-        pool = list(assets)
+        still_candidates = [a for a in working_assets if a.get("media_type") == "image"]
+        require_stills = False
+
+    if int(settings.stills_ratio_target) <= 0:
+        video_only = [a for a in working_assets if a.get("media_type") != "image"]
+        pool = video_only if video_only else list(working_assets)
+    else:
+        pool = list(working_assets)
 
     # Precompute story rank (0..1) sorted by (chapter_order, scene_order, created_at, filename)
     ordered_assets = sorted(
@@ -597,8 +828,8 @@ def generate_timeline(
     prev_asset: dict[str, Any] | None = None
     prev_still_profile: str | None = None
     stills_count = 0
-    v3_flashes: list[dict[str, Any]] = []
     populated_slots: list[dict[str, Any]] = []
+    fallback_by_slot: dict[int, tuple[dict[str, Any], float]] = {}
 
     for idx, slot in enumerate(slots):
         # Handle manually locked slot preservation
@@ -627,6 +858,7 @@ def generate_timeline(
                 }
             )
             populated_slots.append(slot_out)
+            fallback_by_slot[int(slot["slot_idx"])] = (v1_asset, float(lk.get("v1_in_sec", 0.0)))
             usage_history.append(v1_asset["file_id"])
             prev_asset = v1_asset
             if v1_asset.get("media_type") == "image":
@@ -706,27 +938,7 @@ def generate_timeline(
             v2_asset = None
             v2_in, v2_speed, v2_still_motion = 0.0, 1.0, "static_breath"
 
-        # Optional V3 drop flash accent (2-3 frames of contrasting high-impact still/clip)
-        if (
-            settings.enable_v3_flashes
-            and idx > 0
-            and slot["energy"] >= 7.5
-            and slot["duration_sec"] >= 0.4
-            and not slot["is_strobe_burst"]
-        ):
-            flash_cand = v2_asset or v1_asset
-            flash_dur = _quantize_time(3.0 / settings.fps, settings.fps)
-            v3_flashes.append(
-                {
-                    "slot_idx": idx,
-                    "start_sec": slot["start_sec"],
-                    "duration_sec": flash_dur,
-                    "file_id": flash_cand["file_id"],
-                    "filename": flash_cand["filename"],
-                    "media_type": flash_cand["media_type"],
-                    "in_sec": 0.0 if flash_cand["media_type"] == "image" else v2_in,
-                }
-            )
+        fallback_by_slot[int(slot["slot_idx"])] = (v2_asset or v1_asset, v2_in if v2_asset else v1_in)
 
         slot_out = dict(slot)
         slot_out.update(
@@ -754,12 +966,23 @@ def generate_timeline(
         usage_history.append(v1_asset["file_id"])
         prev_asset = v1_asset
 
+    v3_flashes = _generate_strobe_flashes(
+        populated_slots=populated_slots,
+        track=track,
+        settings=settings,
+        still_candidates=still_candidates,
+        fallback_by_slot=fallback_by_slot,
+        rng=rng,
+        require_stills=require_stills,
+    )
+
     markers = _generate_markers(track, populated_slots)
     n_cuts = len(populated_slots)
     avg_dur = round(sum(s["duration_sec"] for s in populated_slots) / max(1, n_cuts), 2)
-    strobe_cuts = sum(1 for s in populated_slots if s["is_strobe_burst"])
+    v3_still_count = sum(1 for vf in v3_flashes if vf.get("media_type") == "image")
+    strobe_cuts = sum(1 for s in populated_slots if s["is_strobe_burst"]) + len(v3_flashes)
     dissolves = sum(1 for s in populated_slots if s["transition_in"] == "dissolve")
-    stills_pct = round((stills_count / max(1, n_cuts)) * 100.0, 1)
+    stills_pct = round(((stills_count + v3_still_count) / max(1, n_cuts + len(v3_flashes))) * 100.0, 1)
 
     return {
         "track_id": track.get("track_id", ""),
@@ -776,8 +999,12 @@ def generate_timeline(
             "avg_cut_sec": avg_dur,
             "stills_pct": stills_pct,
             "strobe_cuts": strobe_cuts,
+            "v3_flash_count": len(v3_flashes),
             "dissolves": dissolves,
-            "unique_assets_used": len(set(s["v1_file_id"] for s in populated_slots)),
+            "unique_assets_used": len(
+                {s["v1_file_id"] for s in populated_slots}
+                | {vf["file_id"] for vf in v3_flashes}
+            ),
         },
     }
 
@@ -787,6 +1014,8 @@ def generate_abc_takes(
     track: dict[str, Any],
     base_settings: EditSettings,
     locked_slots: dict[int, dict[str, Any]] | None = None,
+    project_stills: list[dict[str, Any]] | None = None,
+    exclude_muted: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Generate 3 curated creative takes (A: Current, B: Alt Rhythm/Seed, C: Bold Contrast)."""
     s_a = copy.deepcopy(base_settings)
@@ -801,9 +1030,15 @@ def generate_abc_takes(
     s_c.story_order_lock = max(0, base_settings.story_order_lock - 25)
 
     return {
-        "A": generate_timeline(assets, track, s_a, locked_slots=locked_slots),
-        "B": generate_timeline(assets, track, s_b, locked_slots=locked_slots),
-        "C": generate_timeline(assets, track, s_c, locked_slots=locked_slots),
+        "A": generate_timeline(
+            assets, track, s_a, locked_slots=locked_slots, project_stills=project_stills, exclude_muted=exclude_muted
+        ),
+        "B": generate_timeline(
+            assets, track, s_b, locked_slots=locked_slots, project_stills=project_stills, exclude_muted=exclude_muted
+        ),
+        "C": generate_timeline(
+            assets, track, s_c, locked_slots=locked_slots, project_stills=project_stills, exclude_muted=exclude_muted
+        ),
     }
 
 

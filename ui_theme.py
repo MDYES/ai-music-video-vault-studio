@@ -48,8 +48,23 @@ html, body, .stApp {
     display: none !important;
 }
 
+header[data-testid="stHeader"] {
+    background: rgba(9, 9, 11, 0.86) !important;
+    backdrop-filter: blur(8px) !important;
+    height: 2.75rem !important;
+    min-height: 2.75rem !important;
+    border-bottom: 1px solid rgba(34, 34, 40, 0.65) !important;
+}
+
+header[data-testid="stHeader"] [data-testid="stToolbar"] {
+    top: 0.2rem !important;
+    right: 0.75rem !important;
+}
+
+[data-testid="stAppViewContainer"] .main .block-container,
+[data-testid="stMainBlockContainer"],
 .block-container {
-    padding-top: 1.1rem !important;
+    padding-top: 3.6rem !important;
     padding-bottom: 1.5rem !important;
     max-width: 1580px !important;
 }
