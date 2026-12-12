@@ -21,6 +21,7 @@ mkdir -p \
     "$VAULT_DIR/04_audio_stems" \
     "$VAULT_DIR/05_exports" \
     "$CATALOG_DIR/exporters" \
+    "$CATALOG_DIR/ui" \
     "$CATALOG_DIR/.streamlit" \
     "$CATALOG_DIR/components/drag_sorter" \
     "$CATALOG_DIR/projects" \
@@ -50,6 +51,7 @@ done
 cp "$SRC_DIR/exporters/__init__.py" "$CATALOG_DIR/exporters/__init__.py"
 cp "$SRC_DIR/exporters/fcpxml_exporter.py" "$CATALOG_DIR/exporters/fcpxml_exporter.py"
 cp "$SRC_DIR/exporters/resolve_bridge.py" "$CATALOG_DIR/exporters/resolve_bridge.py"
+cp "$SRC_DIR/ui/"*.py "$CATALOG_DIR/ui/"
 cp "$SRC_DIR/.streamlit/config.toml" "$CATALOG_DIR/.streamlit/config.toml"
 cp "$SRC_DIR/components/drag_sorter/index.html" "$CATALOG_DIR/components/drag_sorter/index.html"
 

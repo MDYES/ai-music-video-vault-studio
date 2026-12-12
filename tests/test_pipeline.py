@@ -23,6 +23,15 @@ if str(PROJECT_ROOT) not in sys.path:
 from tests.generate_synthetic_vault import create_synthetic_vault  # noqa: E402
 
 
+def _read_all_ui_sources() -> str:
+    parts = [(PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")]
+    ui_dir = PROJECT_ROOT / "ui"
+    if ui_dir.is_dir():
+        for p in sorted(ui_dir.glob("*.py")):
+            parts.append(p.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
 class TestAlchemistStudioPipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -372,7 +381,10 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             PROJECT_ROOT / "exporters" / "__init__.py",
             PROJECT_ROOT / "exporters" / "fcpxml_exporter.py",
             PROJECT_ROOT / "exporters" / "resolve_bridge.py",
+            *sorted((PROJECT_ROOT / "ui").glob("*.py")),
         ]
+        self.assertTrue((PROJECT_ROOT / "ui" / "__init__.py").exists())
+        self.assertTrue((PROJECT_ROOT / "ui" / "tab_export.py").exists())
         for f in py_files:
             py_compile.compile(str(f), doraise=True)
             ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
@@ -487,6 +499,13 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         orig_st = sys.modules.get("streamlit")
         orig_pl = sys.modules.get("plotly")
         orig_go = sys.modules.get("plotly.graph_objects")
+        orig_ui_mods = {
+            name: mod
+            for name, mod in sys.modules.items()
+            if name == "ui" or name.startswith("ui.")
+        }
+        for name in list(orig_ui_mods):
+            sys.modules.pop(name, None)
         sys.modules["streamlit"] = mock_st
         sys.modules["plotly"] = mock_plotly
         sys.modules["plotly.graph_objects"] = mock_go
@@ -521,6 +540,9 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             self.assertIsNotNone(fig_m)
             self.assertIsNotNone(fig_n)
         finally:
+            for name in [n for n in list(sys.modules) if n == "ui" or n.startswith("ui.")]:
+                sys.modules.pop(name, None)
+            sys.modules.update(orig_ui_mods)
             for mod_name, orig in (("streamlit", orig_st), ("plotly", orig_pl), ("plotly.graph_objects", orig_go)):
                 if orig is None:
                     sys.modules.pop(mod_name, None)
@@ -984,7 +1006,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         ):
             self.assertIn(needle, html_txt)
 
-        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        ui_txt = _read_all_ui_sources()
         self.assertIn("render_hyperframes_nle_studio", ui_txt)
         self.assertIn("render_storyboard_preview", ui_txt)
 
@@ -1272,7 +1294,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         for needle in ("tile-active", "cc-selected", "mini-preview-dock", "select_clip", "close_clip_preview", "nle-tl-track", "nle-row-hidden"):
             self.assertIn(needle, html_txt)
 
-        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        ui_txt = _read_all_ui_sources()
         for needle in (
             "if avail_stills >= 1:",
             "if has_active_stills:",
@@ -1647,7 +1669,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
 
         self.assertIsInstance(cloud_sync.is_platform_connected("kling", vault_dir=self.vault_dir), bool)
 
-        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        ui_txt = _read_all_ui_sources()
         for forbidden in ("mcp_json_up", "mcp_json_txt", "custom_mcp_dir_inp"):
             self.assertNotIn(forbidden, ui_txt)
 
@@ -2027,9 +2049,10 @@ console.log("NLE_JS_SMOKE_OK");
         self.assertIn("/opt/homebrew/opt/node", cmd_txt)
         self.assertIn("lsof -ti", inst_txt)
         self.assertIn("studio_ui.py", inst_txt)
+        self.assertIn("$CATALOG_DIR/ui", inst_txt)
         self.assertIn("brew install node", inst_txt)
 
-        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        ui_txt = _read_all_ui_sources()
         self.assertIn("_cloud_sync_feedback", ui_txt)
         self.assertNotIn('with st.expander("☁️ Auto-Sync (Kling & Google Flow)", expanded=False):', ui_txt)
         self.assertIn("npx hyperframes preview", ui_txt)
@@ -2103,7 +2126,7 @@ console.log("NLE_JS_SMOKE_OK");
         for forbidden_hack in ("AutomationControlled", "ignore_default_args", "playwright_stealth", "navigator.webdriver"):
             self.assertNotIn(forbidden_hack, cs_txt)
 
-        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        ui_txt = _read_all_ui_sources()
         for req_sym in ("start_chrome_login", "finish_chrome_login", "get_pending_chrome_login"):
             self.assertIn(req_sym, ui_txt)
 

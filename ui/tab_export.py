@@ -1,0 +1,250 @@
+"""Export tab UI (DaVinci Resolve FCPXML, Master MP4 & HyperFrames project/CLI)."""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Any
+
+import streamlit as st
+
+import config
+from exporters import (
+    EXPORT_FORMATS,
+    export_fcpxml,
+    is_resolve_available,
+    push_to_resolve,
+)
+from hyperframes_bridge import (
+    export_hyperframes_project,
+    launch_hyperframes_studio,
+    render_with_hyperframes_cli,
+)
+from preview_renderer import render_timeline_preview
+from ui_theme import render_banner, render_category_header
+
+
+def _safe_slug(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or "montage").strip())
+    return cleaned.strip("_") or "montage"
+
+
+def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | None) -> None:
+    st.markdown(render_banner("DaVinci Resolve Studio & YouTube 4K Export", "Exporteer je complete multi-track tijdlijn frame-nauwkeurig naar DaVinci Resolve (Pro/Studio & Free) of render een directe 4K/HD master."), unsafe_allow_html=True)
+
+    takes = st.session_state.get("takes") or {}
+    if not takes or not track:
+        st.info("Genereer eerst een montage in het tabblad **🌀 Alchemist Montage-Regisseur**.")
+        return
+
+    active_key = st.session_state.get("active_take_key", "A")
+    timeline = takes[active_key]
+    assets_by_id = {a["file_id"]: a for a in all_assets}
+
+    c1, c2 = st.columns([1.4, 1.2])
+    with c1:
+        with st.container(border=True):
+            st.markdown(
+                render_category_header(
+                    "export",
+                    "🎬",
+                    "DaVinci Resolve & YouTube 4K Export",
+                    "Exporteer FCPXML met scène-notities, Ken Burns keyframes en frame-synchrone audio.",
+                ),
+                unsafe_allow_html=True,
+            )
+            fmt_keys = list(EXPORT_FORMATS.keys())
+            cur_fmt = st.session_state.get("export_format_key", "yt_4k_24")
+            if cur_fmt not in fmt_keys:
+                cur_fmt = fmt_keys[0]
+            sel_fmt = st.selectbox(
+                "Doelformaat & Framerate",
+                fmt_keys,
+                index=fmt_keys.index(cur_fmt),
+                format_func=lambda k: EXPORT_FORMATS[k]["label"],
+                key="export_format_select",
+            )
+            st.session_state["export_format_key"] = sel_fmt
+            fmt_info = EXPORT_FORMATS[sel_fmt]
+            st.caption(
+                "💡 **Waarom 4K UHD (3840×2160) aanbevolen voor YouTube?** "
+                "Zelfs als AI-bronnen 1080p of 720p zijn, dwingt een 4K-master op YouTube de superieure VP9/AV1 codec af met veel hogere bitrate en zonder blokvorming."
+            )
+
+            proj_name = st.text_input("Naam van DaVinci Timeline / Export", value=st.session_state.get("project_name", "AI_Music_Video_01"))
+            st.session_state["project_name"] = proj_name
+            t1, t2 = st.columns(2)
+            inc_v2 = t1.checkbox("V2 Runner-Ups meenemen (uitgeschakeld op spoor 2)", value=True)
+            inc_v3 = t1.checkbox("V3 Beat-Flashes meenemen", value=bool(timeline.get("v3_flashes")))
+            inc_mk = t2.checkbox("Sectie- & Peak-Markers exporteren", value=True)
+            inc_bm = t2.checkbox("Maat-Markers (Downbeats) exporteren", value=False)
+
+            safe_name = _safe_slug(proj_name)
+            xml_out = config.EXPORTS_DIR / f"{safe_name}_{active_key}.fcpxml"
+
+            if st.button("🎬 Exporteer DaVinci Resolve FCPXML (.fcpxml)", type="primary", use_container_width=True):
+                export_fcpxml(
+                    timeline=timeline,
+                    track=track,
+                    assets_by_id=assets_by_id,
+                    output_path=xml_out,
+                    project_name=proj_name,
+                    format_key=sel_fmt,
+                    include_v2=inc_v2,
+                    include_v3=inc_v3,
+                    include_markers=inc_mk,
+                    include_beat_markers=inc_bm,
+                )
+                st.session_state["last_fcpxml_path"] = str(xml_out)
+                st.success(f"FCPXML opgeslagen op: `{xml_out}`")
+
+            if st.session_state.get("last_fcpxml_path") and Path(st.session_state["last_fcpxml_path"]).exists():
+                xml_bytes = Path(st.session_state["last_fcpxml_path"]).read_bytes()
+                st.download_button(
+                    "⬇️ Download .fcpxml Bestand",
+                    data=xml_bytes,
+                    file_name=Path(st.session_state["last_fcpxml_path"]).name,
+                    mime="application/xml",
+                    use_container_width=True,
+                )
+
+            st.divider()
+            b_res, b_mp4 = st.columns(2)
+            if b_res.button("🚀 Open Direct in DaVinci Resolve Studio", use_container_width=True):
+                if not st.session_state.get("last_fcpxml_path"):
+                    export_fcpxml(
+                        timeline=timeline,
+                        track=track,
+                        assets_by_id=assets_by_id,
+                        output_path=xml_out,
+                        project_name=proj_name,
+                        format_key=sel_fmt,
+                        include_v2=inc_v2,
+                        include_v3=inc_v3,
+                        include_markers=inc_mk,
+                        include_beat_markers=inc_bm,
+                    )
+                    st.session_state["last_fcpxml_path"] = str(xml_out)
+                ok, msg = push_to_resolve(
+                    Path(st.session_state["last_fcpxml_path"]),
+                    proj_name,
+                    assets=all_assets,
+                    vault_dir=config.VAULT_DIR,
+                )
+                if ok:
+                    st.success(msg)
+                else:
+                    st.info(msg)
+
+            if b_mp4.button("🎥 Render Directe YouTube Master MP4", use_container_width=True):
+                mp4_out = config.EXPORTS_DIR / f"{safe_name}_{active_key}_{fmt_info['width']}x{fmt_info['height']}.mp4"
+                pbar = st.progress(0.0, text="Master MP4 renderen (kan even duren voor 4K)...")
+                render_timeline_preview(
+                    timeline,
+                    track,
+                    assets_by_id,
+                    mp4_out,
+                    start_sec=0.0,
+                    end_sec=None,
+                    resolution=(fmt_info["width"], fmt_info["height"]),
+                    fps=float(fmt_info["fps"]),
+                    crf=16,
+                    preset="medium",
+                    progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+                )
+                st.session_state["master_mp4_path"] = str(mp4_out)
+                st.success(f"Master MP4 opgeslagen: `{mp4_out}`")
+
+            if st.session_state.get("master_mp4_path") and Path(st.session_state["master_mp4_path"]).exists():
+                st.download_button(
+                    "⬇️ Download Master MP4",
+                    data=Path(st.session_state["master_mp4_path"]).read_bytes(),
+                    file_name=Path(st.session_state["master_mp4_path"]).name,
+                    mime="video/mp4",
+                    use_container_width=True,
+                )
+
+            st.divider()
+            if st.button("⚡ Exporteer HyperFrames Project (HTML)", use_container_width=True):
+                hf_clips: list[dict[str, Any]] = []
+                for slot in timeline.get("slots") or []:
+                    item = dict(slot)
+                    fid = str(item.get("v1_file_id") or item.get("file_id") or "")
+                    asset = assets_by_id.get(fid) or {}
+                    if not item.get("v1_rel_path") and asset.get("rel_path"):
+                        item["v1_rel_path"] = asset["rel_path"]
+                    if not item.get("duration_sec"):
+                        s_sec = float(item.get("start_sec") or 0.0)
+                        e_sec = float(item.get("end_sec") or 0.0)
+                        item["duration_sec"] = max(0.1, round(e_sec - s_sec, 4) if e_sec > s_sec else 2.0)
+                    hf_clips.append(item)
+                audio_src = (
+                    Path(track["abs_path"])
+                    if track.get("abs_path") and Path(track["abs_path"]).exists()
+                    else None
+                )
+                res_hf = export_hyperframes_project(
+                    hf_clips,
+                    config.EXPORTS_DIR / f"{safe_name}_{active_key}_hyperframes",
+                    vault_dir=config.VAULT_DIR,
+                    scenes=None,
+                    project_name=proj_name,
+                    width=int(fmt_info["width"]),
+                    height=int(fmt_info["height"]),
+                    fps=int(fmt_info["fps"]),
+                    audio_src_path=audio_src,
+                )
+                st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
+                st.success(
+                    f"HyperFrames-project geëxporteerd ({res_hf.get('clip_count', len(hf_clips))} clips, "
+                    f"{res_hf.get('scene_count', 1)} scènes): `{res_hf['index_html']}`"
+                )
+
+            hf_dir = str(st.session_state.get("last_hyperframes_dir") or "").strip()
+            if hf_dir and Path(hf_dir).exists():
+                hf_c1, hf_c2 = st.columns(2)
+                with hf_c1:
+                    if st.button("⚡ Open in HyperFrames Studio", use_container_width=True, key="export_open_hf_studio"):
+                        ok_hf, hf_msg = launch_hyperframes_studio(hf_dir)
+                        if ok_hf:
+                            st.session_state["last_hyperframes_url"] = hf_msg
+                            st.success(f"HyperFrames Studio actief op {hf_msg}")
+                        else:
+                            st.warning(hf_msg)
+                with hf_c2:
+                    if st.button("🎬 Render via HyperFrames CLI", use_container_width=True, key="export_render_hf_cli"):
+                        hf_out_mp4 = config.EXPORTS_DIR / f"{safe_name}_{active_key}_hyperframes.mp4"
+                        with st.spinner("Renderen via HyperFrames CLI..."):
+                            ok_cli, cli_msg = render_with_hyperframes_cli(hf_dir, hf_out_mp4)
+                        if ok_cli:
+                            st.success(f"HyperFrames MP4 gerenderd: `{cli_msg}`")
+                        else:
+                            st.warning(cli_msg)
+                hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
+                if hf_url:
+                    st.markdown(f"HyperFrames Studio URL: [{hf_url}]({hf_url})")
+                st.code(f'cd "{hf_dir}" && npx hyperframes preview', language="bash")
+                st.caption(f"Open `{Path(hf_dir) / 'index.html'}` of werk frame-voor-frame in HyperFrames Studio.")
+
+    with c2:
+        with st.container(border=True):
+            resolve_status = "🟢 Verbonden" if is_resolve_available() else "⚪ Klaar voor FCPXML-import"
+            st.markdown(f"### DaVinci Resolve → YouTube Hoogste Kwaliteit\n**Resolve Bridge Status:** {resolve_status}")
+            st.markdown(
+                """
+1. **Importeren in DaVinci Resolve**:
+   - Ga naar **File → Import → Timeline...** (`⇧⌘I`) en kies het `.fcpxml` bestand.
+   - Zorg dat *"Automatically import source clips into media pool"* aangevinkt staat.
+2. **Sporen & Runner-Ups**:
+   - **V1**: Hoofdmontage (incl. Ken Burns keyframes op stills).
+   - **V2**: Runner-up alternatieven (standaard uit). Selecteer een clip op V2 en druk op **`D`** om het alternatief direct te testen!
+   - **V3**: Korte beat-flashes (indien ingeschakeld).
+   - **A1**: Jouw muziektrack frame-synchroon.
+3. **Deliver Tab — Optimale YouTube-instellingen**:
+   - **Format**: `QuickTime` of `MP4`
+   - **Codec**: `H.265` (Main / Hardware) of `Apple ProRes 422 HQ` (YouTube accepteert ProRes direct!)
+   - **Resolution**: `3840 × 2160 Ultra HD`
+   - **Quality / Bitrate**: `65.000 – 80.000 Kb/s` (voor H.265/H.264 4K)
+   - **Color Space Tag**: `Rec.709` / `Rec.709-A` (belangrijk op macOS!)
+   - **Audio**: `Linear PCM` (bij MOV) of `AAC 320 kbps / 48 kHz`
+"""
+            )
