@@ -418,7 +418,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
                 self.sidebar = self
                 self.components = types.SimpleNamespace(
                     v1=types.SimpleNamespace(
-                        declare_component=lambda *a, **kw: (lambda **k: None)
+                        declare_component=lambda *a, **kw: (lambda **k: None),
+                        html=lambda *a, **kw: None,
                     )
                 )
 
@@ -443,6 +444,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             def plotly_chart(self, *a, **kw): pass
             def rerun(self): pass
             def spinner(self, *a, **kw): return _Ctx()
+            def status(self, *a, **kw): return _Ctx()
             def container(self, *a, **kw): return _Ctx()
             def expander(self, *a, **kw): return _Ctx()
             def form(self, *a, **kw): return _Ctx()
@@ -463,6 +465,9 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             def slider(self, label, min_value, max_value, value, *a, **kw):
                 return value
             def number_input(self, label, min_value=0, max_value=999, value=0, *a, **kw):
+                k = kw.get("key")
+                if k and k in self.session_state:
+                    return self.session_state[k]
                 return value
             def checkbox(self, label, value=False, **kw):
                 return value
@@ -866,12 +871,17 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         full_mix = preview_renderer.select_assets_for_preview(all_list, 100)
         self.assertEqual(len(full_mix), len(all_list))
 
-        # 3. EditEngine: default preset stills_ratio_target == 0 uses 0 stills; 100 mixes videos & stills equally
+        # 3. EditEngine: stills_ratio_target==0 with Strobe OFF uses 0 V1 stills; Strobe ON injects strobe stills into V1; 100 mixes equally
         beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
         default_s = edit_engine.settings_from_preset("alchemist_auto")
         self.assertEqual(default_s.stills_ratio_target, 0)
-        tl_zero = edit_engine.generate_timeline(all_list, beat_trk, default_s)
+        s_no_strobe = edit_engine.settings_from_preset("alchemist_auto")
+        s_no_strobe.enable_v3_flashes = False
+        tl_zero = edit_engine.generate_timeline(all_list, beat_trk, s_no_strobe)
         self.assertEqual(sum(1 for sl in tl_zero["slots"] if sl["v1_media_type"] == "image"), 0)
+
+        tl_strobe_v1 = edit_engine.generate_timeline(all_list, beat_trk, default_s)
+        self.assertGreater(sum(1 for sl in tl_strobe_v1["slots"] if sl["v1_media_type"] == "image"), 0)
 
         tl_eq = edit_engine.generate_timeline(
             all_list,
@@ -2443,8 +2453,8 @@ console.log("NLE_JS_SMOKE_OK");
         self.assertIn('st_col1.toggle(', dir_src)
         self.assertIn('s_dict.get("enable_v3_flashes", True)', dir_src)
         self.assertIn('config={"displayModeBar": False}', dir_src)
-        self.assertIn('st.audio(str(audio_abs), start_time=audio_start, end_time=audio_end)', dir_src)
-        self.assertIn('highlight_range=(pre_s, pre_e) if pre_partial else None', dir_src)
+        self.assertIn('st.audio(str(audio_abs), start_time=audio_start, end_time=audio_end, autoplay=autoplay)', dir_src)
+        self.assertIn('highlight_range=(work_s, work_e)', dir_src)
 
         # 3. Strobe ON uses ALL project stills even when clip source is video-only single scene, and raises stills_pct > 0
         conn = db.get_conn()
@@ -2640,6 +2650,519 @@ console.log("NLE_JS_SMOKE_OK");
         )
         strobe_ids_c = {a["file_id"] for a in pools_c["strobe_stills"]}
         self.assertEqual(strobe_ids_c, {"still_forrest_ok", "still_other_scene"})
+
+    def test_28_audio_range_trimming_fair_variety_and_stale_preview(self) -> None:
+        """Verify active audio range trimming across engine+FCPXML, fair least-used variety without repetition, single Preview button, autoplay, and stale preview detection."""
+        import collections
+        import copy
+        import xml.etree.ElementTree as ET
+        import audio_analyzer
+        import db
+        import edit_engine
+        from exporters import export_fcpxml
+        from ui import tab_director
+
+        conn = db.get_conn()
+        base_assets = db.fetch_assets(conn)
+        conn.close()
+        beat_trk = audio_analyzer.analyze_music_track(self.paths["beat_wav"])
+
+        # 1. Audio range trimming [3.0, 7.5] excludes silent intro/outro from timeline AND rebases FCPXML audio start
+        s_trim = edit_engine.settings_from_preset("alchemist_auto")
+        s_trim.enable_v3_flashes = True
+        tl_trim = edit_engine.generate_timeline(
+            base_assets,
+            beat_trk,
+            s_trim,
+            audio_start_sec=3.0,
+            audio_end_sec=7.5,
+        )
+        self.assertGreaterEqual(tl_trim["audio_start_sec"], 2.95)
+        self.assertLessEqual(tl_trim["audio_end_sec"], 7.55)
+        self.assertAlmostEqual(tl_trim["duration_sec"], tl_trim["audio_end_sec"] - tl_trim["audio_start_sec"], delta=0.15)
+        self.assertLess(tl_trim["duration_sec"], float(beat_trk["duration_sec"]) - 2.0)
+        for sl in tl_trim["slots"]:
+            self.assertGreaterEqual(float(sl["start_sec"]), 2.95)
+            self.assertLessEqual(float(sl["end_sec"]), 7.55)
+        for vf in tl_trim["v3_flashes"]:
+            self.assertGreaterEqual(float(vf["start_sec"]), 2.95)
+            self.assertLessEqual(float(vf["start_sec"]), 7.55)
+
+        xml_path = self.vault_dir / "_catalog" / "exports" / "test_trimmed_range.fcpxml"
+        export_fcpxml(
+            timeline=tl_trim,
+            track=beat_trk,
+            assets_by_id={a["file_id"]: a for a in base_assets},
+            output_path=xml_path,
+            project_name="Trimmed_Test",
+            format_key="yt_4k_24",
+            include_v2=True,
+            include_v3=True,
+            include_markers=True,
+        )
+        root = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+        spine = root.find(".//spine")
+        self.assertIsNotNone(spine)
+        first_clip = list(spine)[0]
+        self.assertEqual(first_clip.get("offset"), "0s")
+        music_clips = [el for el in first_clip.findall("asset-clip") if el.get("lane") == "-1"]
+        self.assertEqual(len(music_clips), 1)
+        self.assertNotEqual(music_clips[0].get("start"), "0s")
+
+        # 2. Fair spread without small-group repetition across a large pool (8 videos + 12 stills)
+        v_proto = copy.deepcopy(next(a for a in base_assets if a.get("media_type") != "image"))
+        i_proto = copy.deepcopy(next(a for a in base_assets if a.get("media_type") == "image"))
+        palette = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#3b82f6", "#8b5cf6", "#ec4899"]
+
+        large_pool: list[dict] = []
+        for idx in range(8):
+            v = copy.deepcopy(v_proto)
+            v["file_id"] = f"fair_vid_{idx:02d}"
+            v["filename"] = f"fair_vid_{idx:02d}.mp4"
+            v["scene_label"] = "forrestlanding"
+            v["energy_score"] = 9.0 if idx < 2 else 3.0  # Strongly skewed scores to prove fairness beats small-group lock-in
+            v["rating"] = 5 if idx < 2 else 2
+            v["dominant_color"] = palette[idx % len(palette)]
+            v["preview_muted"] = 0
+            large_pool.append(v)
+
+        stills_12: list[dict] = []
+        for idx in range(12):
+            im = copy.deepcopy(i_proto)
+            im["file_id"] = f"fair_still_{idx:02d}"
+            im["filename"] = f"fair_still_{idx:02d}.png"
+            im["scene_label"] = "forrestlanding"
+            im["energy_score"] = 9.5 if idx < 2 else 2.5  # Skewed scores on purpose
+            im["rating"] = 5 if idx < 2 else 2
+            im["mood"] = "neon intense" if idx < 2 else "calm forest"
+            im["dominant_color"] = palette[idx % len(palette)]
+            im["preview_muted"] = 0
+            stills_12.append(im)
+            large_pool.append(im)
+
+        # Synthetic 32s high-energy beat track (128 BPM) -> generates > 30 cuts & > 20 strobe flashes
+        syn_beats = [round(i * (60.0 / 128.0), 4) for i in range(68)]
+        syn_track = {
+            "track_id": "syn_fair_32s",
+            "filename": "syn_fair_32s.wav",
+            "abs_path": str(self.paths["beat_wav"]),
+            "duration_sec": 32.0,
+            "bpm": 128.0,
+            "is_beat_driven": True,
+            "beats": syn_beats,
+            "downbeats": syn_beats[::4],
+            "phrases": [0.0, 8.0, 16.0, 24.0],
+            "energy_curve": [{"t": float(t), "v": 8.2 if 4 <= t <= 28 else 5.5} for t in range(33)],
+            "percussive_curve": [{"t": float(t), "v": 8.0} for t in range(33)],
+            "harmonic_curve": [{"t": float(t), "v": 6.5} for t in range(33)],
+            "sections": [
+                {"name": "Intro", "start": 0.0, "end": 4.0},
+                {"name": "Drop", "start": 4.0, "end": 28.0},
+                {"name": "Outro", "start": 28.0, "end": 32.0},
+            ],
+        }
+
+        s_fair = edit_engine.settings_from_preset("psychedelic_strobe")
+        s_fair.stills_ratio_target = 100
+        s_fair.enable_v3_flashes = True
+        s_fair.unique_clips_only = False
+        s_fair.repetition_cooldown = 4
+
+        tl_fair = edit_engine.generate_timeline(
+            large_pool,
+            syn_track,
+            s_fair,
+            project_stills=stills_12,
+            exclude_muted=True,
+            audio_start_sec=4.0,
+            audio_end_sec=28.0,
+        )
+        self.assertGreaterEqual(len(tl_fair["slots"]), 20)
+        v1_ids = [sl["v1_file_id"] for sl in tl_fair["slots"]]
+        # No immediate back-to-back repeats
+        for prev_id, cur_id in zip(v1_ids, v1_ids[1:]):
+            self.assertNotEqual(prev_id, cur_id)
+        # Every single one of the 20 assets must appear before any repeats (max - min <= 1)
+        v1_counts = collections.Counter(v1_ids)
+        all_pool_ids = [a["file_id"] for a in large_pool]
+        counts_per_asset = [v1_counts.get(fid, 0) for fid in all_pool_ids]
+        self.assertGreaterEqual(min(counts_per_asset), 1, f"All 20 assets should be used at least once; counts={v1_counts}")
+        self.assertLessEqual(max(counts_per_asset) - min(counts_per_asset), 1, f"Unfair V1 spread: {v1_counts}")
+
+        # V3 flashes must also rotate fairly across ALL 12 stills (max - min <= 1)
+        self.assertGreaterEqual(len(tl_fair["v3_flashes"]), 12)
+        v3_ids = [vf["file_id"] for vf in tl_fair["v3_flashes"]]
+        for prev_f, cur_f in zip(v3_ids, v3_ids[1:]):
+            self.assertNotEqual(prev_f, cur_f)
+        v3_counts = collections.Counter(v3_ids)
+        v3_per_still = [v3_counts.get(im["file_id"], 0) for im in stills_12]
+        self.assertGreaterEqual(min(v3_per_still), 1, f"All 12 stills should flash at least once; counts={v3_counts}")
+        self.assertLessEqual(max(v3_per_still) - min(v3_per_still), 1, f"Unfair V3 spread: {v3_counts}")
+
+        # A/B/C takes all respect the golden range [4.0, 20.0] and produce distinct cuts
+        takes_abc = edit_engine.generate_abc_takes(
+            large_pool,
+            syn_track,
+            s_fair,
+            project_stills=stills_12,
+            exclude_muted=True,
+            audio_start_sec=4.0,
+            audio_end_sec=20.0,
+        )
+        for tk_key, tk_tl in takes_abc.items():
+            self.assertGreaterEqual(tk_tl["audio_start_sec"], 3.95, f"Take {tk_key} start out of range")
+            self.assertLessEqual(tk_tl["audio_end_sec"], 20.05, f"Take {tk_key} end out of range")
+        seq_a = [sl["v1_file_id"] for sl in takes_abc["A"]["slots"]]
+        seq_b = [sl["v1_file_id"] for sl in takes_abc["B"]["slots"]]
+        seq_c = [sl["v1_file_id"] for sl in takes_abc["C"]["slots"]]
+        self.assertNotEqual(seq_a, seq_b)
+        self.assertNotEqual(seq_a, seq_c)
+
+        # 3. UI checks: interactive chart drag-select, golden highlight, SINGLE Preview render call, autoplay, and stale signature
+        dir_src = (PROJECT_ROOT / "ui" / "tab_director.py").read_text(encoding="utf-8")
+        # Exactly ONE call to render_timeline_preview( in ui/tab_director.py (consolidated single Preview button)
+        self.assertEqual(dir_src.count("render_timeline_preview("), 1)
+        self.assertIn("▶ Preview Renderen & Afspelen", dir_src)
+        self.assertIn('on_select="rerun"', dir_src)
+        self.assertIn("_dir_chart_ver", dir_src)
+        self.assertIn("autoplay=autoplay", dir_src)
+        self.assertIn("preview_video_sig", dir_src)
+
+        # extract_chart_selection_range parses Plotly box & points events
+        self.assertEqual(
+            tab_director.extract_chart_selection_range({"selection": {"box": [{"x": [5.2, 18.7]}]}}, 32.0),
+            (5.2, 18.7),
+        )
+        self.assertEqual(
+            tab_director.extract_chart_selection_range({"selection": {"points": [{"x": 12.0}, {"x": 6.5}]}}, 32.0),
+            (6.5, 12.0),
+        )
+
+        # Golden range & horizontal select dragmode on plot_nle_timeline
+        fig = tab_director.plot_nle_timeline(
+            tl_fair,
+            syn_track,
+            highlight_range=(4.0, 28.0),
+            highlight_label="🟡 Drop (4.0–28.0s)",
+        )
+        self.assertEqual(fig.layout.dragmode, "select")
+        self.assertEqual(fig.layout.selectdirection, "h")
+        golden_shapes = [
+            sh for sh in fig.layout.shapes
+            if getattr(sh, "x0", None) == 4.0 and getattr(sh, "x1", None) == 28.0
+            and "245, 158, 11" in str(getattr(sh, "fillcolor", ""))
+        ]
+        self.assertGreaterEqual(len(golden_shapes), 1)
+
+        # Preview signature changes on range, setting, or take change
+        sig1 = tab_director.compute_director_preview_signature(
+            tl_fair, 4.0, 28.0, s_fair, "Scène: forrestlanding", True, False, "A"
+        )
+        sig2 = tab_director.compute_director_preview_signature(
+            tl_fair, 6.0, 28.0, s_fair, "Scène: forrestlanding", True, False, "A"
+        )
+        sig3 = tab_director.compute_director_preview_signature(
+            tl_fair, 4.0, 28.0, s_fair, "Scène: forrestlanding", True, False, "B"
+        )
+        self.assertNotEqual(sig1, sig2)
+        self.assertNotEqual(sig1, sig3)
+
+    def test_29_drop_climax_full_pool_spread_stills_and_inpoint_shift(self) -> None:
+        """Verify 15 videos + 10 stills (incl. duration=0, energy=0) across 40+ Drop/Climax slots use >=20 unique sources, multiple stills, shifted repeat in_points, and inspector stats."""
+        import collections
+        import copy
+        import db
+        import edit_engine
+        from ui import tab_director
+
+        conn = db.get_conn()
+        base_assets = db.fetch_assets(conn)
+        conn.close()
+
+        v_proto = copy.deepcopy(next(a for a in base_assets if a.get("media_type") != "image"))
+        i_proto = copy.deepcopy(next(a for a in base_assets if a.get("media_type") == "image"))
+        palette = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#3b82f6", "#8b5cf6", "#ec4899"]
+
+        pool: list[dict] = []
+        # 15 videos: 3 high-energy "favorites" + 12 calm videos (must NOT thin down to just 3!)
+        for idx in range(15):
+            v = copy.deepcopy(v_proto)
+            v["file_id"] = f"drop_vid_{idx:02d}"
+            v["filename"] = f"drop_vid_{idx:02d}.mp4"
+            v["media_type"] = "video"
+            v["duration_sec"] = 5.0
+            v["usable_start_sec"] = 0.0
+            v["usable_end_sec"] = 5.0
+            v["best_in_sec"] = 0.50 if idx % 2 == 0 else 4.25
+            v["motion_energy"] = 9.5 if idx < 3 else 1.5
+            v["auto_motion_energy"] = 9.5 if idx < 3 else 1.5
+            v["rating"] = 5 if idx < 3 else 2
+            v["dominant_color"] = palette[idx % len(palette)]
+            v["preview_muted"] = 0
+            pool.append(v)
+
+        # 10 stills: half with duration=0/None and energy=0 (must NEVER be pre-filtered out)
+        stills_10: list[dict] = []
+        for idx in range(10):
+            im = copy.deepcopy(i_proto)
+            im["file_id"] = f"drop_still_{idx:02d}"
+            im["filename"] = f"drop_still_{idx:02d}.png"
+            im["media_type"] = "image"
+            im["duration_sec"] = 0.0 if idx < 5 else None
+            im["motion_energy"] = 0.0 if idx < 5 else 2.0
+            im["auto_motion_energy"] = 0.0 if idx < 5 else 2.0
+            im["energy"] = 0.0 if idx < 5 else 2.0
+            im["energy_score"] = 0.0 if idx < 5 else 2.0
+            im["rating"] = 2
+            im["dominant_color"] = palette[idx % len(palette)]
+            im["preview_muted"] = 0
+            stills_10.append(im)
+            pool.append(im)
+
+        # Synthetic 110s track with a 51.67..103.33s Drop / Climax zone (128 BPM -> >40 slots)
+        beat_sec = 60.0 / 128.0
+        syn_beats = [round(i * beat_sec, 4) for i in range(int(110.0 / beat_sec) + 1)]
+        drop_track = {
+            "track_id": "syn_drop_climax_110s",
+            "filename": "syn_drop_climax_110s.wav",
+            "abs_path": str(self.paths["beat_wav"]),
+            "duration_sec": 110.0,
+            "bpm": 128.0,
+            "is_beat_driven": True,
+            "beats": syn_beats,
+            "downbeats": syn_beats[::4],
+            "phrases": [float(t) for t in range(0, 112, 8)],
+            "energy_curve": [{"t": float(t), "v": 9.0 if 51.0 <= t <= 104.0 else 4.0} for t in range(111)],
+            "percussive_curve": [{"t": float(t), "v": 8.8 if 51.0 <= t <= 104.0 else 3.5} for t in range(111)],
+            "harmonic_curve": [{"t": float(t), "v": 7.0} for t in range(111)],
+            "sections": [
+                {"name": "Intro", "start": 0.0, "end": 51.67},
+                {"name": "Drop / Climax", "start": 51.67, "end": 103.33},
+                {"name": "Outro", "start": 103.33, "end": 110.0},
+            ],
+        }
+
+        settings = edit_engine.settings_from_preset("beat_locked")
+        settings.stills_ratio_target = 35
+        settings.enable_v3_flashes = True
+        settings.unique_clips_only = False
+        settings.repetition_cooldown = 3  # Engine must still enforce min cooldown = max(3, min(10, len(pool)//2)) = 10
+
+        tl = edit_engine.generate_timeline(
+            pool,
+            drop_track,
+            settings,
+            project_stills=stills_10,
+            exclude_muted=True,
+            audio_start_sec=51.67,
+            audio_end_sec=103.33,
+        )
+        slots = tl["slots"]
+        self.assertGreaterEqual(len(slots), 40, f"Expected >=40 Drop/Climax slots, got {len(slots)}")
+
+        # 1. At least 20 unique sources (in fact all 25: 15 videos + 10 stills) must be used before any repeat
+        v1_ids = [s["v1_file_id"] for s in slots]
+        first_25 = v1_ids[:25]
+        self.assertEqual(len(set(first_25)), 25, "All 25 allowed assets (15 videos + 10 stills) must appear 1x before any 2nd use")
+        unique_v1_videos = {s["v1_file_id"] for s in slots if s["v1_media_type"] != "image"}
+        unique_v1_stills = {s["v1_file_id"] for s in slots if s["v1_media_type"] == "image"}
+        self.assertGreaterEqual(len(unique_v1_videos | unique_v1_stills), 20)
+        self.assertGreaterEqual(len(unique_v1_stills), 5)
+        # Verify zero-duration / zero-energy stills were NOT excluded
+        self.assertTrue(any(f"drop_still_0{k}" in unique_v1_stills for k in range(5)))
+
+        # 2. Effective recency cooldown of 10 must be respected across all slots
+        last_seen: dict[str, int] = {}
+        for idx, fid in enumerate(v1_ids):
+            if fid in last_seen:
+                self.assertGreaterEqual(
+                    idx - last_seen[fid],
+                    10,
+                    f"Asset {fid} repeated after only {idx - last_seen[fid]} slots (expected >=10)",
+                )
+            last_seen[fid] = idx
+
+        # 3. Repeated videos MUST shift their in_point instead of repeating the exact same 0.50s / 4.25s slice
+        in_points_by_vid: dict[str, list[float]] = collections.defaultdict(list)
+        for s in slots:
+            if s["v1_media_type"] != "image":
+                in_points_by_vid[s["v1_file_id"]].append(float(s["v1_in_sec"]))
+        repeated_vids = {fid: pts for fid, pts in in_points_by_vid.items() if len(pts) >= 2}
+        self.assertGreater(len(repeated_vids), 0, "Expected at least one video to be reused over 40+ slots")
+        for fid, pts in repeated_vids.items():
+            self.assertNotAlmostEqual(
+                pts[0],
+                pts[1],
+                places=2,
+                msg=f"Repeated video {fid} kept identical in_point {pts[0]} on 2nd use ({pts})",
+            )
+
+        # 4. Shot-List Inspector diversity summary line reports exact available, muted & V1 used counts
+        div_line = tab_director.format_shotlist_diversity_line(tl, pool_videos=15, pool_stills=10, muted_skipped=2)
+        self.assertIn("Scène-pool: 15 video's + 10 stills actief (2 gemute overgeslagen)", div_line)
+        self.assertIn("In hoofdlijn: 15 video's + 10 stills", div_line)
+        self.assertIn(f"(van {len(slots)} slots)", div_line)
+        dir_src = (PROJECT_ROOT / "ui" / "tab_director.py").read_text(encoding="utf-8")
+        self.assertIn("format_shotlist_diversity_line(", dir_src)
+        self.assertIn("(Still • Strobe)", dir_src)
+
+    def test_30_strobe_stills_injected_directly_into_v1_slots(self) -> None:
+        """Verify Strobe=ON injects 100% of non-muted scene stills directly into V1 slots (0.15-0.35s) with Ken Burns, contiguity, and preview render."""
+        import copy
+        import db
+        import edit_engine
+        import preview_renderer
+        from still_motion import STILL_MOTION_PROFILES
+        from ui import tab_director
+
+        conn = db.get_conn()
+        base_assets = db.fetch_assets(conn)
+        conn.close()
+
+        v_proto = copy.deepcopy(next(a for a in base_assets if a.get("media_type") != "image"))
+        i_proto = copy.deepcopy(next(a for a in base_assets if a.get("media_type") == "image"))
+
+        # Exact user scenario: 3 active videos + 16 active stills + 2 muted stills in 'forrestlanding'
+        scene_assets: list[dict] = []
+        for idx in range(3):
+            v = copy.deepcopy(v_proto)
+            v["file_id"] = f"fl_vid_{idx:02d}"
+            v["filename"] = f"fl_vid_{idx:02d}.mp4"
+            v["scene_label"] = "forrestlanding"
+            v["duration_sec"] = 5.0
+            v["preview_muted"] = 0
+            scene_assets.append(v)
+
+        for idx in range(16):
+            im = copy.deepcopy(i_proto)
+            im["file_id"] = f"fl_still_{idx:02d}"
+            im["filename"] = f"fl_still_{idx:02d}.png"
+            im["scene_label"] = "forrestlanding"
+            im["duration_sec"] = 0.0
+            im["preview_muted"] = 0
+            scene_assets.append(im)
+
+        for idx in range(2):
+            im_m = copy.deepcopy(i_proto)
+            im_m["file_id"] = f"fl_still_muted_{idx:02d}"
+            im_m["filename"] = f"fl_still_muted_{idx:02d}.png"
+            im_m["scene_label"] = "forrestlanding"
+            im_m["preview_muted"] = 1
+            scene_assets.append(im_m)
+
+        pools = edit_engine.select_director_pools(
+            scoped_assets=scene_assets,
+            all_assets=scene_assets,
+            scope_mode="scene",
+            exclude_muted=True,
+            allow_cross_scene_stills=False,
+        )
+        self.assertEqual(pools["muted_skipped"], 2)
+        self.assertEqual(len(pools["strobe_stills"]), 16)
+
+        beat_sec = 60.0 / 128.0
+        syn_beats = [round(i * beat_sec, 4) for i in range(int(110.0 / beat_sec) + 1)]
+        drop_track = {
+            "track_id": "syn_fl_strobe_110s",
+            "filename": "syn_fl_strobe_110s.wav",
+            "abs_path": str(self.paths["beat_wav"]),
+            "duration_sec": 110.0,
+            "bpm": 128.0,
+            "is_beat_driven": True,
+            "beats": syn_beats,
+            "downbeats": syn_beats[::4],
+            "phrases": [float(t) for t in range(0, 112, 8)],
+            "energy_curve": [{"t": float(t), "v": 8.6 if 51.0 <= t <= 104.0 else 4.0} for t in range(111)],
+            "percussive_curve": [{"t": float(t), "v": 8.2} for t in range(111)],
+            "harmonic_curve": [{"t": float(t), "v": 6.5} for t in range(111)],
+            "sections": [
+                {"name": "Intro", "start": 0.0, "end": 51.67},
+                {"name": "Drop / Climax", "start": 51.67, "end": 103.33},
+                {"name": "Outro", "start": 103.33, "end": 110.0},
+            ],
+        }
+
+        s_default = edit_engine.settings_from_preset("alchemist_auto")
+        self.assertEqual(s_default.stills_ratio_target, 0)
+        self.assertTrue(s_default.enable_v3_flashes)
+
+        tl = edit_engine.generate_timeline(
+            pools["active_pool"],
+            drop_track,
+            s_default,
+            project_stills=pools["strobe_stills"],
+            exclude_muted=True,
+            audio_start_sec=51.67,
+            audio_end_sec=103.33,
+        )
+        slots = tl["slots"]
+
+        # 1. Contiguity & indexing across V1 slots
+        self.assertGreater(len(slots), 20)
+        for i in range(len(slots)):
+            self.assertEqual(slots[i]["slot_idx"], i)
+            self.assertGreater(slots[i]["duration_sec"], 0.0)
+            if slots[i].get("v2_file_id"):
+                self.assertNotEqual(slots[i]["v1_file_id"], slots[i]["v2_file_id"])
+            if i + 1 < len(slots):
+                self.assertAlmostEqual(slots[i]["end_sec"], slots[i + 1]["start_sec"], places=4)
+
+        # 2. 100% of all 16 non-muted stills MUST be present directly in V1 slots (and 0 muted stills)
+        v1_still_slots = [sl for sl in slots if sl["v1_media_type"] == "image"]
+        v1_still_ids = {sl["v1_file_id"] for sl in v1_still_slots}
+        expected_still_ids = {f"fl_still_{i:02d}" for i in range(16)}
+        self.assertEqual(v1_still_ids, expected_still_ids)
+        self.assertTrue(all(sl.get("is_strobe_still") for sl in v1_still_slots))
+        for sl in v1_still_slots:
+            self.assertGreaterEqual(sl["duration_sec"], 0.14)
+            self.assertLessEqual(sl["duration_sec"], 0.36)
+            self.assertIn(sl["v1_still_motion"], STILL_MOTION_PROFILES)
+
+        all_used = {sl["v1_file_id"] for sl in slots} | {vf["file_id"] for vf in tl["v3_flashes"]}
+        self.assertNotIn("fl_still_muted_00", all_used)
+        self.assertNotIn("fl_still_muted_01", all_used)
+
+        # 3. Shot-List Inspector summary line reflects 3 videos + 16 stills active (2 muted) & in V1 main timeline
+        div_line = tab_director.format_shotlist_diversity_line(
+            tl, pool_videos=3, pool_stills=16, muted_skipped=pools["muted_skipped"]
+        )
+        self.assertEqual(
+            div_line,
+            f"Scène-pool: 3 video's + 16 stills actief (2 gemute overgeslagen) • In hoofdlijn: 3 video's + 16 stills (van {len(slots)} slots)",
+        )
+
+        # 4. Real preview_renderer renders a short window containing V1 Strobe-Still cuts cleanly into MP4
+        first_still_t = float(v1_still_slots[0]["start_sec"])
+        win_start = max(51.67, first_still_t - 0.5)
+        win_end = min(103.33, first_still_t + 1.5)
+        short_trk = copy.deepcopy(drop_track)
+        # Shift slot times into the real 16s synthetic beat_wav duration for audio muxing
+        offset = win_start
+        tl_render = copy.deepcopy(tl)
+        tl_render["slots"] = []
+        for sl in slots:
+            if sl["end_sec"] > win_start and sl["start_sec"] < win_end:
+                sc = copy.deepcopy(sl)
+                sc["start_sec"] = round(max(0.0, sl["start_sec"] - offset), 4)
+                sc["end_sec"] = round(min(win_end - offset, sl["end_sec"] - offset), 4)
+                sc["duration_sec"] = round(sc["end_sec"] - sc["start_sec"], 4)
+                if sc["duration_sec"] > 0.04:
+                    tl_render["slots"].append(sc)
+        short_trk["duration_sec"] = 16.0
+        assets_by_id = {a["file_id"]: a for a in scene_assets}
+        out_mp4 = self.config.CACHE_DIR / "test_v1_strobe_stills.mp4"
+        preview_renderer.render_timeline_preview(
+            tl_render,
+            short_trk,
+            assets_by_id,
+            out_mp4,
+            start_sec=0.0,
+            end_sec=win_end - offset,
+            resolution=(320, 180),
+            fps=24.0,
+        )
+        self.assertTrue(out_mp4.exists())
+        self.assertGreater(out_mp4.stat().st_size, 3000)
 
 
 if __name__ == "__main__":

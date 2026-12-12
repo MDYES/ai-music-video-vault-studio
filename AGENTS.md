@@ -21,3 +21,6 @@ Deze spelregels gelden voor **alle** toekomstige sessies in `ai-music-video-vaul
 ## 5. Behoud van werking & akkoord vooraf
 - Behoud alle bestaande functionaliteit en gebruikersdata (zoals `catalog.db`, scènes, prompts en instellingen).
 - Voer geen grote aanpassingen of herstructureringen uit zonder eerst een kort, begrijpelijk plan te tonen en expliciet akkoord van de gebruiker te krijgen.
+
+## 6. Strikt token-zuinig werken
+- Lees en wijzig bij elke taak uitsluitend de specifieke module(s) die direct bij het probleem of de gevraagde functie horen. Open geen ongerelateerde `ui/*.py`-bestanden of de rest van de repository tenzij een import of test dat strikt vereist.

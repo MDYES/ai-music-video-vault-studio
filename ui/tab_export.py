@@ -39,6 +39,15 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
     active_key = st.session_state.get("active_take_key", "A")
     timeline = takes[active_key]
     assets_by_id = {a["file_id"]: a for a in all_assets}
+    tl_audio_start = float(timeline.get("audio_start_sec") or 0.0)
+    tl_audio_end = timeline.get("audio_end_sec")
+    track_dur = float(track.get("duration_sec") or timeline.get("track_duration_sec") or timeline.get("duration_sec") or 0.0)
+    if tl_audio_end is not None and (tl_audio_start > 0.05 or float(tl_audio_end) < track_dur - 0.05):
+        st.info(
+            f"🟡 **Actief audio-fragment:** `{tl_audio_start:.1f}s – {float(tl_audio_end):.1f}s` "
+            f"(montageduur `{float(timeline.get('duration_sec') or 0.0):.1f}s` van `{track_dur:.1f}s` track) — "
+            "zowel FCPXML als Master MP4 exporteren exact dit fragment zonder stille intro/outro."
+        )
 
     c1, c2 = st.columns([1.4, 1.2])
     with c1:
@@ -143,8 +152,8 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                     track,
                     assets_by_id,
                     mp4_out,
-                    start_sec=0.0,
-                    end_sec=None,
+                    start_sec=tl_audio_start,
+                    end_sec=float(tl_audio_end) if tl_audio_end is not None else None,
                     resolution=(fmt_info["width"], fmt_info["height"]),
                     fps=float(fmt_info["fps"]),
                     crf=16,

@@ -320,6 +320,13 @@ def export_fcpxml(
     event = ET.SubElement(library, "event", name="AI Video Vault Studio")
     project = ET.SubElement(event, "project", name=project_name)
 
+    base_audio_sec = float(
+        timeline.get("audio_start_sec")
+        if timeline.get("audio_start_sec") is not None
+        else (slots[0]["start_sec"] if slots else 0.0)
+    )
+    base_offset_f = max(0, _quantize_frames(base_audio_sec, out_fps))
+
     total_tl_frames = 0
     slot_frame_spans: list[tuple[int, int, dict[str, Any]]] = []
     for s in slots:
@@ -405,8 +412,9 @@ def export_fcpxml(
         else:
             _attach_timemap(clip_el, in_frames, dur_f, speed, out_fps)
 
-        # Attach Master Music Audio (A1) to the very first spine clip (lane="-1")
+        # Attach Master Music Audio (A1) to the very first spine clip (lane="-1"), starting at active audio_start_sec
         if idx == 0:
+            avail_audio_frames = max(1, track_frames - base_offset_f)
             ET.SubElement(
                 clip_el,
                 "asset-clip",
@@ -414,8 +422,8 @@ def export_fcpxml(
                 lane="-1",
                 offset=_frames_to_fcpxml_time(in_frames, out_fps),
                 name=track.get("filename") or "Music Track",
-                start="0s",
-                duration=_frames_to_fcpxml_time(min(track_frames, total_tl_frames), out_fps),
+                start=_frames_to_fcpxml_time(base_offset_f, out_fps),
+                duration=_frames_to_fcpxml_time(min(avail_audio_frames, total_tl_frames), out_fps),
                 role="music",
             )
 
@@ -449,7 +457,7 @@ def export_fcpxml(
         # Attach V3 Strobe/Flash accents falling in this slot (lane="2")
         slot_end_f = offset_f + dur_f
         for vf in v3_flashes:
-            vf_f = _quantize_frames(float(vf["start_sec"]), out_fps)
+            vf_f = _quantize_frames(float(vf["start_sec"]), out_fps) - base_offset_f
             if offset_f <= vf_f < slot_end_f:
                 vf_fid = vf["file_id"]
                 if vf_fid in asset_ref_map:
@@ -470,7 +478,7 @@ def export_fcpxml(
 
         # Attach timeline markers that fall within [offset_f, slot_end_f)
         for m in all_markers:
-            m_f = _quantize_frames(float(m["time_sec"]), out_fps)
+            m_f = _quantize_frames(float(m["time_sec"]), out_fps) - base_offset_f
             if offset_f <= m_f < slot_end_f:
                 local_m_f = in_frames + (m_f - offset_f)
                 ET.SubElement(
