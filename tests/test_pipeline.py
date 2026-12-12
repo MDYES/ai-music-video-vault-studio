@@ -385,6 +385,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         ]
         self.assertTrue((PROJECT_ROOT / "ui" / "__init__.py").exists())
         self.assertTrue((PROJECT_ROOT / "ui" / "tab_export.py").exists())
+        self.assertTrue((PROJECT_ROOT / "ui" / "tab_music.py").exists())
         for f in py_files:
             py_compile.compile(str(f), doraise=True)
             ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
