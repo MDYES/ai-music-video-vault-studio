@@ -388,6 +388,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         self.assertTrue((PROJECT_ROOT / "ui" / "tab_music.py").exists())
         self.assertTrue((PROJECT_ROOT / "ui" / "state.py").exists())
         self.assertTrue((PROJECT_ROOT / "ui" / "sidebar.py").exists())
+        self.assertTrue((PROJECT_ROOT / "ui" / "tab_storyboard.py").exists())
         for f in py_files:
             py_compile.compile(str(f), doraise=True)
             ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
@@ -541,6 +542,8 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             self.assertEqual(studio_ui._render_sidebar.__module__, "ui.sidebar")
             self.assertEqual(studio_ui._render_cloud_sync_panel.__module__, "ui.sidebar")
             self.assertEqual(studio_ui._render_scanner_controls.__module__, "ui.sidebar")
+            self.assertEqual(studio_ui._render_tab_storyboard.__module__, "ui.tab_storyboard")
+            self.assertEqual(studio_ui._render_grid_card.__module__, "ui.tab_storyboard")
 
             fig_m = studio_ui._plot_music_dynamics(beat_trk)
             fig_n = studio_ui._plot_nle_timeline(tl, beat_trk)
@@ -2319,6 +2322,95 @@ console.log("NLE_JS_SMOKE_OK");
         self.assertIn("soundfile", cmd_txt)
         self.assertIn("librosa", cmd_txt)
         self.assertIn('"$VENV_PY" -m streamlit run', cmd_txt)
+
+    def test_25_sorter_drop_indicator_notes_and_hyperframes_port_recovery(self) -> None:
+        """Verify NLE sorter drop-indicator bar, 📝 Notitie drawer & header layout, and HyperFrames port 3173 recovery + clean lint markers."""
+        from unittest import mock
+        import hyperframes_bridge
+
+        html_txt = (PROJECT_ROOT / "components" / "drag_sorter" / "index.html").read_text(encoding="utf-8")
+        # 1. Explicit drop-indicator rules override NLE bin/timeline box-shadow resets
+        for needle in (
+            ".nle-bin-panel .clip-tile.drop-before",
+            ".nle-bin-panel .clip-tile.drop-after",
+            ".nle-tl-block.drop-before",
+            ".nle-tl-block.drop-after",
+            ".nle-scene-row.drop-scene-before",
+            ".nle-scene-row.drop-scene-after",
+            ".scene-right-wrap",
+            "📝 Notitie",
+        ):
+            self.assertIn(needle, html_txt)
+
+        # 2. In makeNleSceneRow, the scene notes drawer must be mounted directly after head (before clip grid)
+        nle_fn_start = html_txt.index("function makeNleSceneRow(")
+        nle_fn_end = html_txt.index("function renderNleStudio(", nle_fn_start)
+        nle_fn = html_txt[nle_fn_start:nle_fn_end]
+        self.assertLess(nle_fn.index("row.appendChild(drawer)"), nle_fn.index("row.appendChild(grid)"))
+
+        # 3. HyperFrames export includes lint-clean attributes (data-no-timeline & data-hf-media-start-basis="local")
+        with tempfile.TemporaryDirectory() as td:
+            v_dir = Path(td) / "vault"
+            (v_dir / "03_video_clips").mkdir(parents=True, exist_ok=True)
+            (v_dir / "03_video_clips" / "c1.mp4").write_bytes(b"mp4")
+            (v_dir / "03_video_clips" / "c2.mp4").write_bytes(b"mp4")
+            out_dir = Path(td) / "hf_proj"
+            res = hyperframes_bridge.export_hyperframes_project(
+                [
+                    {"file_id": "c1", "filename": "c1.mp4", "rel_path": "03_video_clips/c1.mp4", "media_type": "video", "duration_sec": 2.0, "scene_label": "Intro"},
+                    {"file_id": "c2", "filename": "c2.mp4", "rel_path": "03_video_clips/c2.mp4", "media_type": "video", "duration_sec": 2.0, "scene_label": "Intro"},
+                ],
+                out_dir,
+                vault_dir=v_dir,
+                scenes=[{"scene_id": "s1", "name": "Intro", "color": "#22d3ee"}],
+                project_name="port_test",
+            )
+            idx_html = Path(res["index_html"]).read_text(encoding="utf-8")
+            comp_html = Path(res["compositions"][0]).read_text(encoding="utf-8")
+            self.assertIn("data-no-timeline", idx_html)
+            self.assertIn('data-hf-media-start-basis="local"', comp_html)
+
+            # 4. Port 3173 busy -> stop stale hyperframes or fall back to free port cleanly
+            fake_rt = {
+                "ready": True,
+                "node_bin": "/opt/homebrew/bin/node",
+                "node_version": "v22.23.5",
+                "node_major": 22,
+                "npx_bin": "/opt/homebrew/bin/npx",
+                "hyperframes_bin": "/opt/homebrew/bin/hyperframes",
+                "ffmpeg_bin": "/opt/homebrew/bin/ffmpeg",
+            }
+            with mock.patch.object(hyperframes_bridge, "detect_hyperframes_runtime", return_value=fake_rt):
+                # Case A: Port 3173 occupied by non-hyperframes process -> falls back to free port 3178
+                with mock.patch.object(hyperframes_bridge, "_is_local_port_open", return_value=True):
+                    with mock.patch.object(hyperframes_bridge, "_stop_stale_hyperframes_on_port", return_value=False) as m_stop:
+                        with mock.patch.object(hyperframes_bridge, "_find_free_port", return_value=3178):
+                            with mock.patch.object(
+                                hyperframes_bridge.subprocess,
+                                "run",
+                                return_value=mock.MagicMock(returncode=0, stdout="http://localhost:3178/#project/hf_proj", stderr=""),
+                            ) as m_run:
+                                ok, url = hyperframes_bridge.launch_hyperframes_studio(out_dir, port=3173)
+                                self.assertTrue(ok)
+                                self.assertIn("3178", url)
+                                m_stop.assert_called_once_with(3173)
+                                self.assertIn("3178", m_run.call_args.args[0])
+
+                # Case B: EADDRINUSE returned on first try -> retries on free port 3179
+                with mock.patch.object(hyperframes_bridge, "_is_local_port_open", return_value=False):
+                    with mock.patch.object(hyperframes_bridge, "_find_free_port", return_value=3179):
+                        with mock.patch.object(
+                            hyperframes_bridge.subprocess,
+                            "run",
+                            side_effect=[
+                                mock.MagicMock(returncode=1, stdout="", stderr="Error: listen EADDRINUSE: address already in use :::3173"),
+                                mock.MagicMock(returncode=0, stdout="http://localhost:3179/#project/hf_proj", stderr=""),
+                            ],
+                        ) as m_run2:
+                            ok2, url2 = hyperframes_bridge.launch_hyperframes_studio(out_dir, port=3173)
+                            self.assertTrue(ok2)
+                            self.assertIn("3179", url2)
+                            self.assertEqual(m_run2.call_count, 2)
 
 
 if __name__ == "__main__":

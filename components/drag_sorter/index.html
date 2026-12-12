@@ -695,11 +695,13 @@
   }
 
   .clip-tile.drop-before {
-    box-shadow: -4px 0 0 0 #22d3ee;
+    box-shadow: -6px 0 0 0 #22d3ee, -8px 0 18px rgba(34, 211, 238, 0.85), inset 3px 0 0 0 #67e8f9 !important;
+    border-left-color: #22d3ee !important;
   }
 
   .clip-tile.drop-after {
-    box-shadow: 4px 0 0 0 #22d3ee;
+    box-shadow: 6px 0 0 0 #22d3ee, 8px 0 18px rgba(34, 211, 238, 0.85), inset -3px 0 0 0 #67e8f9 !important;
+    border-right-color: #22d3ee !important;
   }
 
   .active-clip-badge {
@@ -994,7 +996,9 @@
     display: none;
     align-items: center;
     gap: 4px;
-    flex-shrink: 0;
+    flex: 1 1 160px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .inline-name-wrap.open {
@@ -1002,7 +1006,10 @@
   }
 
   .inline-name-input {
-    width: 210px;
+    flex: 1 1 110px;
+    min-width: 90px;
+    width: auto;
+    max-width: 210px;
     background: #0d1224;
     color: #ffffff;
     border: 1px solid #22d3ee;
@@ -1022,6 +1029,7 @@
     font-size: 11.5px;
     font-weight: 700;
     cursor: pointer;
+    flex-shrink: 0;
   }
 
   .inline-name-ok {
@@ -1701,9 +1709,43 @@
     box-shadow: none;
   }
 
+  .nle-scene-row.drop-scene-before {
+    box-shadow: inset 0 4px 0 0 #22d3ee, 0 -3px 14px rgba(34, 211, 238, 0.55) !important;
+  }
+
+  .nle-scene-row.drop-scene-after {
+    box-shadow: inset 0 -4px 0 0 #22d3ee, 0 3px 14px rgba(34, 211, 238, 0.55) !important;
+  }
+
+  .nle-scene-row.drop-target-clip {
+    background: rgba(34, 211, 238, 0.12) !important;
+    border-color: #22d3ee !important;
+    box-shadow: inset 0 0 0 1.5px rgba(34, 211, 238, 0.65) !important;
+  }
+
   .nle-scene-row .scene-header {
     margin-bottom: 7px;
     min-height: 28px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    column-gap: 8px;
+  }
+
+  .nle-scene-row .scene-left {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+
+  .nle-scene-row .scene-right-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  .nle-scene-row .scene-desc-drawer {
+    margin: 4px 0 9px 0;
   }
 
   .nle-scene-row .drag-grip {
@@ -1742,27 +1784,37 @@
     padding: 2px 7px;
   }
 
+  .desc-icon-btn.nle-desc-toggle,
   .nle-desc-toggle {
     appearance: none;
+    width: auto;
+    min-height: 24px;
     display: inline-flex;
+    flex-direction: row;
     align-items: center;
-    gap: 4px;
-    border: 1px solid #27272f;
+    justify-content: center;
+    gap: 5px;
+    border: 1px solid #2a2a34;
     background: #17171c;
     color: #d4d4d8;
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
-    padding: 2px 8px;
+    line-height: 1.2;
+    padding: 3px 9px;
     border-radius: 5px;
     cursor: pointer;
+    white-space: nowrap;
     flex-shrink: 0;
   }
 
+  .desc-icon-btn.nle-desc-toggle:hover,
+  .desc-icon-btn.nle-desc-toggle.active,
   .nle-desc-toggle:hover,
   .nle-desc-toggle.active {
     border-color: #22d3ee;
     color: #67e8f9;
     background: #0c1f27;
+    box-shadow: 0 0 10px rgba(34, 211, 238, 0.25);
   }
 
   .nle-desc-toggle.has-desc::after {
@@ -1772,6 +1824,7 @@
     border-radius: 50%;
     background: #22d3ee;
     display: inline-block;
+    flex-shrink: 0;
   }
 
   .nle-bin-panel .clip-grid {
@@ -1807,6 +1860,16 @@
     box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.22) !important;
     background: #0c1e26 !important;
     opacity: 1 !important;
+  }
+
+  .nle-bin-panel .clip-tile.drop-before {
+    box-shadow: -6px 0 0 0 #22d3ee, -8px 0 18px rgba(34, 211, 238, 0.85), inset 3px 0 0 0 #67e8f9 !important;
+    border-left-color: #22d3ee !important;
+  }
+
+  .nle-bin-panel .clip-tile.drop-after {
+    box-shadow: 6px 0 0 0 #22d3ee, 8px 0 18px rgba(34, 211, 238, 0.85), inset -3px 0 0 0 #67e8f9 !important;
+    border-right-color: #22d3ee !important;
   }
 
   .nle-bin-panel .clip-num {
@@ -2182,6 +2245,16 @@
     box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.20);
   }
 
+  .nle-tl-block.drop-before {
+    box-shadow: -5px 0 0 0 #22d3ee, -6px 0 16px rgba(34, 211, 238, 0.85), inset 3px 0 0 0 #67e8f9 !important;
+    border-left-color: #22d3ee !important;
+  }
+
+  .nle-tl-block.drop-after {
+    box-shadow: 5px 0 0 0 #22d3ee, 6px 0 16px rgba(34, 211, 238, 0.85), inset -3px 0 0 0 #67e8f9 !important;
+    border-right-color: #22d3ee !important;
+  }
+
   .nle-tl-thumb {
     position: absolute;
     inset: 0;
@@ -2550,6 +2623,30 @@
         tile.classList.add(pos === "before" ? "drop-before" : "drop-after");
         activeDrag.dropTarget = { type: "tile", el: tile, pos: pos };
         return;
+      }
+      const gridHit = hit.closest ? hit.closest(".clip-grid") : null;
+      if (gridHit && root.contains(gridHit)) {
+        const siblings = Array.from(gridHit.querySelectorAll(".clip-tile")).filter(t => t !== activeDrag.el);
+        let nearestTile = null;
+        let nearestDist = Infinity;
+        let nearestPos = "after";
+        siblings.forEach(function(cand) {
+          const r = cand.getBoundingClientRect();
+          if (e.clientY >= r.top - 12 && e.clientY <= r.bottom + 12) {
+            const cx = r.left + r.width * 0.5;
+            const d = Math.abs(e.clientX - cx);
+            if (d < nearestDist) {
+              nearestDist = d;
+              nearestTile = cand;
+              nearestPos = (e.clientX < cx) ? "before" : "after";
+            }
+          }
+        });
+        if (nearestTile) {
+          nearestTile.classList.add(nearestPos === "before" ? "drop-before" : "drop-after");
+          activeDrag.dropTarget = { type: "tile", el: nearestTile, pos: nearestPos };
+          return;
+        }
       }
       const row = hit.closest ? hit.closest(".scene-row") : null;
       if (row && root.contains(row)) {
@@ -3984,10 +4081,7 @@
     head.appendChild(left);
 
     const rightWrap = document.createElement("div");
-    rightWrap.style.display = "flex";
-    rightWrap.style.alignItems = "center";
-    rightWrap.style.gap = "6px";
-    rightWrap.style.flexShrink = "0";
+    rightWrap.className = "scene-right-wrap";
 
     const activeClips = clips.filter(c => !c.preview_muted);
     const mutedCount = clips.length - activeClips.length;
@@ -4005,14 +4099,21 @@
       const descBtn = document.createElement("button");
       descBtn.type = "button";
       descBtn.className = "desc-icon-btn nle-desc-toggle" + (hasDesc ? " has-desc" : "");
-      descBtn.textContent = "📝";
-      descBtn.title = "Scène-notities & sfeer bewerken";
+      descBtn.textContent = "📝 Notitie";
+      descBtn.title = hasDesc
+        ? ("Scène-omschrijving & notitie bewerken (slaat op in scenes.json & DB): " + (sc.notes || sc.mood_tags))
+        : "Scène-omschrijving, notitie, kleur & sfeer bewerken (slaat op in scenes.json & database)";
       descBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
       rightWrap.appendChild(descBtn);
 
       drawer = document.createElement("div");
       drawer.className = "scene-desc-drawer";
       drawer.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
+
+      const dTitle = document.createElement("div");
+      dTitle.className = "drawer-title";
+      dTitle.textContent = "📝 Scène-omschrijving & notitie — " + sc.name;
+      drawer.appendChild(dTitle);
 
       const dGrid = document.createElement("div");
       dGrid.className = "drawer-grid";
@@ -4085,6 +4186,12 @@
       taNotes.className = "drawer-textarea";
       taNotes.placeholder = "Beschrijf personages, sfeer en camerawerk van deze scène...";
       taNotes.value = sc.notes || "";
+      taNotes.addEventListener("keydown", function(e) {
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          e.preventDefault();
+          sendSceneMeta();
+        }
+      });
       fNotes.appendChild(lNotes);
       fNotes.appendChild(taNotes);
       drawer.appendChild(fNotes);
@@ -4122,6 +4229,14 @@
         if (willOpen) {
           drawer.classList.add("open");
           descBtn.classList.add("active");
+          setTimeout(function() {
+            if (taNotes && typeof taNotes.focus === "function") {
+              taNotes.focus();
+            }
+            if (typeof drawer.scrollIntoView === "function") {
+              drawer.scrollIntoView({ block: "nearest" });
+            }
+          }, 15);
         }
         requestAnimationFrame(sendHeight);
       });
@@ -4149,6 +4264,9 @@
     }
 
     row.appendChild(head);
+    if (drawer) {
+      row.appendChild(drawer);
+    }
 
     const grid = document.createElement("div");
     grid.className = "clip-grid" + (clips.length === 0 ? " empty-drop" : "");
@@ -4161,9 +4279,6 @@
       clips.forEach((c, cIdx) => grid.appendChild(makeNleClipTile(c, cIdx)));
     }
     row.appendChild(grid);
-    if (drawer) {
-      row.appendChild(drawer);
-    }
     return row;
   }
 

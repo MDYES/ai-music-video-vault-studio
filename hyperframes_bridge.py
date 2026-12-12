@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import socket
 import subprocess
 from typing import Any
 
@@ -167,7 +169,8 @@ def _render_scene_subcomposition_html(
                 css_keyframes.append(kf_css)
             clip_tags.append(
                 f'    <div id="clip_{idx}" class="clip" data-file-id="{escape(fid)}" '
-                f'data-start="{local_start:.4f}" data-duration="{dur:.4f}" data-track-index="0">\n'
+                f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
+                f'data-duration="{dur:.4f}" data-track-index="0">\n'
                 f'      <img class="hf-media hf-still-media" src="{escape(src_url)}" alt="{escape(fname)}" '
                 f'style="width:100%;height:100%;object-fit:cover;{escape(anim_style)}" />\n'
                 f'    </div>'
@@ -177,7 +180,8 @@ def _render_scene_subcomposition_html(
             clip_tags.append(
                 f'    <video id="clip_{idx}" class="clip hf-media hf-video-media" '
                 f'src="{escape(src_url)}" data-file-id="{escape(fid)}" '
-                f'data-start="{local_start:.4f}" data-duration="{dur:.4f}" data-track-index="0" '
+                f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
+                f'data-duration="{dur:.4f}" data-track-index="0" '
                 f'data-in-sec="{in_sec:.3f}" muted playsinline preload="auto" '
                 f'style="width:100%;height:100%;object-fit:cover;"></video>'
             )
@@ -306,6 +310,7 @@ def build_hyperframes_composition_html(
 <body>
   <div id="root"
        data-composition-id="root"
+       data-no-timeline
        data-project="{escape(comp_id)}"
        data-start="0"
        data-duration="{total_dur:.4f}"
@@ -585,6 +590,93 @@ def _build_runtime_env(rt: dict[str, Any]) -> dict[str, str]:
     return env
 
 
+def _find_cached_npx_hyperframes() -> str:
+    """Return newest cached `~/.npm/_npx/*/node_modules/.bin/hyperframes` executable if present."""
+    npx_cache = Path.home() / ".npm" / "_npx"
+    if not npx_cache.is_dir():
+        return ""
+    candidates: list[tuple[float, str]] = []
+    try:
+        for cand in npx_cache.glob("*/node_modules/.bin/hyperframes"):
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                try:
+                    mtime = cand.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, str(cand)))
+    except Exception:
+        return ""
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _is_local_port_open(port: int) -> bool:
+    """Return True if something is currently listening on 127.0.0.1:<port>."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def _find_free_port(preferred_start: int = 3174, max_tries: int = 30) -> int:
+    """Pick an available local TCP port starting at `preferred_start`, falling back to an OS ephemeral port."""
+    for cand in range(int(preferred_start), int(preferred_start) + max(1, int(max_tries))):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", cand))
+                return cand
+        except OSError:
+            continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _stop_stale_hyperframes_on_port(port: int, wait_sec: float = 1.5) -> bool:
+    """Gracefully terminate a leftover `hyperframes` server listening on `port` (never kills unrelated apps)."""
+    import time
+
+    try:
+        lsof_proc = subprocess.run(
+            ["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        return not _is_local_port_open(port)
+
+    pids = [tok.strip() for tok in (lsof_proc.stdout or "").splitlines() if tok.strip().isdigit()]
+    stopped_any = False
+    for pid_str in pids:
+        try:
+            ps_proc = subprocess.run(
+                ["ps", "-p", pid_str, "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            cmd_line = (ps_proc.stdout or "").lower()
+            if "hyperframes" in cmd_line:
+                os.kill(int(pid_str), signal.SIGTERM)
+                stopped_any = True
+        except Exception:
+            continue
+
+    if stopped_any:
+        deadline = time.time() + max(0.2, float(wait_sec))
+        while time.time() < deadline:
+            if not _is_local_port_open(port):
+                return True
+            time.sleep(0.1)
+    return not _is_local_port_open(port)
+
+
 def detect_hyperframes_runtime() -> dict[str, Any]:
     """Check whether Node.js (>=22), npx/hyperframes, and ffmpeg are available for HyperFrames CLI."""
     node_bin = ""
@@ -609,7 +701,7 @@ def detect_hyperframes_runtime() -> dict[str, Any]:
 
     primary_dir = Path(node_bin).parent if node_bin else None
     npx_bin = _find_binary_near(primary_dir, "npx")
-    hyperframes_bin = _find_binary_near(primary_dir, "hyperframes")
+    hyperframes_bin = _find_binary_near(primary_dir, "hyperframes") or _find_cached_npx_hyperframes()
     ffmpeg_bin = _find_binary_near(None, "ffmpeg")
 
     ready = bool((npx_bin or hyperframes_bin) and node_major >= 22)
@@ -632,7 +724,7 @@ def _hyperframes_cmd_base(rt: dict[str, Any]) -> list[str]:
 
 
 def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool, str]:
-    """Launch official `npx hyperframes preview` against `project_dir`."""
+    """Launch official `npx hyperframes preview` against `project_dir`, cleanly handling busy ports."""
     import time
 
     rt = detect_hyperframes_runtime()
@@ -646,9 +738,14 @@ def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool
     p_dir = Path(project_dir).expanduser().resolve()
     env = _build_runtime_env(rt)
     cmd_base = _hyperframes_cmd_base(rt)
-    try:
-        proc = subprocess.run(
-            [*cmd_base, "preview", "--background", "--port", str(int(port))],
+    target_port = int(port)
+    if _is_local_port_open(target_port):
+        if not _stop_stale_hyperframes_on_port(target_port):
+            target_port = _find_free_port(target_port + 1)
+
+    def _run_bg_preview(use_port: int) -> tuple[subprocess.CompletedProcess[str], str]:
+        pr = subprocess.run(
+            [*cmd_base, "preview", "--background", "--port", str(int(use_port))],
             cwd=str(p_dir),
             env=env,
             capture_output=True,
@@ -656,16 +753,30 @@ def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool
             timeout=45,
             check=False,
         )
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        out_txt = f"{pr.stdout or ''}\n{pr.stderr or ''}".strip()
+        return pr, out_txt
+
+    try:
+        proc, combined = _run_bg_preview(target_port)
         m = re.search(r"https?://localhost:\d+[^\s\"']*", combined)
         if m:
             return True, m.group(0)
         if proc.returncode == 0:
-            return True, f"http://localhost:{int(port)}/#project/{p_dir.name}"
+            return True, f"http://localhost:{target_port}/#project/{p_dir.name}"
 
         lower = combined.lower()
+        if any(tok in lower for tok in ("eaddrinuse", "address already in use", "already in use", "port is in use")):
+            target_port = _find_free_port(target_port + 1)
+            proc, combined = _run_bg_preview(target_port)
+            m = re.search(r"https?://localhost:\d+[^\s\"']*", combined)
+            if m:
+                return True, m.group(0)
+            if proc.returncode == 0:
+                return True, f"http://localhost:{target_port}/#project/{p_dir.name}"
+            lower = combined.lower()
+
         if proc.returncode == 2 or any(tok in lower for tok in ("unknown option", "unknown flag", "--background")):
-            for extra_args in (["--port", str(int(port))], []):
+            for extra_args in (["--port", str(target_port)], []):
                 bg_proc = subprocess.Popen(
                     [*cmd_base, "preview", *extra_args],
                     cwd=str(p_dir),
@@ -676,7 +787,7 @@ def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool
                 )
                 time.sleep(1.5)
                 if bg_proc.poll() is None:
-                    active_port = int(port) if extra_args else 3173
+                    active_port = target_port if extra_args else 3173
                     return True, f"http://localhost:{active_port}/#project/{p_dir.name}"
                 err_txt = ""
                 if bg_proc.stderr is not None:
