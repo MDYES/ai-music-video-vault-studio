@@ -2177,6 +2177,143 @@ console.log("NLE_JS_SMOKE_OK");
             self.assertTrue(cloud_sync.is_platform_connected("kling", vault_dir=v_dir))
             self.assertEqual(cloud_sync._platform_channel("kling", vault_dir=v_dir), "chrome")
 
+    def test_24_audio_32bit_float_24bit_wav_ffmpeg_and_venv_launcher(self) -> None:
+        """Verify 24-bit PCM, 32-bit IEEE float, WAVE_FORMAT_EXTENSIBLE WAV, soundfile, PyAV, ffmpeg fallback, and .venv Desktop launcher."""
+        import array
+        import math
+        import struct
+        import wave
+        from unittest import mock
+        import audio_analyzer
+
+        def _pack_wav_with_chunks(path: Path, fmt_tag: int, sr: int, n_ch: int, bits: int, payload: bytes, extensible: bool = False) -> None:
+            junk_body = b"JUNK5"  # odd length (5 bytes) tests RIFF word-alignment padding
+            byte_rate = sr * n_ch * (bits // 8)
+            block_align = n_ch * (bits // 8)
+            if extensible:
+                guid_tail = b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+                fmt_body = struct.pack(
+                    "<HHIIHHHHIH",
+                    0xFFFE,
+                    n_ch,
+                    sr,
+                    byte_rate,
+                    block_align,
+                    bits,
+                    22,
+                    bits,
+                    3 if n_ch == 2 else 4,
+                    fmt_tag,
+                ) + guid_tail
+            else:
+                fmt_body = struct.pack("<HHIIHH", fmt_tag, n_ch, sr, byte_rate, block_align, bits)
+
+            chunks = (
+                b"JUNK" + struct.pack("<I", len(junk_body)) + junk_body + (b"\x00" if len(junk_body) & 1 else b"")
+                + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + (b"\x00" if len(fmt_body) & 1 else b"")
+                + b"data" + struct.pack("<I", len(payload)) + payload + (b"\x00" if len(payload) & 1 else b"")
+            )
+            riff_hdr = b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE"
+            path.write_bytes(riff_hdr + chunks)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            sr = 44100
+
+            # 1. 32-bit IEEE float stereo WAV with 120 BPM kicks (6.0s)
+            n_f32 = sr * 6
+            f32_samples = array.array("f")
+            beat_frames = int(0.5 * sr)
+            for i in range(n_f32):
+                pos = i % beat_frames
+                env = math.exp(-pos / (0.045 * sr)) if pos < int(0.18 * sr) else 0.04
+                val = env * (0.85 * math.sin(2.0 * math.pi * 65.0 * (i / sr)) + 0.25 * math.sin(2.0 * math.pi * 130.0 * (i / sr)))
+                f32_samples.append(val)
+                f32_samples.append(val * 0.9)
+            wav_f32 = d / "host_of_the_night_f32.wav"
+            _pack_wav_with_chunks(wav_f32, 3, sr, 2, 32, f32_samples.tobytes())
+
+            # 2. 24-bit PCM stereo WAV (4.0s)
+            n_24 = sr * 4
+            buf24 = bytearray(n_24 * 2 * 3)
+            for i in range(n_24):
+                s = int(max(-1.0, min(1.0, 0.55 * math.sin(2.0 * math.pi * 110.0 * (i / sr)))) * 8388607)
+                raw_s = s.to_bytes(3, "little", signed=True)
+                off = i * 6
+                buf24[off : off + 3] = raw_s
+                buf24[off + 3 : off + 6] = raw_s
+            wav_24 = d / "track_24bit.wav"
+            _pack_wav_with_chunks(wav_24, 1, sr, 2, 24, bytes(buf24))
+
+            # 3. WAVE_FORMAT_EXTENSIBLE 32-bit float WAV (3.0s)
+            wav_ext = d / "track_ext_f32.wav"
+            _pack_wav_with_chunks(wav_ext, 3, sr, 2, 32, f32_samples[: sr * 3 * 2].tobytes(), extensible=True)
+
+            # A. Pure-Python stdlib path (HAS_LIBROSA=False, HAS_SOUNDFILE=False, HAS_PYAV=False)
+            with mock.patch.multiple(audio_analyzer, HAS_LIBROSA=False, HAS_SOUNDFILE=False, HAS_PYAV=False):
+                res_f32 = audio_analyzer.analyze_music_track(wav_f32)
+                self.assertAlmostEqual(res_f32["duration_sec"], 6.0, delta=0.1)
+                self.assertAlmostEqual(res_f32["bpm"], 120.0, delta=6.0)
+                self.assertGreater(len(res_f32["energy_curve"]), 5)
+                self.assertGreaterEqual(len(res_f32["sections"]), 3)
+
+                res_24 = audio_analyzer.analyze_music_track(wav_24)
+                self.assertAlmostEqual(res_24["duration_sec"], 4.0, delta=0.1)
+                self.assertGreater(len(res_24["energy_curve"]), 4)
+
+                res_ext = audio_analyzer.analyze_music_track(wav_ext)
+                self.assertAlmostEqual(res_ext["duration_sec"], 3.0, delta=0.1)
+
+            # B. PyAV path on 32-bit float WAV when stdlib WAV decoder is bypassed
+            with mock.patch.multiple(audio_analyzer, HAS_LIBROSA=False, HAS_SOUNDFILE=False):
+                with mock.patch.object(audio_analyzer, "_decode_wav_stdlib", return_value=None):
+                    res_av = audio_analyzer.analyze_music_track(wav_f32)
+                    self.assertAlmostEqual(res_av["duration_sec"], 6.0, delta=0.15)
+
+            # C. Universal ffmpeg fallback when all Python decoders are unavailable/fail
+            def fake_ffmpeg_run(cmd, **kwargs):
+                out_wav = Path(cmd[-1])
+                mono_pcm = array.array("h", (int(12000 * math.sin(2.0 * math.pi * 100.0 * (i / 11025))) for i in range(11025 * 3)))
+                with wave.open(str(out_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(11025)
+                    wf.writeframes(mono_pcm.tobytes())
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.multiple(audio_analyzer, HAS_LIBROSA=False, HAS_SOUNDFILE=False, HAS_PYAV=False):
+                with mock.patch.object(audio_analyzer, "_decode_wav_stdlib", return_value=None):
+                    with mock.patch.object(audio_analyzer, "_find_ffmpeg", return_value="/opt/homebrew/bin/ffmpeg"):
+                        with mock.patch.object(audio_analyzer.subprocess, "run", side_effect=fake_ffmpeg_run) as m_ff:
+                            res_ff = audio_analyzer.analyze_music_track(wav_f32)
+                            self.assertAlmostEqual(res_ff["duration_sec"], 3.0, delta=0.1)
+                            ff_cmd = m_ff.call_args.args[0]
+                            self.assertIn("pcm_s16le", ff_cmd)
+                            self.assertIn("-ac", ff_cmd)
+                            self.assertIn("1", ff_cmd)
+
+            # D. Optional soundfile path
+            fake_sf = mock.MagicMock()
+            fake_sf.read.return_value = ([[0.25, -0.25] for _ in range(11025 * 2)], 11025)
+            with mock.patch.multiple(audio_analyzer, HAS_LIBROSA=False, HAS_SOUNDFILE=True, sf=fake_sf):
+                res_sf = audio_analyzer.analyze_music_track(wav_f32)
+                self.assertAlmostEqual(res_sf["duration_sec"], 2.0, delta=0.1)
+                fake_sf.read.assert_called_once()
+
+        # E. Verify Mac installer & Desktop launcher enforce .venv/bin/python + Desktop Open_Video_Vault.command
+        inst_txt = (PROJECT_ROOT / "install_to_mac_vault.sh").read_text(encoding="utf-8")
+        cmd_txt = (PROJECT_ROOT / "Open_Video-Vault.command").read_text(encoding="utf-8")
+        self.assertIn('VENV_DIR="$CATALOG_DIR/.venv"', inst_txt)
+        self.assertIn('VENV_PY="$VENV_DIR/bin/python"', inst_txt)
+        self.assertIn("Open_Video_Vault.command", inst_txt)
+        self.assertIn("soundfile", inst_txt)
+        self.assertIn("librosa", inst_txt)
+        self.assertIn('VENV_DIR="$CATALOG_DIR/.venv"', cmd_txt)
+        self.assertIn('VENV_PY="$VENV_DIR/bin/python"', cmd_txt)
+        self.assertIn("soundfile", cmd_txt)
+        self.assertIn("librosa", cmd_txt)
+        self.assertIn('"$VENV_PY" -m streamlit run', cmd_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,10 +1,15 @@
-"""Dual-backend music analyzer: uses librosa when installed (macOS), falls back to PyAV/wave + pure-Python DSP."""
+"""Multi-backend music analyzer: librosa/soundfile primary, pure-Python 8..64-bit WAV + PyAV + ffmpeg fallback."""
 from __future__ import annotations
 
 import array
 import hashlib
 import math
+import shutil
 import statistics
+import struct
+import subprocess
+import sys
+import tempfile
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +23,13 @@ except ImportError:
     np = None  # type: ignore[assignment]
     librosa = None  # type: ignore[assignment]
     HAS_LIBROSA = False
+
+try:
+    import soundfile as sf
+    HAS_SOUNDFILE = True
+except ImportError:
+    sf = None  # type: ignore[assignment]
+    HAS_SOUNDFILE = False
 
 try:
     import av
@@ -278,54 +290,272 @@ def _analyze_with_librosa(audio_path: Path) -> dict[str, Any]:
     }
 
 
-def _decode_pcm_mono(audio_path: Path, target_sr: int = 11025) -> tuple[list[float], int]:
-    """Decode any audio file to normalized [-1, 1] mono samples without numpy."""
-    ext = audio_path.suffix.lower()
-    if ext == ".wav":
-        with wave.open(str(audio_path), "rb") as wf:
-            n_ch = wf.getnchannels()
-            sw = wf.getsampwidth()
-            sr = wf.getframerate()
-            n_frames = wf.getnframes()
-            raw = wf.readframes(n_frames)
-            if sw == 2:
+def _find_ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if Path(cand).exists():
+            return cand
+    return ""
+
+
+def _downsample_mono(mono: list[float], sr: int, target_sr: int) -> tuple[list[float], int]:
+    decim = max(1, int(sr) // max(1, int(target_sr)))
+    if decim > 1:
+        return mono[::decim], max(1, int(sr) // decim)
+    return mono, int(sr)
+
+
+def _decode_wav_stdlib(audio_path: Path, target_sr: int = 11025) -> tuple[list[float], int] | None:
+    """Decode uncompressed RIFF/WAVE (8/16/24/32-bit PCM & 32/64-bit IEEE float, incl. EXTENSIBLE) in pure Python."""
+    try:
+        with audio_path.open("rb") as fp:
+            hdr = fp.read(12)
+            if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+                return None
+
+            w_format: int | None = None
+            n_ch = 0
+            sr = 0
+            block_align = 0
+            bits_per_sample = 0
+            data_offset = -1
+            data_size = 0
+
+            while True:
+                ck_hdr = fp.read(8)
+                if len(ck_hdr) < 8:
+                    break
+                ck_id = ck_hdr[:4]
+                ck_size = struct.unpack("<I", ck_hdr[4:8])[0]
+                if ck_id == b"fmt ":
+                    fmt_raw = fp.read(ck_size)
+                    if len(fmt_raw) >= 16:
+                        w_format, n_ch, sr, _byte_rate, block_align, bits_per_sample = struct.unpack(
+                            "<HHIIHH", fmt_raw[:16]
+                        )
+                        if w_format == 0xFFFE and len(fmt_raw) >= 40:
+                            w_format = struct.unpack("<H", fmt_raw[24:26])[0]
+                    if ck_size & 1:
+                        fp.seek(1, 1)
+                elif ck_id == b"data":
+                    data_offset = fp.tell()
+                    data_size = ck_size
+                    if w_format is not None:
+                        break
+                    fp.seek(ck_size + (ck_size & 1), 1)
+                else:
+                    fp.seek(ck_size + (ck_size & 1), 1)
+
+            if w_format not in (1, 3) or n_ch <= 0 or sr <= 0 or data_offset < 0 or data_size <= 0:
+                return None
+            if (w_format, bits_per_sample) not in ((1, 8), (1, 16), (1, 24), (1, 32), (3, 32), (3, 64)):
+                return None
+
+            bytes_per_sample = bits_per_sample // 8
+            frame_bytes = max(block_align, n_ch * bytes_per_sample)
+            if frame_bytes <= 0:
+                return None
+
+            fp.seek(data_offset)
+            raw = fp.read(data_size)
+    except Exception:
+        return None
+
+    n_frames = len(raw) // frame_bytes
+    if n_frames <= 0:
+        return None
+
+    decim = max(1, sr // max(1, int(target_sr)))
+    out_sr = max(1, sr // decim)
+    mono: list[float] = []
+
+    if w_format == 1 and bits_per_sample == 16:
+        arr = array.array("h")
+        usable = (n_frames * n_ch) * 2
+        if frame_bytes == n_ch * 2 and sys.byteorder == "little":
+            arr.frombytes(raw[:usable])
+            if n_ch == 1:
+                mono = [v / 32768.0 for v in arr[::decim]]
+            else:
+                step = n_ch * decim
+                inv_scale = 1.0 / (n_ch * 32768.0)
+                mono = [sum(arr[i + c] for c in range(n_ch)) * inv_scale for i in range(0, len(arr) - n_ch + 1, step)]
+        else:
+            unpack_16 = struct.Struct(f"<{n_ch}h").unpack_from
+            inv_scale = 1.0 / (n_ch * 32768.0)
+            mono = [sum(unpack_16(raw, idx * frame_bytes)) * inv_scale for idx in range(0, n_frames, decim)]
+    elif w_format == 3 and bits_per_sample == 32:
+        if frame_bytes == n_ch * 4 and sys.byteorder == "little":
+            arr_f = array.array("f")
+            arr_f.frombytes(raw[: (n_frames * n_ch) * 4])
+            if n_ch == 1:
+                mono = [float(v) if math.isfinite(v) else 0.0 for v in arr_f[::decim]]
+            else:
+                step = n_ch * decim
+                inv_ch = 1.0 / n_ch
+                for i in range(0, len(arr_f) - n_ch + 1, step):
+                    acc = 0.0
+                    for c in range(n_ch):
+                        val = float(arr_f[i + c])
+                        if math.isfinite(val):
+                            acc += val
+                    mono.append(acc * inv_ch)
+        else:
+            unpack_f32 = struct.Struct(f"<{n_ch}f").unpack_from
+            inv_ch = 1.0 / n_ch
+            for idx in range(0, n_frames, decim):
+                vals = unpack_f32(raw, idx * frame_bytes)
+                mono.append(sum(val if math.isfinite(val) else 0.0 for val in vals) * inv_ch)
+    elif w_format == 1 and bits_per_sample == 24:
+        inv_24 = 1.0 / (n_ch * 8388608.0)
+        for idx in range(0, n_frames, decim):
+            base = idx * frame_bytes
+            acc = 0
+            for c in range(n_ch):
+                o = base + c * 3
+                val = raw[o] | (raw[o + 1] << 8) | (raw[o + 2] << 16)
+                if val & 0x800000:
+                    val -= 0x1000000
+                acc += val
+            mono.append(acc * inv_24)
+    elif w_format == 1 and bits_per_sample == 32:
+        unpack_i32 = struct.Struct(f"<{n_ch}i").unpack_from
+        inv_32 = 1.0 / (n_ch * 2147483648.0)
+        mono = [sum(unpack_i32(raw, idx * frame_bytes)) * inv_32 for idx in range(0, n_frames, decim)]
+    elif w_format == 1 and bits_per_sample == 8:
+        inv_8 = 1.0 / (n_ch * 128.0)
+        for idx in range(0, n_frames, decim):
+            base = idx * frame_bytes
+            mono.append(sum(raw[base + c] - 128 for c in range(n_ch)) * inv_8)
+    elif w_format == 3 and bits_per_sample == 64:
+        unpack_f64 = struct.Struct(f"<{n_ch}d").unpack_from
+        inv_ch = 1.0 / n_ch
+        for idx in range(0, n_frames, decim):
+            vals = unpack_f64(raw, idx * frame_bytes)
+            mono.append(sum(val if math.isfinite(val) else 0.0 for val in vals) * inv_ch)
+
+    return (mono, out_sr) if mono else None
+
+
+def _decode_with_soundfile(audio_path: Path, target_sr: int = 11025) -> tuple[list[float], int] | None:
+    if not HAS_SOUNDFILE or sf is None:
+        return None
+    try:
+        data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+        if data is None or len(data) == 0 or int(sr) <= 0:
+            return None
+        decim = max(1, int(sr) // max(1, int(target_sr)))
+        out_sr = max(1, int(sr) // decim)
+        sub = data[::decim]
+        if np is not None and hasattr(sub, "mean"):
+            mono = [float(x) if math.isfinite(float(x)) else 0.0 for x in sub.mean(axis=1).tolist()]
+        else:
+            mono = [
+                sum(float(v) if math.isfinite(float(v)) else 0.0 for v in row) / max(1, len(row))
+                for row in sub
+            ]
+        return (mono, out_sr) if mono else None
+    except Exception:
+        return None
+
+
+def _decode_with_pyav(audio_path: Path, target_sr: int = 11025) -> tuple[list[float], int] | None:
+    if not HAS_PYAV or av is None:
+        return None
+    samples: list[float] = []
+    try:
+        with av.open(str(audio_path)) as container:
+            astream = next((s for s in container.streams if s.type == "audio"), None)
+            if astream is None:
+                return None
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=target_sr)
+
+            def _drain(out_frames: Any) -> None:
+                for out_f in (out_frames or ()):
+                    n_valid = int(getattr(out_f, "samples", 0) or 0)
+                    raw_buf = bytes(out_f.planes[0])
+                    buf = raw_buf[: n_valid * 2] if n_valid > 0 else raw_buf
+                    arr = array.array("h")
+                    arr.frombytes(buf)
+                    samples.extend(v / 32768.0 for v in arr)
+
+            for frame in container.decode(astream):
+                _drain(resampler.resample(frame))
+            _drain(resampler.resample(None))
+    except Exception:
+        return None
+    return (samples, target_sr) if samples else None
+
+
+def _decode_with_ffmpeg(audio_path: Path, target_sr: int = 11025) -> tuple[list[float], int] | None:
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="vault_audio_ff_") as td:
+            tmp_wav = Path(td) / "decoded_mono.wav"
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(audio_path),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(max(1, int(target_sr))),
+                    "-c:a",
+                    "pcm_s16le",
+                    str(tmp_wav),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            if proc.returncode != 0 or not tmp_wav.exists() or tmp_wav.stat().st_size == 0:
+                return None
+            with wave.open(str(tmp_wav), "rb") as wf:
+                sr = wf.getframerate()
+                raw = wf.readframes(wf.getnframes())
+                if wf.getsampwidth() != 2 or not raw:
+                    return None
                 arr = array.array("h")
                 arr.frombytes(raw)
-                if n_ch > 1:
-                    mono = [
-                        sum(arr[i + c] for c in range(n_ch)) / (n_ch * 32768.0)
-                        for i in range(0, len(arr) - n_ch + 1, n_ch)
-                    ]
-                else:
-                    mono = [v / 32768.0 for v in arr]
-                # Downsample by integer factor if sr is high
-                decim = max(1, sr // target_sr)
-                if decim > 1:
-                    mono = mono[::decim]
-                    sr = sr // decim
-                return mono, sr
+                mono = [v / 32768.0 for v in arr]
+                return (mono, sr) if mono else None
+    except Exception:
+        return None
 
-    if not HAS_PYAV:
-        raise RuntimeError(f"Kan audiobestand '{audio_path.name}' niet openen (installeer librosa of av).")
 
-    samples: list[float] = []
-    with av.open(str(audio_path)) as container:
-        astream = next((s for s in container.streams if s.type == "audio"), None)
-        if astream is None:
-            raise RuntimeError(f"Geen audiostroom gevonden in '{audio_path.name}'.")
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=target_sr)
-        for frame in container.decode(astream):
-            out_frames = resampler.resample(frame)
-            for out_f in out_frames:
-                buf = bytes(out_f.planes[0])
-                arr = array.array("h")
-                arr.frombytes(buf)
-                samples.extend(v / 32768.0 for v in arr)
-    return samples, target_sr
+def _decode_pcm_mono(audio_path: Path, target_sr: int = 11025) -> tuple[list[float], int]:
+    """Decode any audio file to normalized [-1, 1] mono samples (soundfile -> stdlib WAV -> PyAV -> ffmpeg)."""
+    decoded = _decode_with_soundfile(audio_path, target_sr=target_sr)
+    if decoded:
+        return decoded
+    if audio_path.suffix.lower() == ".wav":
+        decoded = _decode_wav_stdlib(audio_path, target_sr=target_sr)
+        if decoded:
+            return decoded
+    decoded = _decode_with_pyav(audio_path, target_sr=target_sr)
+    if decoded:
+        return decoded
+    decoded = _decode_with_ffmpeg(audio_path, target_sr=target_sr)
+    if decoded:
+        return decoded
+    raise RuntimeError(
+        f"Kan audiobestand '{audio_path.name}' niet openen via librosa, soundfile, WAV, av of ffmpeg. "
+        "Start de app via Open_Video-Vault.command (in .venv) of installeer ffmpeg."
+    )
 
 
 def _analyze_with_pure_python(audio_path: Path) -> dict[str, Any]:
-    """Zero-numpy DSP fallback using PyAV/wave + pure Python RMS/HP-transient/autocorrelation."""
+    """Zero-numpy DSP fallback using soundfile/WAV/PyAV/ffmpeg + pure Python RMS/HP-transient/autocorrelation."""
     samples, sr = _decode_pcm_mono(audio_path, target_sr=11025)
     if not samples:
         raise RuntimeError(f"Lege audiostroom in '{audio_path.name}'.")
@@ -543,7 +773,10 @@ def analyze_music_track(audio_path: Path, track_id: str | None = None) -> dict[s
         track_id = f"trk_{h}"
 
     if HAS_LIBROSA:
-        result = _analyze_with_librosa(p)
+        try:
+            result = _analyze_with_librosa(p)
+        except Exception:
+            result = _analyze_with_pure_python(p)
     else:
         result = _analyze_with_pure_python(p)
 

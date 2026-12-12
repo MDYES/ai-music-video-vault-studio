@@ -55,10 +55,14 @@ cp "$SRC_DIR/ui/"*.py "$CATALOG_DIR/ui/"
 cp "$SRC_DIR/.streamlit/config.toml" "$CATALOG_DIR/.streamlit/config.toml"
 cp "$SRC_DIR/components/drag_sorter/index.html" "$CATALOG_DIR/components/drag_sorter/index.html"
 
-# Installeer Open_Video-Vault.command zowel in de vault-hoofdmap als in _catalog (en update eventuele Desktop-kopie)
+# Installeer Open_Video-Vault.command in vault-hoofdmap, _catalog én ~/Desktop/Open_Video_Vault.command
 cp "$SRC_DIR/Open_Video-Vault.command" "$VAULT_DIR/Open_Video-Vault.command"
 cp "$SRC_DIR/Open_Video-Vault.command" "$CATALOG_DIR/Open_Video-Vault.command"
 chmod +x "$VAULT_DIR/Open_Video-Vault.command" "$CATALOG_DIR/Open_Video-Vault.command"
+if [ -d "$HOME/Desktop" ]; then
+    cp "$SRC_DIR/Open_Video-Vault.command" "$HOME/Desktop/Open_Video_Vault.command"
+    chmod +x "$HOME/Desktop/Open_Video_Vault.command"
+fi
 if [ -f "$HOME/Desktop/Open_Video-Vault.command" ]; then
     cp "$SRC_DIR/Open_Video-Vault.command" "$HOME/Desktop/Open_Video-Vault.command"
     chmod +x "$HOME/Desktop/Open_Video-Vault.command"
@@ -77,17 +81,20 @@ done
 # Maak Python virtualenv & installeer dependencies via expliciet VENV_PY
 if [ "$SKIP_PIP" -eq 0 ]; then
     export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-    VENV_PY="$CATALOG_DIR/.venv/bin/python3"
+    VENV_DIR="$CATALOG_DIR/.venv"
+    if [ ! -x "$VENV_DIR/bin/python" ] && [ ! -x "$VENV_DIR/bin/python3" ]; then
+        echo "🐍 Python virtualenv aanmaken in $VENV_DIR..."
+        python3 -m venv "$VENV_DIR"
+    fi
+    VENV_PY="$VENV_DIR/bin/python"
     if [ ! -x "$VENV_PY" ]; then
-        echo "🐍 Python virtualenv aanmaken in $CATALOG_DIR/.venv..."
-        python3 -m venv "$CATALOG_DIR/.venv"
+        VENV_PY="$VENV_DIR/bin/python3"
     fi
 
     # shellcheck disable=SC1091
-    source "$CATALOG_DIR/.venv/bin/activate"
-    if [ "$REINSTALL_PIP" -eq 1 ] || ! "$VENV_PY" -c "import streamlit, plotly, librosa, cv2, av, playwright" >/dev/null 2>&1; then
-        echo "📦 Packages installeren/bijwerken (incl. Playwright)..."
-        "$VENV_PY" -m pip install --upgrade pip
+    source "$VENV_DIR/bin/activate"
+    if [ "$REINSTALL_PIP" -eq 1 ] || ! "$VENV_PY" -c "import streamlit, plotly, librosa, soundfile, scipy, numpy, PIL, cv2, av, playwright" >/dev/null 2>&1; then
+        echo "📦 Packages installeren in $VENV_DIR met exacte versies uit requirements.txt..."
         "$VENV_PY" -m pip install -r "$CATALOG_DIR/requirements.txt"
         "$VENV_PY" -m playwright install chromium || true
     else

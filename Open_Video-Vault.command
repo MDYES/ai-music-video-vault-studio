@@ -35,25 +35,27 @@ echo "🌀 AI Video Vault — Alchemist Montage Studio starten..."
 echo "   Vault:   $VAULT_DIR"
 echo "   Catalog: $CATALOG_DIR"
 
-# Ensure isolated .venv exists and always run via VENV_PY (never system Python)
+# Ensure isolated .venv exists and always run via .venv/bin/python (never system Python)
 VENV_DIR="$CATALOG_DIR/.venv"
-if [ ! -x "$VENV_DIR/bin/python3" ] && [ -x "$VAULT_DIR/.venv/bin/python3" ]; then
-    VENV_DIR="$VAULT_DIR/.venv"
+if [ ! -x "$VENV_DIR/bin/python" ] && [ ! -x "$VENV_DIR/bin/python3" ]; then
+    if [ -x "$VAULT_DIR/.venv/bin/python" ] || [ -x "$VAULT_DIR/.venv/bin/python3" ]; then
+        VENV_DIR="$VAULT_DIR/.venv"
+    else
+        echo "🐍 Python virtualenv aanmaken in $VENV_DIR..."
+        python3 -m venv "$VENV_DIR"
+    fi
 fi
-VENV_PY="$VENV_DIR/bin/python3"
-
+VENV_PY="$VENV_DIR/bin/python"
 if [ ! -x "$VENV_PY" ]; then
-    echo "🐍 Python virtualenv aanmaken in $VENV_DIR..."
-    python3 -m venv "$VENV_DIR"
+    VENV_PY="$VENV_DIR/bin/python3"
 fi
 
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
 
-# Verify ALL core runtime modules inside .venv (not just streamlit)
-if ! "$VENV_PY" -c "import streamlit, plotly, PIL, numpy, cv2, av, playwright" >/dev/null 2>&1; then
-    echo "📦 Benodigde packages installeren/aanvullen in $VENV_DIR..."
-    "$VENV_PY" -m pip install --upgrade pip
+# Verify ALL core runtime modules inside .venv (incl. librosa & soundfile)
+if ! "$VENV_PY" -c "import streamlit, plotly, librosa, soundfile, scipy, numpy, PIL, cv2, av, playwright" >/dev/null 2>&1; then
+    echo "📦 Benodigde packages installeren uit requirements.txt in $VENV_DIR..."
     "$VENV_PY" -m pip install -r "$CATALOG_DIR/requirements.txt"
     "$VENV_PY" -m playwright install chromium >/dev/null 2>&1 || true
 fi
