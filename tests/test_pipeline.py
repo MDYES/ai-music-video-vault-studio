@@ -390,6 +390,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         self.assertTrue((PROJECT_ROOT / "ui" / "sidebar.py").exists())
         self.assertTrue((PROJECT_ROOT / "ui" / "tab_storyboard.py").exists())
         self.assertTrue((PROJECT_ROOT / "ui" / "tab_scene_studio.py").exists())
+        self.assertTrue((PROJECT_ROOT / "ui" / "tab_director.py").exists())
         for f in py_files:
             py_compile.compile(str(f), doraise=True)
             ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
@@ -548,6 +549,9 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             self.assertEqual(studio_ui._render_tab_scene_studio.__module__, "ui.tab_scene_studio")
             self.assertEqual(studio_ui._build_board_payload.__module__, "ui.tab_scene_studio")
             self.assertEqual(studio_ui._render_preview_queue_html.__module__, "ui.tab_scene_studio")
+            self.assertEqual(studio_ui._render_tab_director.__module__, "ui.tab_director")
+            self.assertEqual(studio_ui._plot_nle_timeline.__module__, "ui.tab_director")
+            self.assertEqual(studio_ui._ensure_pool_analyzed.__module__, "ui.tab_director")
 
             fig_m = studio_ui._plot_music_dynamics(beat_trk)
             fig_n = studio_ui._plot_nle_timeline(tl, beat_trk)
