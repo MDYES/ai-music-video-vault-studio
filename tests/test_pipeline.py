@@ -387,6 +387,7 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
         self.assertTrue((PROJECT_ROOT / "ui" / "tab_export.py").exists())
         self.assertTrue((PROJECT_ROOT / "ui" / "tab_music.py").exists())
         self.assertTrue((PROJECT_ROOT / "ui" / "state.py").exists())
+        self.assertTrue((PROJECT_ROOT / "ui" / "sidebar.py").exists())
         for f in py_files:
             py_compile.compile(str(f), doraise=True)
             ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
@@ -536,6 +537,10 @@ class TestAlchemistStudioPipeline(unittest.TestCase):
             for page_key in ("vault", "scene_studio", "music", "director", "export"):
                 mock_st.session_state["active_page"] = page_key
                 studio_ui.main()
+
+            self.assertEqual(studio_ui._render_sidebar.__module__, "ui.sidebar")
+            self.assertEqual(studio_ui._render_cloud_sync_panel.__module__, "ui.sidebar")
+            self.assertEqual(studio_ui._render_scanner_controls.__module__, "ui.sidebar")
 
             fig_m = studio_ui._plot_music_dynamics(beat_trk)
             fig_n = studio_ui._plot_nle_timeline(tl, beat_trk)
