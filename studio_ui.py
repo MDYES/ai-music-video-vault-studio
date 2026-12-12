@@ -1,12 +1,9 @@
 """AI Video Vault — Alchemist Montage Studio (Storyboard + Dynamic Music Edit + DaVinci Resolve 4K)."""
 from __future__ import annotations
 
-import copy
 import hashlib
 from html import escape
-import json
 from pathlib import Path
-import re
 from typing import Any
 
 try:
@@ -34,6 +31,18 @@ from drag_sorter import (
 )
 from exporters import EXPORT_FORMATS
 import cloud_sync
+from ui.state import (
+    PREVIEW_RESOLUTIONS,
+    STUDIO_PAGES,
+    VALID_PAGE_KEYS,
+    cleanup_old_previews as _cleanup_old_previews,
+    collect_persistable_settings as _collect_persistable_settings,
+    has_unsaved_settings as _has_unsaved_settings,
+    hex_badge as _hex_badge,
+    init_session_state as _init_session_state,
+    persist_now as _persist_now,
+    safe_slug as _safe_slug,
+)
 from ui.tab_export import render_tab_export as _render_tab_export
 from ui.tab_music import (
     discover_music_files as _discover_music_files,
@@ -82,159 +91,6 @@ st.set_page_config(
 )
 inject_theme(st)
 config.ensure_dirs()
-
-STUDIO_PAGES: list[tuple[str, str]] = [
-    ("vault", "🎞️ Media Vault"),
-    ("scene_studio", "🎭 Scène-Studio"),
-    ("music", "🎵 Muziek"),
-    ("director", "🌀 Regisseur"),
-    ("export", "🎬 Export"),
-]
-VALID_PAGE_KEYS = {k for k, _ in STUDIO_PAGES}
-
-PREVIEW_RESOLUTIONS: dict[str, tuple[str, tuple[int, int]]] = {
-    "640x360": ("640×360 — Snel", (640, 360)),
-    "960x540": ("960×540 — Scherp", (960, 540)),
-    "1280x720": ("1280×720 — HD", (1280, 720)),
-}
-
-
-def _safe_slug(name: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or "montage").strip())
-    return cleaned.strip("_") or "montage"
-
-
-def _hex_badge(hex_col: str) -> str:
-    col = hex_col if (hex_col and hex_col.startswith("#") and len(hex_col) == 7) else "#5b21b6"
-    return f"<span class='color-dot' style='background:{col};' title='{col}'></span>"
-
-
-def _collect_persistable_settings() -> dict[str, Any]:
-    return {
-        "active_page": st.session_state.get("active_page", "vault"),
-        "active_preset": st.session_state.get("active_preset", "alchemist_auto"),
-        "settings_dict": copy.deepcopy(st.session_state.get("settings_dict") or settings_from_preset("alchemist_auto").to_dict()),
-        "active_track_id": st.session_state.get("active_track_id"),
-        "project_name": st.session_state.get("project_name", "AI_Music_Video_01"),
-        "export_format_key": st.session_state.get("export_format_key", "yt_4k_24"),
-        "cols_per_row": int(st.session_state.get("cols_per_row", 3)),
-        "sort_option": st.session_state.get("sort_option", db.SORT_OPTIONS[0]),
-        "active_scene_name": st.session_state.get("active_scene_name", ""),
-        "preview_stills_pct": int(st.session_state.get("preview_stills_pct", 0)),
-        "preview_max_stills": int(st.session_state.get("preview_max_stills", 0)),
-        "preview_clip_sec": float(st.session_state.get("preview_clip_sec", 1.8)),
-        "preview_still_sec": float(st.session_state.get("preview_still_sec", 1.8)),
-        "preview_still_motion": st.session_state.get("preview_still_motion", "auto"),
-        "preview_res_key": st.session_state.get("preview_res_key", "640x360"),
-        "board_tile_size": st.session_state.get("board_tile_size", "large"),
-        "auto_sync_on_startup": bool(st.session_state.get("auto_sync_on_startup", False)),
-        "tile_size_v2_default": True,
-    }
-
-
-def _persist_now(conn) -> str:
-    payload = _collect_persistable_settings()
-    stamp = db.save_studio_settings(conn, payload)
-    st.session_state["persisted_settings_snapshot"] = copy.deepcopy(payload)
-    st.session_state["last_saved_at"] = stamp
-    return stamp
-
-
-def _has_unsaved_settings() -> bool:
-    cur = _collect_persistable_settings()
-    snap = st.session_state.get("persisted_settings_snapshot")
-    if snap is None:
-        return False
-    return json.dumps(cur, sort_keys=True) != json.dumps(snap, sort_keys=True)
-
-
-def _init_session_state(conn=None) -> None:
-    defaults: dict[str, Any] = {
-        "active_page": "vault",
-        "active_track_id": None,
-        "active_preset": "alchemist_auto",
-        "settings_dict": settings_from_preset("alchemist_auto").to_dict(),
-        "takes": {},
-        "active_take_key": "A",
-        "locked_slots": {},
-        "preview_video_path": None,
-        "storyboard_preview_path": None,
-        "scene_preview_path": None,
-        "scene_preview_sig": "",
-        "master_mp4_path": None,
-        "last_fcpxml_path": None,
-        "last_hyperframes_dir": None,
-        "last_hyperframes_url": "",
-        "project_name": "AI_Music_Video_01",
-        "export_format_key": "yt_4k_24",
-        "cols_per_row": 3,
-        "sort_option": db.SORT_OPTIONS[0],
-        "active_scene_name": "",
-        "active_clip_id": "",
-        "show_mini_preview": True,
-        "preview_stills_pct": 0,
-        "preview_max_stills": 0,
-        "preview_clip_sec": 1.8,
-        "preview_still_sec": 1.8,
-        "preview_still_motion": "auto",
-        "preview_res_key": "640x360",
-        "board_tile_size": "large",
-        "auto_sync_on_startup": False,
-        "_auto_sync_done": False,
-        "_scan_feedback": None,
-        "_cloud_sync_feedback": None,
-        "tile_size_v2_default": True,
-        "_last_drag_event_id": "",
-        "_last_preview_console_event_id": "",
-        "last_saved_at": "",
-        "_hydrated": False,
-    }
-    for k, v in defaults.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
-
-    if conn is not None and not st.session_state.get("_hydrated"):
-        saved = db.load_studio_settings(conn)
-        if saved:
-            for k in (
-                "active_page",
-                "active_track_id",
-                "active_preset",
-                "project_name",
-                "export_format_key",
-                "cols_per_row",
-                "sort_option",
-                "active_scene_name",
-                "preview_stills_pct",
-                "preview_max_stills",
-                "preview_clip_sec",
-                "preview_still_sec",
-                "preview_still_motion",
-                "preview_res_key",
-                "board_tile_size",
-                "auto_sync_on_startup",
-                "last_saved_at",
-            ):
-                if k in saved and saved[k] is not None:
-                    st.session_state[k] = saved[k]
-            if st.session_state.get("active_page") not in VALID_PAGE_KEYS:
-                st.session_state["active_page"] = "vault"
-            if not saved.get("tile_size_v2_default"):
-                # One-time upgrade: older settings files get the new default "Groot" tiles.
-                st.session_state["board_tile_size"] = "large"
-            if st.session_state.get("board_tile_size") not in ("compact", "normal", "large"):
-                st.session_state["board_tile_size"] = "large"
-            if st.session_state.get("preview_res_key") not in PREVIEW_RESOLUTIONS:
-                st.session_state["preview_res_key"] = "640x360"
-            if st.session_state.get("preview_still_motion") != "auto" and st.session_state.get("preview_still_motion") not in STILL_MOTION_PROFILES:
-                st.session_state["preview_still_motion"] = "auto"
-            if isinstance(saved.get("settings_dict"), dict):
-                merged = settings_from_preset(st.session_state.get("active_preset", "alchemist_auto")).to_dict()
-                merged.update(saved["settings_dict"])
-                st.session_state["settings_dict"] = merged
-        st.session_state["persisted_settings_snapshot"] = _collect_persistable_settings()
-        st.session_state["_hydrated"] = True
-
 
 def _plot_nle_timeline(timeline: dict[str, Any], track: dict[str, Any]) -> Any:
     if go is None:
@@ -1243,16 +1099,6 @@ def _build_board_payload(
             }
         )
     return scenes_payload, buckets
-
-
-def _cleanup_old_previews(prefix: str, keep_filename: str) -> None:
-    """Remove stale preview MP4 caches when order or mute state changes."""
-    for p in config.CACHE_DIR.glob(f"{prefix}*.mp4"):
-        if p.name != keep_filename:
-            try:
-                p.unlink()
-            except OSError:
-                pass
 
 
 def _render_preview_queue_html(
