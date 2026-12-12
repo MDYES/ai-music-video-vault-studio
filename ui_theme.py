@@ -48,6 +48,13 @@ html, body, .stApp {
     display: none !important;
 }
 
+/* Prevent jarring black/dark fade during brief Streamlit fragment/widget updates */
+[data-stale="true"],
+[data-testid="stVerticalBlock"] [data-stale="true"] {
+    opacity: 0.90 !important;
+    transition: opacity 0.12s ease !important;
+}
+
 header[data-testid="stHeader"] {
     background: rgba(9, 9, 11, 0.86) !important;
     backdrop-filter: blur(8px) !important;

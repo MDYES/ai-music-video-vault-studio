@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import math
+import wave
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import plotly.graph_objects as go
@@ -30,6 +32,7 @@ from edit_engine import (
     select_director_pools,
     settings_from_preset,
     swap_slot_with_v2,
+    validate_timeline_scene_membership,
 )
 from preview_renderer import render_timeline_preview
 from still_motion import STILL_MOTION_PROFILES
@@ -44,6 +47,259 @@ from ui_theme import (
     style_psychedelic_figure,
 )
 from video_analyzer import analyze_media_asset
+
+SHOTLIST_PAGE_SIZE = 25
+
+
+def _st_fragment(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Use @st.fragment when available (Streamlit >=1.37), falling back cleanly on older versions/mocks."""
+    frag = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
+    return frag(fn) if callable(frag) else fn
+
+
+def _st_cache_data(**cache_kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Use @st.cache_data when available, falling back to an identity decorator in mock/older runtimes."""
+    cache_dec = getattr(st, "cache_data", None)
+    if callable(cache_dec):
+        return cache_dec(**cache_kwargs)
+    return lambda fn: fn
+
+
+def _rerun_app() -> None:
+    """Trigger a full-app rerun from inside a fragment (with fallback for older Streamlit/mocks)."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
+
+
+def paginate_slots(
+    slots: list[dict[str, Any]],
+    page_idx: int = 0,
+    page_size: int = SHOTLIST_PAGE_SIZE,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Return (page_slots, clamped_page_idx, total_pages, start_offset) for paginated Shot-List display."""
+    ps = max(1, int(page_size))
+    total = len(slots)
+    total_pages = max(1, int(math.ceil(total / float(ps))))
+    clamped = max(0, min(total_pages - 1, int(page_idx)))
+    start = clamped * ps
+    return slots[start : start + ps], clamped, total_pages, start
+
+
+def sync_director_scene_state(
+    session_state: Any,
+    pool_choice: str,
+    scope_mode: str,
+    target_scene_name: str,
+) -> bool:
+    """Track ``director_last_scene`` in session_state and immediately wipe stale takes/preview on scene switch.
+
+    Also ensures ``@st.fragment`` always sees the freshest active scene/pool choice in session_state.
+    Returns ``True`` when the active scene/source changed and stale state was cleared.
+    """
+    prev_scene = session_state.get("director_last_scene")
+    session_state["director_last_scene"] = pool_choice
+    session_state["director_active_pool_choice"] = pool_choice
+    session_state["director_active_scope_mode"] = scope_mode
+    session_state["director_active_scene_name"] = target_scene_name
+
+    # Also catch stale takes loaded from another scene even on first init
+    takes_existing = session_state.get("takes") or {}
+    stale_take_scene = False
+    if takes_existing and isinstance(takes_existing, dict):
+        for tl_item in takes_existing.values():
+            if isinstance(tl_item, dict):
+                tl_choice = tl_item.get("pool_choice")
+                if tl_choice and tl_choice != pool_choice:
+                    stale_take_scene = True
+                    break
+
+    changed = (prev_scene is not None and prev_scene != pool_choice) or stale_take_scene
+    if changed:
+        session_state["takes"] = {}
+        session_state["active_take_key"] = "A"
+        session_state["locked_slots"] = {}
+        session_state["preview_video_path"] = None
+        session_state["preview_video_sig"] = ""
+        session_state["_dir_current_preview_sig"] = ""
+        session_state["dir_cached_pool"] = None
+        session_state["dir_shotlist_page"] = 0
+        session_state["_dir_chart_ver"] = int(session_state.get("_dir_chart_ver") or 0) + 1
+    return changed
+
+
+def build_preview_video_filename(
+    track_id: str,
+    scene_label_or_scope: str,
+    timeline_hash: str,
+    take_key: str = "A",
+) -> str:
+    """Return a unique cache filename containing scene slug + timeline hash so browsers never serve stale MP4s."""
+    t_slug = safe_slug(str(track_id or "track"))
+    s_slug = safe_slug(str(scene_label_or_scope or "vault").lower())
+    k_slug = safe_slug(str(take_key or "A"))
+    h_slug = safe_slug(str(timeline_hash or "empty"))
+    return f"preview_{t_slug}_{s_slug}_{k_slug}_{h_slug}.mp4"
+
+
+def resolve_director_scope(
+    assets_src: list[dict[str, Any]],
+    scene_list: list[dict[str, Any]],
+    choice: str,
+    filtered_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Resolve the active asset slice, scope_mode ('scene'|'filtered'|'vault'), and target scene name."""
+    if choice.startswith("Vault-selectie") and filtered_ids is not None:
+        scoped = [a for a in assets_src if a["file_id"] in filtered_ids]
+        return scoped, "filtered", ""
+    if choice.startswith("Scène: "):
+        tgt = choice.split("Scène: ", 1)[1].strip()
+        return db.order_assets_by_scene_sorter(assets_src, scene_list, scope_scene=tgt), "scene", tgt
+    return db.order_assets_by_scene_sorter(assets_src, scene_list, include_unassigned=True), "vault", ""
+
+
+def build_fresh_director_timeline(
+    conn,
+    pool_choice: str,
+    track: dict[str, Any],
+    settings: EditSettings,
+    *,
+    exclude_muted: bool,
+    allow_cross_scene_stills: bool,
+    audio_start_sec: float,
+    audio_end_sec: float,
+    filtered_ids: set[str] | None = None,
+    locked_slots: dict[int, str] | None = None,
+    analyze_missing: bool = True,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], str, str]:
+    """Always query fresh assets/scenes from SQLite for ``pool_choice``, build a fresh timeline, and validate scene membership."""
+    fresh_all = db.fetch_assets(conn)
+    fresh_scenes = db.list_scenes(conn)
+    fresh_scoped, fresh_mode, fresh_scene_name = resolve_director_scope(
+        fresh_all, fresh_scenes, pool_choice, filtered_ids=filtered_ids
+    )
+    fresh_pools = select_director_pools(
+        scoped_assets=fresh_scoped,
+        all_assets=fresh_all,
+        scope_mode=fresh_mode,
+        exclude_muted=exclude_muted,
+        allow_cross_scene_stills=allow_cross_scene_stills,
+        target_scene_name=fresh_scene_name,
+    )
+    if analyze_missing and fresh_pools["active_pool"]:
+        missing = [a for a in fresh_pools["active_pool"] if not a.get("analyzed_at")]
+        if missing:
+            ensure_pool_analyzed(conn, fresh_pools["active_pool"])
+            fresh_all = db.fetch_assets(conn)
+            fresh_scoped, fresh_mode, fresh_scene_name = resolve_director_scope(
+                fresh_all, fresh_scenes, pool_choice, filtered_ids=filtered_ids
+            )
+            fresh_pools = select_director_pools(
+                scoped_assets=fresh_scoped,
+                all_assets=fresh_all,
+                scope_mode=fresh_mode,
+                exclude_muted=exclude_muted,
+                allow_cross_scene_stills=allow_cross_scene_stills,
+                target_scene_name=fresh_scene_name,
+            )
+
+    if not fresh_pools["active_pool"]:
+        raise ValueError(
+            f"Geen actieve clips of stills gevonden voor '{pool_choice}'. "
+            "Kies een andere scène of unmute clips in Scène-Studio."
+        )
+
+    tl = generate_timeline(
+        fresh_pools["active_pool"],
+        track,
+        settings,
+        locked_slots=locked_slots,
+        project_stills=fresh_pools["strobe_stills"],
+        exclude_muted=exclude_muted,
+        audio_start_sec=audio_start_sec,
+        audio_end_sec=audio_end_sec,
+    )
+    tl["scene_name"] = fresh_scene_name
+    tl["pool_choice"] = pool_choice
+    fresh_assets_by_id = {a["file_id"]: a for a in fresh_all}
+    if fresh_mode == "scene" and fresh_scene_name:
+        validate_timeline_scene_membership(
+            tl,
+            fresh_assets_by_id,
+            fresh_scene_name,
+            allow_cross_scene_stills=allow_cross_scene_stills,
+        )
+    return tl, fresh_assets_by_id, fresh_pools, fresh_mode, fresh_scene_name
+
+
+def _compute_timeline_chart_hash(timeline: dict[str, Any] | None) -> str:
+    """Fast deterministic hash of timeline slots & V3 flashes for @st.cache_data Plotly caching."""
+    if not timeline:
+        return "empty"
+    slots = timeline.get("slots") or []
+    flashes = timeline.get("v3_flashes") or []
+    parts = [
+        str(timeline.get("track_id") or ""),
+        str(len(slots)),
+        str(len(flashes)),
+    ]
+    for s in slots:
+        parts.append(
+            f"{s.get('slot_idx')}:{round(float(s.get('start_sec') or 0.0), 3)}:"
+            f"{round(float(s.get('end_sec') or 0.0), 3)}:{s.get('v1_file_id')}:"
+            f"{s.get('v2_file_id')}:{int(bool(s.get('locked')))}:{int(bool(s.get('is_strobe_burst')))}"
+        )
+    for vf in flashes:
+        parts.append(f"f:{round(float(vf.get('start_sec') or 0.0), 3)}:{vf.get('file_id')}")
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+@_st_cache_data(show_spinner=False, max_entries=12)
+def _load_cached_audio_payload(
+    track_id: str,
+    abs_path_str: str,
+    file_mtime: float,
+    audio_start: int,
+    audio_end: int | None,
+) -> tuple[bytes, str, bool]:
+    """Read and optionally trim PCM WAV audio bytes once per (track_id, mtime, [start, end]) in cache."""
+    p = Path(abs_path_str)
+    ext = p.suffix.lower().lstrip(".")
+    mime = {
+        "mp3": "audio/mpeg",
+        "wav": "audio/wav",
+        "ogg": "audio/ogg",
+        "m4a": "audio/mp4",
+        "flac": "audio/flac",
+    }.get(ext, "audio/mpeg")
+    if not p.exists():
+        return b"", mime, False
+
+    if ext == "wav" and (audio_start > 0 or audio_end is not None):
+        try:
+            with wave.open(str(p), "rb") as wf:
+                params = wf.getparams()
+                fr = max(1, int(wf.getframerate()))
+                total_frames = int(wf.getnframes())
+                start_f = max(0, min(total_frames, int(round(audio_start * fr))))
+                end_f = (
+                    max(start_f, min(total_frames, int(round(audio_end * fr))))
+                    if audio_end is not None
+                    else total_frames
+                )
+                if end_f > start_f:
+                    wf.setpos(start_f)
+                    pcm = wf.readframes(end_f - start_f)
+                    buf = io.BytesIO()
+                    with wave.open(buf, "wb") as out_wf:
+                        out_wf.setparams(params)
+                        out_wf.writeframes(pcm)
+                    return buf.getvalue(), "audio/wav", True
+        except Exception:
+            pass
+
+    return p.read_bytes(), mime, False
 
 
 def compute_director_preview_signature(
@@ -161,35 +417,63 @@ def _render_synced_audio_player(
     audio_start: int,
     audio_end: int | None,
     autoplay: bool = False,
+    track_id: str = "",
 ) -> None:
-    """Render st.audio with autoplay support and an HTML5 <audio controls autoplay> fallback for older Streamlit."""
+    """Render st.audio with @st.cache_data audio bytes, autoplay support, and HTML5 fallback for older Streamlit."""
+    mtime = audio_abs.stat().st_mtime if audio_abs.exists() else 0.0
+    audio_bytes, mime, is_trimmed = _load_cached_audio_payload(
+        track_id=str(track_id or audio_abs.name),
+        abs_path_str=str(audio_abs),
+        file_mtime=round(float(mtime), 3),
+        audio_start=int(audio_start),
+        audio_end=int(audio_end) if audio_end is not None else None,
+    )
+    eff_start = 0 if is_trimmed else int(audio_start)
+    eff_end = None if is_trimmed else audio_end
     try:
-        st.audio(str(audio_abs), start_time=audio_start, end_time=audio_end, autoplay=autoplay)
+        if audio_bytes:
+            st.audio(audio_bytes, format=mime, start_time=eff_start, end_time=eff_end, autoplay=autoplay)
+        else:
+            st.audio(str(audio_abs), start_time=audio_start, end_time=audio_end, autoplay=autoplay)
     except TypeError:
-        if autoplay and components is not None and audio_abs.exists():
-            ext = audio_abs.suffix.lower().lstrip(".")
-            mime = {
-                "mp3": "audio/mpeg",
-                "wav": "audio/wav",
-                "ogg": "audio/ogg",
-                "m4a": "audio/mp4",
-                "flac": "audio/flac",
-            }.get(ext, "audio/mpeg")
-            b64 = base64.b64encode(audio_abs.read_bytes()).decode("ascii")
-            end_js = f"const endT = {float(audio_end):.2f};" if audio_end is not None else "const endT = null;"
+        if autoplay and components is not None and audio_bytes:
+            b64 = base64.b64encode(audio_bytes).decode("ascii")
+            end_js = f"const endT = {float(eff_end):.2f};" if eff_end is not None else "const endT = null;"
             html = (
                 f"<audio id='dir_ap' controls autoplay style='width:100%;height:42px;'>"
                 f"<source src='data:{mime};base64,{b64}' type='{mime}'></audio>"
                 f"<script>(function(){{"
                 f"const a=document.getElementById('dir_ap'); if(!a) return;"
-                f"const startT={float(audio_start):.2f}; {end_js}"
+                f"const startT={float(eff_start):.2f}; {end_js}"
                 f"a.addEventListener('loadedmetadata', function(){{ a.currentTime = startT; a.play().catch(function(){{}}); }});"
                 f"a.addEventListener('timeupdate', function(){{ if(endT !== null && a.currentTime >= endT){{ a.pause(); }} }});"
                 f"}})();</script>"
             )
             components.html(html, height=52)
+        elif audio_bytes:
+            st.audio(audio_bytes, format=mime, start_time=eff_start, end_time=eff_end)
         else:
             st.audio(str(audio_abs), start_time=audio_start, end_time=audio_end)
+
+
+@_st_cache_data(show_spinner=False, max_entries=24)
+def _get_cached_nle_timeline(
+    track_id: str,
+    work_s: float,
+    work_e: float,
+    timeline_hash: str,
+    highlight_label: str,
+    _timeline: dict[str, Any] | None,
+    _track: dict[str, Any],
+) -> Any:
+    """Cache Plotly NLE timeline figure by (track_id, [work_s, work_e], timeline_hash, highlight_label)."""
+    _ = (track_id, timeline_hash)
+    return plot_nle_timeline(
+        _timeline,
+        _track,
+        highlight_range=(work_s, work_e),
+        highlight_label=highlight_label,
+    )
 
 
 def plot_nle_timeline(
@@ -464,43 +748,6 @@ def render_tab_director(
         lbl = sec_names[i + 1]
         scope_bounds[lbl] = (round(float(s["start"]), 2), round(float(s["end"]), 2))
 
-    # Apply any deferred range update (from chart box-select, Reset button, or manual Start/End edit) BEFORE widgets mount
-    pending_range = st.session_state.pop("_pending_dir_audio_range", None)
-    if pending_range is not None:
-        p_s, p_e, p_scope, p_auto = pending_range
-        p_s, p_e = resolve_audio_range(track, float(p_s), float(p_e))
-        st.session_state["dir_audio_track_id"] = track_id
-        st.session_state["dir_audio_start_sec"] = round(p_s, 2)
-        st.session_state["dir_audio_end_sec"] = round(p_e, 2)
-        st.session_state["dir_audio_start_input"] = round(p_s, 2)
-        st.session_state["dir_audio_end_input"] = round(p_e, 2)
-        st.session_state["dir_preview_scope"] = p_scope if p_scope in sec_names else custom_scope_label
-        st.session_state["_last_dir_preview_scope"] = st.session_state["dir_preview_scope"]
-        st.session_state["_dir_autoplay_audio"] = bool(p_auto)
-        st.session_state["_dir_chart_ver"] = int(st.session_state.get("_dir_chart_ver") or 0) + 1
-
-    if (
-        st.session_state.get("dir_audio_track_id") != track_id
-        or float(st.session_state.get("dir_audio_end_sec") or 0.0) <= 0.0
-        or float(st.session_state.get("dir_audio_end_sec") or 0.0) > track_dur + 0.05
-    ):
-        st.session_state["dir_audio_track_id"] = track_id
-        st.session_state["dir_audio_start_sec"] = 0.0
-        st.session_state["dir_audio_end_sec"] = round(track_dur, 2)
-        st.session_state["dir_audio_start_input"] = 0.0
-        st.session_state["dir_audio_end_input"] = round(track_dur, 2)
-        st.session_state["dir_preview_scope"] = sec_names[0]
-        st.session_state["_last_dir_preview_scope"] = sec_names[0]
-        st.session_state["_last_chart_sel_sig"] = ""
-        st.session_state["_dir_autoplay_audio"] = False
-        st.session_state["_dir_chart_ver"] = int(st.session_state.get("_dir_chart_ver") or 0) + 1
-
-    work_s, work_e = resolve_audio_range(
-        track,
-        float(st.session_state.get("dir_audio_start_sec") or 0.0),
-        float(st.session_state.get("dir_audio_end_sec") or track_dur),
-    )
-
     # --- BLOK 1: BRON & FILTER ---
     with st.container(border=True):
         st.markdown(
@@ -519,15 +766,10 @@ def render_tab_director(
         for sc in scene_list:
             pool_opts.append(f"Scène: {sc['name']}")
 
+        filtered_ids = {a["file_id"] for a in filtered}
+
         def _resolve_scoped(assets_src: list[dict[str, Any]], choice: str) -> tuple[list[dict[str, Any]], str, str]:
-            if choice.startswith("Vault-selectie"):
-                f_ids = {a["file_id"] for a in filtered}
-                scoped = [a for a in assets_src if a["file_id"] in f_ids] if assets_src is not all_assets else list(filtered)
-                return scoped, "filtered", ""
-            if choice.startswith("Scène: "):
-                tgt = choice.split("Scène: ", 1)[1].strip()
-                return db.order_assets_by_scene_sorter(assets_src, scene_list, scope_scene=tgt), "scene", tgt
-            return db.order_assets_by_scene_sorter(assets_src, scene_list, include_unassigned=True), "vault", ""
+            return resolve_director_scope(assets_src, scene_list, choice, filtered_ids=filtered_ids)
 
         bf1, bf2 = st.columns([2.2, 1.8])
         pool_choice = bf1.selectbox(
@@ -552,6 +794,7 @@ def render_tab_director(
         )
 
         scoped_raw, scope_mode, target_scene_name = _resolve_scoped(all_assets, pool_choice)
+        scene_switched = sync_director_scene_state(st.session_state, pool_choice, scope_mode, target_scene_name)
 
         allow_cross_scene_stills = False
         if scope_mode != "vault":
@@ -565,6 +808,8 @@ def render_tab_director(
                     "Vault wilt toelaten als Strobe-flashes (gemute stills blijven altijd geweerd als het mute-filter aanstaat)."
                 ),
             )
+        st.session_state["director_exclude_muted"] = bool(excl_muted)
+        st.session_state["director_allow_cross_scene_stills"] = bool(allow_cross_scene_stills)
 
         pools = select_director_pools(
             scoped_assets=scoped_raw,
@@ -572,12 +817,18 @@ def render_tab_director(
             scope_mode=scope_mode,
             exclude_muted=excl_muted,
             allow_cross_scene_stills=allow_cross_scene_stills,
+            target_scene_name=target_scene_name,
         )
         active_pool = pools["active_pool"]
         scene_own_stills = pools["scene_own_stills"]
         strobe_stills = pools["strobe_stills"]
         muted_skipped = pools["muted_skipped"]
         muted_stills_skipped = pools["muted_stills_skipped"]
+        if scene_switched:
+            st.info(
+                f"🔄 Scène gewisseld naar **{pool_choice}** — vorige tijdlijn, takes en preview zijn gewist "
+                "zodat er altijd vers uit de nieuwe scène wordt gemonteerd en gerenderd."
+            )
 
         n_v = sum(1 for a in active_pool if a.get("media_type") != "image")
         n_i = len(scene_own_stills)
@@ -607,353 +858,668 @@ def render_tab_director(
             st.warning("Geen clips beschikbaar in deze bron. Kies een andere bron of unmute clips in Scène-Studio.")
             return
 
-    # --- BLOK 2: STIJL, STROBE & STILLS ---
-    with st.container(border=True):
-        st.markdown(
-            render_category_header(
-                "music",
-                "🌀",
-                "2. Stijl, Strobe & Stills",
-                "Kies een montage-stijl, schakel Strobe-flashes aan of uit en stem tempo, stills-mix en filmregie af op het gouden audio-bereik.",
-            ),
-            unsafe_allow_html=True,
-        )
-        # Preset selector + Timeline Generation Buttons (recalculate fast — preview rendering happens via 1 button in Blok 3)
-        preset_keys = list(PRESETS.keys())
-        col_p, col_auto, col_abc = st.columns([2.2, 1.5, 1.3])
-        sel_preset = col_p.selectbox(
-            "Montage-Preset (Regisseur-Stijl)",
-            preset_keys,
-            index=preset_keys.index(st.session_state.get("active_preset", "alchemist_auto")),
-            format_func=lambda k: PRESETS[k]["label"],
-            help=(
-                "Kiest een compleet startprofiel voor snijtempo, beat-adherentie, kleurflow en overgangen. "
-                "Je kunt daarna elke slider hieronder vrij aanpassen zonder je bronselectie kwijt te raken."
-            ),
-        )
-        if sel_preset != st.session_state.get("active_preset"):
-            st.session_state["active_preset"] = sel_preset
-            st.session_state["settings_dict"] = settings_from_preset(sel_preset).to_dict()
-
-        is_trimmed_work = (work_s > 0.05) or (work_e < track_dur - 0.05)
-        range_badge = (
-            f"🟡 **Actief werk-bereik:** `{work_s:.1f}s – {work_e:.1f}s` (duur `{work_e - work_s:.1f}s` van `{track_dur:.1f}s` track — "
-            "stille intro/outro blijft buiten de montage)"
-            if is_trimmed_work
-            else f"🟡 **Actief werk-bereik:** Volledige track (`0.0s – {track_dur:.1f}s`) — sleep in Blok 3 over de grafiek om in te korten."
-        )
-        st.caption(f"{PRESETS[sel_preset]['description']}  \n{range_badge}")
-
-        s_dict = dict(st.session_state["settings_dict"])
-        kp = f"cfg_{sel_preset}"
-
-        # Prominent Strobe toggle (ON by default): respects selected scene AND mute filter
-        st_col1, st_col2 = st.columns([2.3, 2.7])
-        s_dict["enable_v3_flashes"] = st_col1.toggle(
-            "⚡ Strobe-Flashes (Stills op BPM & Sfeer)",
-            value=bool(s_dict.get("enable_v3_flashes", True)),
-            key=f"{kp}_strobe_toggle",
-            help=(
-                "Standaard AAN: voegt korte, BPM- en sfeer/energie-gestuurde still-flashes toe op het V3-spoor. "
-                "Respecteert strikt je gekozen scène (geen stills uit andere scènes, tenzij je die optie in Blok 1 aanzet) "
-                "én het filter 'Gemute clips uitsluiten': gemute stills worden nooit gebruikt, niet-gemute stills in de "
-                "gekozen scène wel. Alle beschikbare stills komen eerlijk aan bod voordat er een herhaalt."
-            ),
-        )
-        if s_dict["enable_v3_flashes"]:
-            if strobe_stills:
-                scope_lbl = (
-                    f"scène '{target_scene_name}'"
-                    if (scope_mode == "scene" and not allow_cross_scene_stills)
-                    else ("Vault-selectie" if (scope_mode == "filtered" and not allow_cross_scene_stills) else "hele Vault")
-                )
-                st_col2.caption(
-                    f"⚡ Strobe actief — **{len(strobe_stills)} stills** uit {scope_lbl} gekoppeld aan "
-                    f"**{float(track.get('bpm') or 120.0):.1f} BPM** & energie/sfeer-curve."
-                )
-            else:
-                st_col2.caption(
-                    "⚠️ Strobe staat aan, maar er zijn **0 actieve stills** beschikbaar binnen deze bron — er worden geen still-flashes geplaatst."
-                )
-        else:
-            st_col2.caption("Strobe uitgeschakeld — er worden geen V3 strobe-flashes toegevoegd.")
-
-        with st.expander("🎛️ Fijnafstelling: Ritme, Stills & Restricties", expanded=True):
-            st.caption("**🎵 Ritme, Tempo & Verhaalboog**")
-            c1, c2, c3 = st.columns(3)
-            s_dict["music_adherence"] = c1.slider(
-                "Muziek-Adherentie (%)",
-                0, 100, int(s_dict.get("music_adherence", 80)),
-                key=f"{kp}_adherence",
-                help=(
-                    "Bepaalt hoe strak snijpunten vastklikken op beats, maten, drops en energie-omslagen. "
-                    "Hoger (80–100%) = strak op de beat; lager (0–40%) = vrijer, vloeiender filmritme."
-                ),
-            )
-            s_dict["strobe_bpm_exploration"] = c2.slider(
-                "Strobe & BPM Exploratie (%)",
-                0, 100, int(s_dict.get("strobe_bpm_exploration", 35)),
-                key=f"{kp}_strobe",
-                help=(
-                    "Regelt hoe intens ritmische 1/2- en 1/4-beat versnellingen en flash-dichtheid op "
-                    "energiepieken worden ingezet. 0% = rustige opbouw zonder snelle bursts; 70–100% = maximale piek-dynamiek."
-                ),
-            )
-            s_dict["story_order_lock"] = c3.slider(
-                "Verhaalvolgorde Vasthouden (%)",
-                0, 100, int(s_dict.get("story_order_lock", 55)),
-                key=f"{kp}_story",
-                help=(
-                    "100% = volgt strikt jouw scène- en clipvolgorde 1 → 2 → 3 uit de Snelle Sorteerder; "
-                    "lager = laat Alchemist vrijer springen om de beste energie- en kleurmatch bij de muziek te vinden."
-                ),
-            )
-
-            c4, c5, c6 = st.columns(3)
-            s_dict["pacing_min_sec"] = c4.slider(
-                "Min. Clipduur (sec)",
-                0.15, 6.0, float(s_dict.get("pacing_min_sec", 0.25)), 0.05,
-                key=f"{kp}_pmin",
-                help=(
-                    "De kortst toegestane duur van een reguliere V1-clip in seconden. "
-                    "Lager (0.15–0.4s) laat snelle beat-cuts toe; hoger (1.5–4.0s) houdt de montage rustig en filmisch."
-                ),
-            )
-            s_dict["pacing_max_sec"] = c5.slider(
-                "Max. Clipduur (sec)",
-                1.5, 18.0, float(s_dict.get("pacing_max_sec", 9.5)), 0.5,
-                key=f"{kp}_pmax",
-                help=(
-                    "De langst toegestane duur dat één enkele clip mag blijven staan op rustige muziekdelen. "
-                    "Verlaag dit (3–6s) als je vaker wilt wisselen tijdens coupletten of intro's."
-                ),
-            )
-            if n_i > 0:
-                s_dict["stills_ratio_target"] = c6.slider(
-                    "📷 Stills toestaan in hoofdspoor (%)",
-                    0,
-                    100,
-                    int(s_dict.get("stills_ratio_target", 0)),
-                    key=f"{kp}_stills",
-                    help=(
-                        "Bepaalt het aandeel foto-stills uit de gekozen bron in de reguliere V1-montage. "
-                        "0% = V1 gebruikt alleen videoclips (stills kunnen nog wel als V3 Strobe-flash meedoen); "
-                        "100% = niet-gemute stills uit deze bron wegen op V1 even zwaar mee als videoclips en rouleren allemaal eerst 1×."
-                    ),
-                )
-            else:
-                s_dict["stills_ratio_target"] = 0
-                c6.caption("📷 Alleen video's in deze bron (0 eigen stills voor V1)")
-
-            st.caption("**🎨 Stills-Beweging, Overgangen & Kleurregie**")
-            c7, c8, c9 = st.columns(3)
-            if n_i > 0 and int(s_dict.get("stills_ratio_target", 0)) > 0:
-                s_dict["still_subtlety"] = c7.slider(
-                    "📷 Still-Beweging Kracht (alleen stills)",
-                    0.5, 1.5, float(s_dict.get("still_subtlety", 1.0)), 0.05,
-                    key=f"{kp}_subtle",
-                    help=(
-                        "Schaalt de intensiteit van de Ken Burns / camera-beweging op foto-stills in V1. "
-                        "0.5 = heel subtiele ademende beweging; 1.0 = standaard cinematisch; 1.5 = sterkere zoom/pan. "
-                        "Videoclips blijven altijd origineel."
-                    ),
-                )
-            else:
-                s_dict["still_subtlety"] = float(s_dict.get("still_subtlety", 1.0))
-                c7.caption("🎞️ Video's blijven origineel (Ken Burns geldt alleen voor stills op V1).")
-            s_dict["cross_dissolve_calm"] = c8.slider(
-                "Cross-Dissolves op Rustige Delen (%)",
-                0, 100, int(s_dict.get("cross_dissolve_calm", 40)),
-                key=f"{kp}_dissolve",
-                help=(
-                    "Kans en duur van zachte overvloeiers (cross-dissolves) tussen langere clips op rustige passages. "
-                    "0% = uitsluitend harde cuts; ≥50% = vloeiende overgangen in intro's, bridges en rustige delen."
-                ),
-            )
-            color_modes = ["smooth", "drop_contrast", "psychedelic_contrast", "neutral"]
-            cur_cm = s_dict.get("color_flow_mode", "smooth")
-            s_dict["color_flow_mode"] = c9.selectbox(
-                "Kleur- & Lichtregie",
-                color_modes,
-                index=color_modes.index(cur_cm if cur_cm in color_modes else "smooth"),
-                key=f"{kp}_cflow",
-                format_func=lambda m: {
-                    "smooth": "Vloeiende Kleurboog",
-                    "drop_contrast": "Donker Couplet → Knallende Drop",
-                    "psychedelic_contrast": "Psychedelisch Kleurcontrast",
-                    "neutral": "Neutraal",
-                }[m],
-                help=(
-                    "Stuurt hoe opeenvolgende clips op kleur en helderheid worden gekozen: vloeiende overgangen "
-                    "(Vloeiende Kleurboog), contrast-explosies op drops, maximaal psychedelisch kleurcontrast of neutraal."
-                ),
-            )
-
-            st.caption("**🎬 Filmregie & Technische Bewaking**")
-            t1, t2, t3, t4, t5 = st.columns(5)
-            s_dict["build_up_riser"] = t1.checkbox(
-                "Build-Up Riser",
-                value=bool(s_dict.get("build_up_riser", True)),
-                key=f"{kp}_riser",
-                help="Versnelt het kniptempo geleidelijk tijdens build-up secties zodat de spanning oploopt richting de drop.",
-            )
-            s_dict["camera_grammar"] = t2.checkbox(
-                "Camera-Flow",
-                value=bool(s_dict.get("camera_grammar", True)),
-                key=f"{kp}_cam",
-                help="Voorkomt schokkende tegenovergestelde camerabewegingen (bijv. pan-links direct gevolgd door pan-rechts) en kiest close-ups op pieken.",
-            )
-            s_dict["allow_subtle_retime"] = t3.checkbox(
-                "Subtle Retime",
-                value=bool(s_dict.get("allow_subtle_retime", True)),
-                key=f"{kp}_retime",
-                help="Laat een clip heel licht vertragen (tot ~0.72x) als hij net iets korter is dan het muzikale slot, voor vloeiende dekking zonder gaten.",
-            )
-            s_dict["enable_v2_runner_ups"] = t4.checkbox(
-                "V2 Runner-Ups",
-                value=bool(s_dict.get("enable_v2_runner_ups", True)),
-                key=f"{kp}_v2",
-                help="Plaatst voor elk slot het op-één-na beste alternatief op spoor V2 (in DaVinci Resolve en in de Shot-List Inspector om met 1 klik te wisselen).",
-            )
-            s_dict["unique_clips_only"] = t5.checkbox(
-                "Unieke Clips",
-                value=bool(s_dict.get("unique_clips_only", False)),
-                key=f"{kp}_uniq",
-                help="Probeert elke clip maximaal één keer te gebruiken in de hele montage. Ook uitgeschakeld worden nu eerst alle beschikbare clips en stills eerlijk 1× ingezet.",
-            )
-
-            a1, a2, a3, a4 = st.columns(4)
-            s_dict["artifact_guard_sec"] = a1.slider(
-                "AI Artifact Guard (s)",
-                0.0, 1.0, float(s_dict.get("artifact_guard_sec", 0.35)), 0.05,
-                key=f"{kp}_guard",
-                help="Snijdt de eerste en laatste fractie van AI-videoclips weg om morphing- of start/eind-artefacten buiten beeld te houden.",
-            )
-            s_dict["beat_anticipation_ms"] = a2.slider(
-                "Beat Anticipation (ms)",
-                -80, 0, int(s_dict.get("beat_anticipation_ms", -33)), 5,
-                key=f"{kp}_anti",
-                help="Verschuift snijpunten enkele milliseconden vóór de exacte beat (meestal -33 ms / ~1 frame), zodat cuts voor het oog strakker op de kick landen.",
-            )
-            s_dict["repetition_cooldown"] = a3.slider(
-                "Anti-Herhaling (clips)",
-                1, 15, int(s_dict.get("repetition_cooldown", 4)),
-                key=f"{kp}_cool",
-                help="Minimum aantal andere clips dat ertussen moet zitten voordat dezelfde videoclip of still opnieuw gekozen mag worden.",
-            )
-            s_dict["seed"] = a4.number_input(
-                "Creatieve Seed",
-                1, 99999, int(s_dict.get("seed", 42)),
-                key=f"{kp}_seed",
-                help="Vaste willekeurs-seed voor reproduceerbare montages. Verander dit getal om met exact dezelfde instellingen een frisse nieuwe variatie te genereren.",
-            )
-
-        st.session_state["settings_dict"] = s_dict
-        settings = EditSettings(**s_dict)
-
-        d_stat, d_btn = st.columns([3.0, 1.3])
-        if has_unsaved_settings():
-            d_stat.caption("● Niet-opgeslagen regisseur-instellingen — druk rechts of in de zijbalk op 💾 Opslaan.")
-        else:
-            saved_at = st.session_state.get("last_saved_at") or "—"
-            d_stat.caption(f"✅ Regisseur-instellingen veilig opgeslagen ({saved_at})")
-        if d_btn.button(
-            "💾 Regisseur-Instellingen Opslaan",
-            key="btn_save_director_cfg",
-            use_container_width=True,
-            help="Bewaart je huidige preset, Strobe-keuze en alle fijnafstellingen blijvend in studio_settings.json zodat ze bij herstart bewaard blijven.",
-        ):
-            ts = persist_now(conn)
-            st.toast(f"Instellingen opgeslagen ({ts})!")
-            st.rerun()
-
-        run_auto = col_auto.button(
-            "✨ Automate Everything (Bereken Tijdlijn)",
-            type="primary",
-            use_container_width=True,
-            help=(
-                "Analyseert eventuele nieuwe clips en berekent direct Take A voor het actieve gouden audio-bereik. "
-                "Rendert nog geen video — klik daarna in Blok 3 op '▶ Preview Renderen & Afspelen' zodra de tijdlijn naar wens is."
-            ),
-        )
-        run_abc = col_abc.button(
-            "🎲 Genereer A / B / C Takes",
-            use_container_width=True,
-            help=(
-                "Berekent drie verschillende regisseur-varianten voor het actieve gouden audio-bereik: Take A (jouw huidige instellingen), "
-                "Take B (alternatief ritme & hogere beat-exploratie) en Take C (sterker kleur- en verhaalcontrast)."
-            ),
-        )
-
     assets_by_id = {a["file_id"]: a for a in all_assets}
 
-    if run_auto:
-        with st.status("🌀 Tijdlijn opnieuw berekenen voor het actieve gouden audio-bereik...", expanded=True) as calc_status:
-            active_pool = ensure_pool_analyzed(conn, active_pool)
-            fresh_all = db.fetch_assets(conn)
-            fresh_scoped, fresh_mode, _ = _resolve_scoped(fresh_all, pool_choice)
-            fresh_pools = select_director_pools(
-                scoped_assets=fresh_scoped,
-                all_assets=fresh_all,
-                scope_mode=fresh_mode,
-                exclude_muted=excl_muted,
-                allow_cross_scene_stills=allow_cross_scene_stills,
+    def _sync_audio_range_state() -> tuple[float, float]:
+        pending_range = st.session_state.pop("_pending_dir_audio_range", None)
+        if pending_range is not None:
+            p_s, p_e, p_scope, p_auto = pending_range
+            p_s, p_e = resolve_audio_range(track, float(p_s), float(p_e))
+            st.session_state["dir_audio_track_id"] = track_id
+            st.session_state["dir_audio_start_sec"] = round(p_s, 2)
+            st.session_state["dir_audio_end_sec"] = round(p_e, 2)
+            st.session_state["dir_audio_start_input"] = round(p_s, 2)
+            st.session_state["dir_audio_end_input"] = round(p_e, 2)
+            st.session_state["dir_preview_scope"] = p_scope if p_scope in sec_names else custom_scope_label
+            st.session_state["_last_dir_preview_scope"] = st.session_state["dir_preview_scope"]
+            st.session_state["_dir_autoplay_audio"] = bool(p_auto)
+            st.session_state["_dir_chart_ver"] = int(st.session_state.get("_dir_chart_ver") or 0) + 1
+
+        if (
+            st.session_state.get("dir_audio_track_id") != track_id
+            or float(st.session_state.get("dir_audio_end_sec") or 0.0) <= 0.0
+            or float(st.session_state.get("dir_audio_end_sec") or 0.0) > track_dur + 0.05
+        ):
+            st.session_state["dir_audio_track_id"] = track_id
+            st.session_state["dir_audio_start_sec"] = 0.0
+            st.session_state["dir_audio_end_sec"] = round(track_dur, 2)
+            st.session_state["dir_audio_start_input"] = 0.0
+            st.session_state["dir_audio_end_input"] = round(track_dur, 2)
+            st.session_state["dir_preview_scope"] = sec_names[0]
+            st.session_state["_last_dir_preview_scope"] = sec_names[0]
+            st.session_state["_last_chart_sel_sig"] = ""
+            st.session_state["_dir_autoplay_audio"] = False
+            st.session_state["_dir_chart_ver"] = int(st.session_state.get("_dir_chart_ver") or 0) + 1
+
+        return resolve_audio_range(
+            track,
+            float(st.session_state.get("dir_audio_start_sec") or 0.0),
+            float(st.session_state.get("dir_audio_end_sec") or track_dur),
+        )
+
+    # --- FRAGMENT 1: REGISSEUR-PARAMETERS, AUDIO-BEREIK & PRE-RENDER OVERZICHT ---
+    # Isoleert sliders/toggles/audio-selectie zodat de grafiek, video en shot-list niet herladen bij elke klik.
+    @_st_fragment
+    def _render_director_controls_fragment() -> None:
+        work_s, work_e = _sync_audio_range_state()
+        work_dur = max(0.0, work_e - work_s)
+        is_partial_work = (work_s > 0.05) or (work_e < track_dur - 0.05)
+
+        # --- BLOK 2: STIJL, STROBE & STILLS ---
+        with st.container(border=True):
+            st.markdown(
+                render_category_header(
+                    "music",
+                    "🌀",
+                    "2. Stijl, Strobe & Stills",
+                    "Kies een montage-stijl, schakel Strobe-flashes aan of uit en stem tempo, stills-mix en filmregie af op het gouden audio-bereik.",
+                ),
+                unsafe_allow_html=True,
             )
-            tl_a = generate_timeline(
-                fresh_pools["active_pool"],
-                track,
-                settings,
-                locked_slots=st.session_state["locked_slots"],
-                project_stills=fresh_pools["strobe_stills"],
-                exclude_muted=excl_muted,
-                audio_start_sec=work_s,
-                audio_end_sec=work_e,
+            preset_keys = list(PRESETS.keys())
+            col_p, col_auto, col_abc = st.columns([2.2, 1.5, 1.3])
+            sel_preset = col_p.selectbox(
+                "Montage-Preset (Regisseur-Stijl)",
+                preset_keys,
+                index=preset_keys.index(st.session_state.get("active_preset", "alchemist_auto")),
+                format_func=lambda k: PRESETS[k]["label"],
+                help=(
+                    "Kiest een compleet startprofiel voor snijtempo, beat-adherentie, kleurflow en overgangen. "
+                    "Je kunt daarna elke slider hieronder vrij aanpassen zonder je bronselectie kwijt te raken."
+                ),
             )
-            st.session_state["takes"] = {"A": tl_a}
-            st.session_state["active_take_key"] = "A"
-            calc_status.update(
-                label=f"✅ Take A berekend ({tl_a['summary']['total_cuts']} cuts • {tl_a['summary']['unique_assets_used']} unieke clips/stills)!",
-                state="complete",
+            if sel_preset != st.session_state.get("active_preset"):
+                st.session_state["active_preset"] = sel_preset
+                st.session_state["settings_dict"] = settings_from_preset(sel_preset).to_dict()
+
+            range_badge = (
+                f"🟡 **Actief werk-bereik:** `{work_s:.1f}s – {work_e:.1f}s` (duur `{work_dur:.1f}s` van `{track_dur:.1f}s` track — "
+                "stille intro/outro blijft buiten de montage)"
+                if is_partial_work
+                else f"🟡 **Actief werk-bereik:** Volledige track (`0.0s – {track_dur:.1f}s`) — kies hieronder een sectie of sleep over de grafiek."
             )
-        st.rerun()
-    elif run_abc:
-        with st.status("🎲 A / B / C Takes berekenen voor het actieve gouden audio-bereik...", expanded=True) as abc_status:
-            active_pool = ensure_pool_analyzed(conn, active_pool)
-            fresh_all = db.fetch_assets(conn)
-            fresh_scoped, fresh_mode, _ = _resolve_scoped(fresh_all, pool_choice)
-            fresh_pools = select_director_pools(
-                scoped_assets=fresh_scoped,
-                all_assets=fresh_all,
-                scope_mode=fresh_mode,
-                exclude_muted=excl_muted,
-                allow_cross_scene_stills=allow_cross_scene_stills,
+            st.caption(f"{PRESETS[sel_preset]['description']}  \n{range_badge}")
+
+            s_dict = dict(st.session_state["settings_dict"])
+            kp = f"cfg_{sel_preset}"
+
+            # Prominent Strobe toggle (ON by default): respects selected scene AND mute filter
+            st_col1, st_col2 = st.columns([2.3, 2.7])
+            s_dict["enable_v3_flashes"] = st_col1.toggle(
+                "⚡ Strobe-Flashes (Stills op BPM & Sfeer)",
+                value=bool(s_dict.get("enable_v3_flashes", True)),
+                key=f"{kp}_strobe_toggle",
+                help=(
+                    "Standaard AAN: voegt korte, BPM- en sfeer/energie-gestuurde still-cuts (0.15–0.35s) direct toe in de "
+                    "hoofdtijdlijn (V1) met Ken Burns-beweging. Respecteert strikt je gekozen scène (geen stills uit andere "
+                    "scènes, tenzij je die optie in Blok 1 aanzet) én het filter 'Gemute clips uitsluiten': gemute stills worden "
+                    "nooit gebruikt. Alle beschikbare stills komen eerlijk aan bod voordat er een herhaalt."
+                ),
             )
-            takes = generate_abc_takes(
-                fresh_pools["active_pool"],
-                track,
-                settings,
-                locked_slots=st.session_state["locked_slots"],
-                project_stills=fresh_pools["strobe_stills"],
-                exclude_muted=excl_muted,
-                audio_start_sec=work_s,
-                audio_end_sec=work_e,
+            if s_dict["enable_v3_flashes"]:
+                if strobe_stills:
+                    scope_lbl = (
+                        f"scène '{target_scene_name}'"
+                        if (scope_mode == "scene" and not allow_cross_scene_stills)
+                        else ("Vault-selectie" if (scope_mode == "filtered" and not allow_cross_scene_stills) else "hele Vault")
+                    )
+                    st_col2.caption(
+                        f"⚡ Strobe actief — **{len(strobe_stills)} stills** uit {scope_lbl} gekoppeld aan "
+                        f"**{float(track.get('bpm') or 120.0):.1f} BPM** & energie/sfeer-curve."
+                    )
+                else:
+                    st_col2.caption(
+                        "⚠️ Strobe staat aan, maar er zijn **0 actieve stills** beschikbaar binnen deze bron — er worden geen still-flashes geplaatst."
+                    )
+            else:
+                st_col2.caption("Strobe uitgeschakeld — er worden geen Strobe-stills toegevoegd.")
+
+            with st.expander("🎛️ Fijnafstelling: Ritme, Stills & Restricties", expanded=True):
+                st.caption("**🎵 Ritme, Tempo & Verhaalboog**")
+                c1, c2, c3 = st.columns(3)
+                s_dict["music_adherence"] = c1.slider(
+                    "Muziek-Adherentie (%)",
+                    0, 100, int(s_dict.get("music_adherence", 80)),
+                    key=f"{kp}_adherence",
+                    help=(
+                        "Bepaalt hoe strak snijpunten vastklikken op beats, maten, drops en energie-omslagen. "
+                        "Hoger (80–100%) = strak op de beat; lager (0–40%) = vrijer, vloeiender filmritme."
+                    ),
+                )
+                s_dict["strobe_bpm_exploration"] = c2.slider(
+                    "Strobe & BPM Exploratie (%)",
+                    0, 100, int(s_dict.get("strobe_bpm_exploration", 35)),
+                    key=f"{kp}_strobe",
+                    help=(
+                        "Regelt hoe intens ritmische 1/2- en 1/4-beat versnellingen en flash-dichtheid op "
+                        "energiepieken worden ingezet. 0% = rustige opbouw zonder snelle bursts; 70–100% = maximale piek-dynamiek."
+                    ),
+                )
+                s_dict["story_order_lock"] = c3.slider(
+                    "Verhaalvolgorde Vasthouden (%)",
+                    0, 100, int(s_dict.get("story_order_lock", 55)),
+                    key=f"{kp}_story",
+                    help=(
+                        "100% = volgt strikt jouw scène- en clipvolgorde 1 → 2 → 3 uit de Snelle Sorteerder; "
+                        "lager = laat Alchemist vrijer springen om de beste energie- en kleurmatch bij de muziek te vinden."
+                    ),
+                )
+
+                c4, c5, c6 = st.columns(3)
+                s_dict["pacing_min_sec"] = c4.slider(
+                    "Min. Clipduur (sec)",
+                    0.15, 6.0, float(s_dict.get("pacing_min_sec", 0.25)), 0.05,
+                    key=f"{kp}_pmin",
+                    help=(
+                        "De kortst toegestane duur van een reguliere V1-clip in seconden. "
+                        "Lager (0.15–0.4s) laat snelle beat-cuts toe; hoger (1.5–4.0s) houdt de montage rustig en filmisch."
+                    ),
+                )
+                s_dict["pacing_max_sec"] = c5.slider(
+                    "Max. Clipduur (sec)",
+                    1.5, 18.0, float(s_dict.get("pacing_max_sec", 9.5)), 0.5,
+                    key=f"{kp}_pmax",
+                    help=(
+                        "De langst toegestane duur dat één enkele clip mag blijven staan op rustige muziekdelen. "
+                        "Verlaag dit (3–6s) als je vaker wilt wisselen tijdens coupletten of intro's."
+                    ),
+                )
+                if n_i > 0:
+                    s_dict["stills_ratio_target"] = c6.slider(
+                        "📷 Stills toestaan in hoofdspoor (%)",
+                        0,
+                        100,
+                        int(s_dict.get("stills_ratio_target", 0)),
+                        key=f"{kp}_stills",
+                        help=(
+                            "Bepaalt het aandeel foto-stills uit de gekozen bron in reguliere (langere) V1-slots. "
+                            "0% = reguliere slots gebruiken alleen video's (bij Strobe AAN komen alle stills wel als korte "
+                            "0.15–0.35s Strobe-cuts in V1); 100% = stills wegen ook in lange slots even zwaar mee als video's."
+                        ),
+                    )
+                else:
+                    s_dict["stills_ratio_target"] = 0
+                    c6.caption("📷 Alleen video's in deze bron (0 eigen stills voor V1)")
+
+                st.caption("**🎨 Stills-Beweging, Overgangen & Kleurregie**")
+                c7, c8, c9 = st.columns(3)
+                if n_i > 0 and (int(s_dict.get("stills_ratio_target", 0)) > 0 or bool(s_dict.get("enable_v3_flashes", True))):
+                    s_dict["still_subtlety"] = c7.slider(
+                        "📷 Still-Beweging Kracht (alleen stills)",
+                        0.5, 1.5, float(s_dict.get("still_subtlety", 1.0)), 0.05,
+                        key=f"{kp}_subtle",
+                        help=(
+                            "Schaalt de intensiteit van de Ken Burns / camera-beweging op foto-stills in V1. "
+                            "0.5 = heel subtiele ademende beweging; 1.0 = standaard cinematisch; 1.5 = sterkere zoom/pan. "
+                            "Videoclips blijven altijd origineel."
+                        ),
+                    )
+                else:
+                    s_dict["still_subtlety"] = float(s_dict.get("still_subtlety", 1.0))
+                    c7.caption("🎞️ Video's blijven origineel (Ken Burns geldt alleen voor stills op V1).")
+                s_dict["cross_dissolve_calm"] = c8.slider(
+                    "Cross-Dissolves op Rustige Delen (%)",
+                    0, 100, int(s_dict.get("cross_dissolve_calm", 40)),
+                    key=f"{kp}_dissolve",
+                    help=(
+                        "Kans en duur van zachte overvloeiers (cross-dissolves) tussen langere clips op rustige passages. "
+                        "0% = uitsluitend harde cuts; ≥50% = vloeiende overgangen in intro's, bridges en rustige delen."
+                    ),
+                )
+                color_modes = ["smooth", "drop_contrast", "psychedelic_contrast", "neutral"]
+                cur_cm = s_dict.get("color_flow_mode", "smooth")
+                s_dict["color_flow_mode"] = c9.selectbox(
+                    "Kleur- & Lichtregie",
+                    color_modes,
+                    index=color_modes.index(cur_cm if cur_cm in color_modes else "smooth"),
+                    key=f"{kp}_cflow",
+                    format_func=lambda m: {
+                        "smooth": "Vloeiende Kleurboog",
+                        "drop_contrast": "Donker Couplet → Knallende Drop",
+                        "psychedelic_contrast": "Psychedelisch Kleurcontrast",
+                        "neutral": "Neutraal",
+                    }[m],
+                    help=(
+                        "Stuurt hoe opeenvolgende clips op kleur en helderheid worden gekozen: vloeiende overgangen "
+                        "(Vloeiende Kleurboog), contrast-explosies op drops, maximaal psychedelisch kleurcontrast of neutraal."
+                    ),
+                )
+
+                st.caption("**🎬 Filmregie & Technische Bewaking**")
+                t1, t2, t3, t4, t5 = st.columns(5)
+                s_dict["build_up_riser"] = t1.checkbox(
+                    "Build-Up Riser",
+                    value=bool(s_dict.get("build_up_riser", True)),
+                    key=f"{kp}_riser",
+                    help="Versnelt het kniptempo geleidelijk tijdens build-up secties zodat de spanning oploopt richting de drop.",
+                )
+                s_dict["camera_grammar"] = t2.checkbox(
+                    "Camera-Flow",
+                    value=bool(s_dict.get("camera_grammar", True)),
+                    key=f"{kp}_cam",
+                    help="Voorkomt schokkende tegenovergestelde camerabewegingen (bijv. pan-links direct gevolgd door pan-rechts) en kiest close-ups op pieken.",
+                )
+                s_dict["allow_subtle_retime"] = t3.checkbox(
+                    "Subtle Retime",
+                    value=bool(s_dict.get("allow_subtle_retime", True)),
+                    key=f"{kp}_retime",
+                    help="Laat een clip heel licht vertragen (tot ~0.72x) als hij net iets korter is dan het muzikale slot, voor vloeiende dekking zonder gaten.",
+                )
+                s_dict["enable_v2_runner_ups"] = t4.checkbox(
+                    "V2 Runner-Ups",
+                    value=bool(s_dict.get("enable_v2_runner_ups", True)),
+                    key=f"{kp}_v2",
+                    help="Plaatst voor elk slot het op-één-na beste alternatief op spoor V2 (in DaVinci Resolve en in de Shot-List Inspector om met 1 klik te wisselen).",
+                )
+                s_dict["unique_clips_only"] = t5.checkbox(
+                    "Unieke Clips",
+                    value=bool(s_dict.get("unique_clips_only", False)),
+                    key=f"{kp}_uniq",
+                    help="Probeert elke clip maximaal één keer te gebruiken in de hele montage. Ook uitgeschakeld worden nu eerst alle beschikbare clips en stills eerlijk 1× ingezet.",
+                )
+
+                a1, a2, a3, a4 = st.columns(4)
+                s_dict["artifact_guard_sec"] = a1.slider(
+                    "AI Artifact Guard (s)",
+                    0.0, 1.0, float(s_dict.get("artifact_guard_sec", 0.35)), 0.05,
+                    key=f"{kp}_guard",
+                    help="Snijdt de eerste en laatste fractie van AI-videoclips weg om morphing- of start/eind-artefacten buiten beeld te houden.",
+                )
+                s_dict["beat_anticipation_ms"] = a2.slider(
+                    "Beat Anticipation (ms)",
+                    -80, 0, int(s_dict.get("beat_anticipation_ms", -33)), 5,
+                    key=f"{kp}_anti",
+                    help="Verschuift snijpunten enkele milliseconden vóór de exacte beat (meestal -33 ms / ~1 frame), zodat cuts voor het oog strakker op de kick landen.",
+                )
+                s_dict["repetition_cooldown"] = a3.slider(
+                    "Anti-Herhaling (clips)",
+                    1, 15, int(s_dict.get("repetition_cooldown", 4)),
+                    key=f"{kp}_cool",
+                    help="Minimum aantal andere clips dat ertussen moet zitten voordat dezelfde videoclip of still opnieuw gekozen mag worden.",
+                )
+                s_dict["seed"] = a4.number_input(
+                    "Creatieve Seed",
+                    1, 99999, int(s_dict.get("seed", 42)),
+                    key=f"{kp}_seed",
+                    help="Vaste willekeurs-seed voor reproduceerbare montages. Verander dit getal om met exact dezelfde instellingen een frisse nieuwe variatie te genereren.",
+                )
+
+            st.session_state["settings_dict"] = s_dict
+            settings = EditSettings(**s_dict)
+
+            d_stat, d_btn = st.columns([3.0, 1.3])
+            if has_unsaved_settings():
+                d_stat.caption("● Niet-opgeslagen regisseur-instellingen — druk rechts of in de zijbalk op 💾 Opslaan.")
+            else:
+                saved_at = st.session_state.get("last_saved_at") or "—"
+                d_stat.caption(f"✅ Regisseur-instellingen veilig opgeslagen ({saved_at})")
+            if d_btn.button(
+                "💾 Regisseur-Instellingen Opslaan",
+                key="btn_save_director_cfg",
+                use_container_width=True,
+                help="Bewaart je huidige preset, Strobe-keuze en alle fijnafstellingen blijvend in studio_settings.json zodat ze bij herstart bewaard blijven.",
+            ):
+                save_conn = db.get_conn()
+                try:
+                    ts = persist_now(save_conn)
+                finally:
+                    save_conn.close()
+                st.toast(f"Instellingen opgeslagen ({ts})!")
+                st.rerun()
+
+            run_auto = col_auto.button(
+                "✨ Automate Everything (Bereken Tijdlijn)",
+                type="primary",
+                use_container_width=True,
+                help=(
+                    "Analyseert eventuele nieuwe clips en berekent direct Take A voor het actieve gouden audio-bereik. "
+                    "Rendert nog geen video — klik daarna hieronder op '▶ Preview Renderen & Afspelen' zodra de tijdlijn naar wens is."
+                ),
             )
-            st.session_state["takes"] = takes
-            st.session_state["active_take_key"] = "A"
-            abc_status.update(label="✅ Take A, B en C berekend!", state="complete")
-        st.rerun()
+            run_abc = col_abc.button(
+                "🎲 Genereer A / B / C Takes",
+                use_container_width=True,
+                help=(
+                    "Berekent drie verschillende regisseur-varianten voor het actieve gouden audio-bereik: Take A (jouw huidige instellingen), "
+                    "Take B (alternatief ritme & hogere beat-exploratie) en Take C (sterker kleur- en verhaalcontrast)."
+                ),
+            )
+
+        frag_pool_choice = str(st.session_state.get("director_active_pool_choice") or pool_choice)
+        frag_excl_muted = bool(st.session_state.get("director_exclude_muted", excl_muted))
+        frag_allow_cross = bool(st.session_state.get("director_allow_cross_scene_stills", allow_cross_scene_stills))
+
+        if run_auto:
+            with st.status(f"🌀 Tijdlijn opnieuw berekenen voor {frag_pool_choice}...", expanded=True) as calc_status:
+                calc_conn = db.get_conn()
+                try:
+                    tl_a, _, _, _, _ = build_fresh_director_timeline(
+                        calc_conn,
+                        frag_pool_choice,
+                        track,
+                        settings,
+                        exclude_muted=frag_excl_muted,
+                        allow_cross_scene_stills=frag_allow_cross,
+                        audio_start_sec=work_s,
+                        audio_end_sec=work_e,
+                        filtered_ids=filtered_ids,
+                        locked_slots=st.session_state["locked_slots"],
+                        analyze_missing=True,
+                    )
+                finally:
+                    calc_conn.close()
+                st.session_state["takes"] = {"A": tl_a}
+                st.session_state["active_take_key"] = "A"
+                st.session_state["dir_shotlist_page"] = 0
+                calc_status.update(
+                    label=f"✅ Take A berekend ({tl_a['summary']['total_cuts']} cuts • {tl_a['summary']['unique_assets_used']} unieke clips/stills)!",
+                    state="complete",
+                )
+            _rerun_app()
+        elif run_abc:
+            with st.status(f"🎲 A / B / C Takes berekenen voor {frag_pool_choice}...", expanded=True) as abc_status:
+                abc_conn = db.get_conn()
+                try:
+                    fresh_all = db.fetch_assets(abc_conn)
+                    fresh_scenes = db.list_scenes(abc_conn)
+                    fresh_scoped, fresh_mode, fresh_scene_name = resolve_director_scope(
+                        fresh_all, fresh_scenes, frag_pool_choice, filtered_ids=filtered_ids
+                    )
+                    fresh_pools = select_director_pools(
+                        scoped_assets=fresh_scoped,
+                        all_assets=fresh_all,
+                        scope_mode=fresh_mode,
+                        exclude_muted=frag_excl_muted,
+                        allow_cross_scene_stills=frag_allow_cross,
+                        target_scene_name=fresh_scene_name,
+                    )
+                    if any(not a.get("analyzed_at") for a in fresh_pools["active_pool"]):
+                        ensure_pool_analyzed(abc_conn, fresh_pools["active_pool"])
+                        fresh_all = db.fetch_assets(abc_conn)
+                        fresh_scoped, fresh_mode, fresh_scene_name = resolve_director_scope(
+                            fresh_all, fresh_scenes, frag_pool_choice, filtered_ids=filtered_ids
+                        )
+                        fresh_pools = select_director_pools(
+                            scoped_assets=fresh_scoped,
+                            all_assets=fresh_all,
+                            scope_mode=fresh_mode,
+                            exclude_muted=frag_excl_muted,
+                            allow_cross_scene_stills=frag_allow_cross,
+                            target_scene_name=fresh_scene_name,
+                        )
+                finally:
+                    abc_conn.close()
+                takes_new = generate_abc_takes(
+                    fresh_pools["active_pool"],
+                    track,
+                    settings,
+                    locked_slots=st.session_state["locked_slots"],
+                    project_stills=fresh_pools["strobe_stills"],
+                    exclude_muted=frag_excl_muted,
+                    audio_start_sec=work_s,
+                    audio_end_sec=work_e,
+                )
+                fresh_assets_by_id = {a["file_id"]: a for a in fresh_all}
+                for tk_tl in takes_new.values():
+                    tk_tl["scene_name"] = fresh_scene_name
+                    tk_tl["pool_choice"] = frag_pool_choice
+                    if fresh_mode == "scene" and fresh_scene_name:
+                        validate_timeline_scene_membership(
+                            tk_tl,
+                            fresh_assets_by_id,
+                            fresh_scene_name,
+                            allow_cross_scene_stills=frag_allow_cross,
+                        )
+                st.session_state["takes"] = takes_new
+                st.session_state["active_take_key"] = "A"
+                st.session_state["dir_shotlist_page"] = 0
+                abc_status.update(label="✅ Take A, B en C berekend!", state="complete")
+            _rerun_app()
+
+        # --- AUDIO-BEREIKSELECTIE & PRE-RENDER OVERZICHT (in fragment -> direct & zonder volledige rerun) ---
+        with st.container(border=True):
+            st.markdown("**🎧 Audio-Bereik & Pre-Render Overzicht**")
+            if st.session_state.get("dir_preview_scope") not in sec_names:
+                st.session_state["dir_preview_scope"] = sec_names[0]
+
+            ar1, ar2, ar3, ar4 = st.columns([2.2, 1.0, 1.0, 0.9])
+            chosen_scope = ar1.selectbox(
+                "Preview Bereik (Actief Audio-Fragment)",
+                sec_names,
+                key="dir_preview_scope",
+                help=(
+                    "Kies de volledige track, één specifieke muzieksectie (bijv. Intro, Build-up of Drop) of sleep direct "
+                    "horizontaal op de grafiek. De audiospeler start meteen automatisch op het beginpunt, en dit gouden "
+                    "bereik wordt gebruikt voor zowel tijdlijn-generatie, preview-render als export."
+                ),
+            )
+
+            last_scope = str(st.session_state.get("_last_dir_preview_scope") or "")
+            if chosen_scope != last_scope:
+                st.session_state["_last_dir_preview_scope"] = chosen_scope
+                if chosen_scope in scope_bounds:
+                    ns, ne = scope_bounds[chosen_scope]
+                    st.session_state["_last_chart_sel_sig"] = ""
+                    st.session_state["_pending_dir_audio_range"] = (ns, ne, chosen_scope, True)
+                    st.rerun()
+
+            max_start_val = round(max(0.0, track_dur - 0.5), 2)
+            cur_start_in = round(max(0.0, min(max_start_val, float(st.session_state.get("dir_audio_start_input", work_s)))), 2)
+            st.session_state["dir_audio_start_input"] = cur_start_in
+            in_start = ar2.number_input(
+                "Start (sec)",
+                min_value=0.0,
+                max_value=round(max(0.5, track_dur - 0.5), 2),
+                step=0.5,
+                key="dir_audio_start_input",
+                help="Exact begintijdstip (in seconden) van het actieve gouden audio-bereik. Stille intro vóór dit punt blijft buiten de montage en export.",
+            )
+            min_end_val = round(min(track_dur, float(in_start) + 0.5), 2)
+            cur_end_in = round(max(min_end_val, min(track_dur, float(st.session_state.get("dir_audio_end_input", work_e)))), 2)
+            st.session_state["dir_audio_end_input"] = cur_end_in
+            in_end = ar3.number_input(
+                "Eind (sec)",
+                min_value=min_end_val,
+                max_value=round(track_dur, 2),
+                step=0.5,
+                key="dir_audio_end_input",
+                help="Exact eindtijdstip (in seconden) van het actieve gouden audio-bereik. Stille outro na dit punt blijft buiten de montage en export.",
+            )
+            if abs(float(in_start) - work_s) > 0.02 or abs(float(in_end) - work_e) > 0.02:
+                st.session_state["_pending_dir_audio_range"] = (float(in_start), float(in_end), custom_scope_label, True)
+                st.rerun()
+
+            if ar4.button(
+                "↺ Volledig",
+                key="btn_reset_audio_range",
+                use_container_width=True,
+                help="Herstelt het gouden audio-bereik terug naar de volledige lengte van de muziektrack (0.0s tot einde).",
+            ):
+                st.session_state["_last_chart_sel_sig"] = ""
+                st.session_state["_pending_dir_audio_range"] = (0.0, round(track_dur, 2), sec_names[0], True)
+                st.rerun()
+
+            audio_abs = Path(track["abs_path"]) if track.get("abs_path") else None
+            should_autoplay = bool(st.session_state.pop("_dir_autoplay_audio", False))
+            if audio_abs and audio_abs.exists():
+                audio_start = max(0, int(round(work_s)))
+                audio_end = max(audio_start + 1, int(math.ceil(work_e))) if is_partial_work else None
+                st.caption(
+                    f"🎧 Actief audio-fragment: **{chosen_scope}** · `{work_s:.1f}s – {work_e:.1f}s` "
+                    f"(duur `{work_dur:.1f}s` · `{float(track.get('bpm') or 120.0):.1f} BPM`)"
+                )
+                _render_synced_audio_player(
+                    audio_abs,
+                    audio_start=audio_start,
+                    audio_end=audio_end,
+                    autoplay=should_autoplay,
+                    track_id=track_id,
+                )
+
+            cur_takes = st.session_state.get("takes") or {}
+            cur_active_key = "A"
+            cur_tl: dict[str, Any] | None = None
+            if cur_takes:
+                cur_take_keys = list(cur_takes.keys())
+                cur_active_key = st.session_state.get("active_take_key", cur_take_keys[0])
+                if cur_active_key not in cur_takes:
+                    cur_active_key = cur_take_keys[0]
+                cur_tl = cur_takes[cur_active_key]
+
+                tl_s = float(cur_tl.get("audio_start_sec") or 0.0)
+                tl_e = float(cur_tl.get("audio_end_sec") if cur_tl.get("audio_end_sec") is not None else track_dur)
+                if abs(tl_s - work_s) > 0.35 or abs(tl_e - work_e) > 0.35:
+                    st.info(
+                        f"🟡 Het gekozen gouden bereik (`{work_s:.1f}s – {work_e:.1f}s`) wijkt af van de laatst berekende tijdlijn "
+                        f"(`{tl_s:.1f}s – {tl_e:.1f}s`). Klik op **▶ Preview Renderen & Afspelen** om direct een verse tijdlijn "
+                        "én MP4-preview voor dit bereik en deze scène te genereren."
+                    )
+
+                current_preview_sig = compute_director_preview_signature(
+                    timeline=cur_tl,
+                    audio_start_sec=work_s,
+                    audio_end_sec=work_e,
+                    settings=settings,
+                    pool_choice=frag_pool_choice,
+                    exclude_muted=frag_excl_muted,
+                    allow_cross_scene_stills=frag_allow_cross,
+                    active_take_key=cur_active_key,
+                )
+                st.session_state["_dir_current_preview_sig"] = current_preview_sig
+            else:
+                current_preview_sig = ""
+                st.session_state["_dir_current_preview_sig"] = ""
+
+            pr1, pr2 = st.columns([2.2, 1.8])
+            if pr1.button(
+                "▶ Preview Renderen & Afspelen",
+                type="primary",
+                key="btn_director_render_preview",
+                use_container_width=True,
+                help=(
+                    "De enige Preview-knop: haalt eerst de actuele clippool vers uit de database voor de nu gekozen scène "
+                    f"({frag_pool_choice}), berekent een volledig nieuwe tijdlijn met de huidige sliders voor {work_s:.1f}s – {work_e:.1f}s, "
+                    "controleert streng de scène-herkomst en rendert daarna een uniek genaamde MP4-preview."
+                ),
+            ):
+                with st.status(
+                    f"🎬 Verse tijdlijn & preview renderen voor {frag_pool_choice} ({work_s:.1f}s – {work_e:.1f}s)...",
+                    expanded=True,
+                ) as render_status:
+                    pbar = st.progress(0.0, text="Verse clippool uit database laden & tijdlijn berekenen...")
+                    rend_conn = db.get_conn()
+                    try:
+                        fresh_tl, fresh_assets_by_id, _, fresh_mode, fresh_scene_name = build_fresh_director_timeline(
+                            rend_conn,
+                            frag_pool_choice,
+                            track,
+                            settings,
+                            exclude_muted=frag_excl_muted,
+                            allow_cross_scene_stills=frag_allow_cross,
+                            audio_start_sec=work_s,
+                            audio_end_sec=work_e,
+                            filtered_ids=filtered_ids,
+                            locked_slots=st.session_state.get("locked_slots"),
+                            analyze_missing=True,
+                        )
+                    finally:
+                        rend_conn.close()
+
+                    # Harde pre-render scène-controle: bij specifieke scène uitsluitend media uit die scène
+                    if fresh_mode == "scene" and fresh_scene_name:
+                        validate_timeline_scene_membership(
+                            fresh_tl,
+                            fresh_assets_by_id,
+                            fresh_scene_name,
+                            allow_cross_scene_stills=frag_allow_cross,
+                        )
+
+                    render_take_key = cur_active_key if cur_takes else "A"
+                    # Bewaar alleen takes die bij exact dezelfde bron/scène horen
+                    clean_takes = {
+                        k: v for k, v in (st.session_state.get("takes") or {}).items()
+                        if isinstance(v, dict) and v.get("pool_choice") == frag_pool_choice
+                    }
+                    clean_takes[render_take_key] = fresh_tl
+                    st.session_state["takes"] = clean_takes
+                    st.session_state["active_take_key"] = render_take_key
+                    st.session_state["dir_shotlist_page"] = 0
+
+                    fresh_tl_hash = _compute_timeline_chart_hash(fresh_tl)
+                    out_p = config.CACHE_DIR / build_preview_video_filename(
+                        track["track_id"],
+                        fresh_scene_name or fresh_mode,
+                        fresh_tl_hash,
+                        take_key=render_take_key,
+                    )
+                    render_timeline_preview(
+                        fresh_tl,
+                        track,
+                        fresh_assets_by_id,
+                        out_p,
+                        start_sec=work_s,
+                        end_sec=work_e if is_partial_work else None,
+                        progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
+                    )
+                    fresh_sig = compute_director_preview_signature(
+                        timeline=fresh_tl,
+                        audio_start_sec=work_s,
+                        audio_end_sec=work_e,
+                        settings=settings,
+                        pool_choice=frag_pool_choice,
+                        exclude_muted=frag_excl_muted,
+                        allow_cross_scene_stills=frag_allow_cross,
+                        active_take_key=render_take_key,
+                    )
+                    st.session_state["preview_video_path"] = str(out_p)
+                    st.session_state["preview_video_sig"] = fresh_sig
+                    st.session_state["_dir_current_preview_sig"] = fresh_sig
+                    render_status.update(
+                        label=f"✅ Preview-video klaar voor {frag_pool_choice}!",
+                        state="complete",
+                    )
+                _rerun_app()
+
+            rendered_sig = str(st.session_state.get("preview_video_sig") or "")
+            preview_path = st.session_state.get("preview_video_path")
+            has_rendered_video = bool(preview_path and Path(preview_path).exists())
+            strobe_lbl = "⚡ Strobe AAN" if settings.enable_v3_flashes else "Strobe UIT"
+            if cur_tl and has_rendered_video and rendered_sig == current_preview_sig:
+                pr2.caption(
+                    f"🟢 **Pre-Render Overzicht:** {frag_pool_choice} • Take {cur_active_key} • `{work_s:.1f}–{work_e:.1f}s` • {strobe_lbl} • Preview actueel."
+                )
+            elif cur_tl and has_rendered_video:
+                pr2.caption(
+                    f"⚠️ **Pre-Render Overzicht:** {frag_pool_choice} • Take {cur_active_key} • `{work_s:.1f}–{work_e:.1f}s` • {strobe_lbl} • Wijziging gedetecteerd — klik op Preview."
+                )
+            else:
+                pr2.caption(
+                    f"🎬 **Pre-Render Overzicht:** {frag_pool_choice} • `{work_s:.1f}–{work_e:.1f}s` • {strobe_lbl} • Klaar om vers te renderen."
+                )
+
+    _render_director_controls_fragment()
+
+    # Sync latest audio range & settings after controls fragment
+    work_s, work_e = resolve_audio_range(
+        track,
+        float(st.session_state.get("dir_audio_start_sec") or 0.0),
+        float(st.session_state.get("dir_audio_end_sec") or track_dur),
+    )
+    chosen_scope = str(st.session_state.get("dir_preview_scope") or sec_names[0])
+    s_dict = dict(st.session_state.get("settings_dict") or settings_from_preset("alchemist_auto").to_dict())
+    settings = EditSettings(**s_dict)
 
     takes = st.session_state.get("takes") or {}
     saved_projects = db.list_edit_projects(conn)
 
-    # --- BLOK 3: TIJDLIJN, AUDIO-BEREIK & PREVIEW ---
+    # --- BLOK 3: TIJDLIJN & PREVIEW ---
     with st.container(border=True):
         st.markdown(
             render_category_header(
                 "preview",
                 "📊",
                 "3. Tijdlijn & Preview",
-                "Sleep horizontaal in de grafiek of kies een muzieksectie voor het gouden werk-bereik, beluister het direct en render met één knop je MP4-preview.",
+                "Gecachete Multi-Track Tijdlijn (sleep horizontaal om audio-bereik te kiezen), Take-selectie, projectopslag en de actuele MP4-previewspeler.",
             ),
             unsafe_allow_html=True,
         )
@@ -963,7 +1529,7 @@ def render_tab_director(
         if takes:
             take_keys = list(takes.keys())
             if len(take_keys) > 1:
-                st.session_state["active_take_key"] = st.radio(
+                chosen_take = st.radio(
                     "Kies Regisseur-Take",
                     take_keys,
                     index=take_keys.index(st.session_state.get("active_take_key", "A")) if st.session_state.get("active_take_key") in take_keys else 0,
@@ -971,94 +1537,38 @@ def render_tab_director(
                     format_func=lambda k: f"Take {k} ({takes[k]['summary']['total_cuts']} cuts • gem. {takes[k]['summary']['avg_cut_sec']}s)",
                     help="Schakel tussen Take A (jouw instellingen), Take B (alternatief ritme) en Take C (sterker contrast) om de beste montage te kiezen.",
                 )
+                if chosen_take != st.session_state.get("active_take_key"):
+                    st.session_state["active_take_key"] = chosen_take
+                    st.session_state["dir_shotlist_page"] = 0
+                    _rerun_app()
             active_key = st.session_state.get("active_take_key", take_keys[0])
+            if active_key not in takes:
+                active_key = take_keys[0]
             timeline = takes[active_key]
             summ = timeline["summary"]
 
             sm1, sm2, sm3, sm4, sm5 = st.columns(5)
             sm1.metric("Totaal Cuts", summ["total_cuts"], help="Aantal opeenvolgende V1-clips binnen het actieve audio-bereik.")
             sm2.metric("Gem. Clipduur", f"{summ['avg_cut_sec']}s", help="Gemiddelde duur per V1-clip over het actieve audio-bereik.")
-            sm3.metric("Stills Aandeel", f"{summ['stills_pct']}%", help="Percentage foto-stills over V1-slots én V3 Strobe-flashes samen.")
-            sm4.metric("Strobe Cuts", summ["strobe_cuts"], help="Totaal aantal ritmische strobe-bursts en V3 Strobe-flashes.")
+            sm3.metric("Stills Aandeel", f"{summ['stills_pct']}%", help="Percentage foto-stills in de hoofdtijdlijn (V1 incl. Strobe-stills).")
+            sm4.metric("Strobe Cuts", summ["strobe_cuts"], help="Totaal aantal ritmische strobe-bursts en Strobe-still cuts.")
             sm5.metric("Unieke Clips/Stills", summ.get("unique_assets_used", 0), help="Aantal unieke media-bestanden (clips + stills) gebruikt in deze montage.")
 
-        # Golden audio selection controls: Section dropdown + linked Start/End seconds + Reset
-        if st.session_state.get("dir_preview_scope") not in sec_names:
-            st.session_state["dir_preview_scope"] = sec_names[0]
-
-        ar1, ar2, ar3, ar4 = st.columns([2.2, 1.0, 1.0, 0.9])
-        chosen_scope = ar1.selectbox(
-            "Preview Bereik (Actief Audio-Fragment)",
-            sec_names,
-            key="dir_preview_scope",
-            help=(
-                "Kies de volledige track, één specifieke muzieksectie (bijv. Intro, Build-up of Drop) of sleep direct "
-                "horizontaal op de grafiek. De audiospeler start meteen automatisch op het beginpunt, en dit gouden "
-                "bereik wordt gebruikt voor zowel tijdlijn-generatie, preview-render als export."
-            ),
-        )
-
-        # Detect Preview Bereik dropdown switch -> sync golden bounds & trigger immediate autoplay
-        last_scope = str(st.session_state.get("_last_dir_preview_scope") or "")
-        if chosen_scope != last_scope:
-            st.session_state["_last_dir_preview_scope"] = chosen_scope
-            if chosen_scope in scope_bounds:
-                ns, ne = scope_bounds[chosen_scope]
-                st.session_state["_last_chart_sel_sig"] = ""
-                st.session_state["_pending_dir_audio_range"] = (ns, ne, chosen_scope, True)
-                st.rerun()
-
-        # Keep bound session keys clamped within [0.0, track_dur] before number_input renders
-        max_start_val = round(max(0.0, track_dur - 0.5), 2)
-        cur_start_in = round(max(0.0, min(max_start_val, float(st.session_state.get("dir_audio_start_input", work_s)))), 2)
-        st.session_state["dir_audio_start_input"] = cur_start_in
-        in_start = ar2.number_input(
-            "Start (sec)",
-            min_value=0.0,
-            max_value=round(max(0.5, track_dur - 0.5), 2),
-            step=0.5,
-            key="dir_audio_start_input",
-            help="Exact begintijdstip (in seconden) van het actieve gouden audio-bereik. Stille intro vóór dit punt blijft buiten de montage en export.",
-        )
-        min_end_val = round(min(track_dur, float(in_start) + 0.5), 2)
-        cur_end_in = round(max(min_end_val, min(track_dur, float(st.session_state.get("dir_audio_end_input", work_e)))), 2)
-        st.session_state["dir_audio_end_input"] = cur_end_in
-        in_end = ar3.number_input(
-            "Eind (sec)",
-            min_value=min_end_val,
-            max_value=round(track_dur, 2),
-            step=0.5,
-            key="dir_audio_end_input",
-            help="Exact eindtijdstip (in seconden) van het actieve gouden audio-bereik. Stille outro na dit punt blijft buiten de montage en export.",
-        )
-        if abs(float(in_start) - work_s) > 0.02 or abs(float(in_end) - work_e) > 0.02:
-            st.session_state["_pending_dir_audio_range"] = (float(in_start), float(in_end), custom_scope_label, True)
-            st.rerun()
-
-        if ar4.button(
-            "↺ Volledig",
-            key="btn_reset_audio_range",
-            use_container_width=True,
-            help="Herstelt het gouden audio-bereik terug naar de volledige lengte van de muziektrack (0.0s tot einde).",
-        ):
-            st.session_state["_last_chart_sel_sig"] = ""
-            st.session_state["_pending_dir_audio_range"] = (0.0, round(track_dur, 2), sec_names[0], True)
-            st.rerun()
-
-        work_dur = max(0.0, work_e - work_s)
-        is_partial_work = (work_s > 0.05) or (work_e < track_dur - 0.05)
-
-        # Interactive Plotly timeline chart with golden working range + horizontal drag-select
+        # Cached interactive Plotly timeline chart with golden working range + horizontal drag-select
         highlight_lbl = (
             f"🟡 {chosen_scope} ({work_s:.1f}–{work_e:.1f}s)"
             if chosen_scope not in ("Volledige Tijdlijn", custom_scope_label)
             else f"🟡 Actief Bereik ({work_s:.1f}–{work_e:.1f}s)"
         )
-        fig_nle = plot_nle_timeline(
-            timeline,
-            track,
-            highlight_range=(work_s, work_e),
+        tl_hash = _compute_timeline_chart_hash(timeline)
+        fig_nle = _get_cached_nle_timeline(
+            track_id=track_id,
+            work_s=round(work_s, 2),
+            work_e=round(work_e, 2),
+            timeline_hash=tl_hash,
             highlight_label=highlight_lbl,
+            _timeline=timeline,
+            _track=track,
         )
         chart_ver = int(st.session_state.get("_dir_chart_ver") or 0)
         if fig_nle is not None:
@@ -1085,21 +1595,9 @@ def render_tab_director(
                         custom_scope_label,
                         True,
                     )
-                    st.rerun()
+                    _rerun_app()
         else:
             st.warning("Grafiek vereist 'plotly'. Start via Open_Video-Vault.command of draai: ~/setup_ai_video_vault_mac.sh --reinstall-pip")
-
-        # Synced audio playbar — auto-plays immediately when Preview Bereik or chart selection changes
-        audio_abs = Path(track["abs_path"]) if track.get("abs_path") else None
-        should_autoplay = bool(st.session_state.pop("_dir_autoplay_audio", False))
-        if audio_abs and audio_abs.exists():
-            audio_start = max(0, int(round(work_s)))
-            audio_end = max(audio_start + 1, int(math.ceil(work_e))) if is_partial_work else None
-            st.caption(
-                f"🎧 Actief audio-fragment: **{chosen_scope}** · `{work_s:.1f}s – {work_e:.1f}s` "
-                f"(duur `{work_dur:.1f}s` · `{float(track.get('bpm') or 120.0):.1f} BPM`)"
-            )
-            _render_synced_audio_player(audio_abs, audio_start=audio_start, audio_end=audio_end, autoplay=should_autoplay)
 
         if not timeline:
             if saved_projects:
@@ -1124,24 +1622,13 @@ def render_tab_director(
                         st.session_state["active_take_key"] = "A"
                         if loaded.get("track_id"):
                             st.session_state["active_track_id"] = loaded["track_id"]
-                        st.rerun()
+                        _rerun_app()
             st.info(
                 "Sleep hierboven over de grafiek (of kies een muzieksectie) om het gouden audio-bereik te bepalen, "
                 "en klik daarna op **✨ Automate Everything (Bereken Tijdlijn)** in Blok 2!"
             )
             return
 
-        # Check whether the active timeline covers the currently selected golden audio range
-        tl_s = float(timeline.get("audio_start_sec") or 0.0)
-        tl_e = float(timeline.get("audio_end_sec") if timeline.get("audio_end_sec") is not None else track_dur)
-        if abs(tl_s - work_s) > 0.35 or abs(tl_e - work_e) > 0.35:
-            st.info(
-                f"🟡 Het gekozen gouden bereik (`{work_s:.1f}s – {work_e:.1f}s`) wijkt af van de laatst berekende tijdlijn "
-                f"(`{tl_s:.1f}s – {tl_e:.1f}s`). Klik in Blok 2 op **✨ Automate Everything** om de tijdlijn op dit exacte "
-                "bereik te herberekenen, of klik hieronder op **▶ Preview Renderen & Afspelen**."
-            )
-
-        # Compute fingerprint for current timeline + golden range to detect stale rendered previews
         current_preview_sig = compute_director_preview_signature(
             timeline=timeline,
             audio_start_sec=work_s,
@@ -1153,49 +1640,16 @@ def render_tab_director(
             active_take_key=active_key,
         )
 
-        # SINGLE unified Preview button + Project name
-        pr1, pr2 = st.columns([2.2, 1.8])
-        if pr1.button(
-            "▶ Preview Renderen & Afspelen",
-            type="primary",
-            key="btn_director_render_preview",
-            use_container_width=True,
-            help=(
-                "De enige Preview-knop: rendert een actuele MP4-preview voor het gouden audio-bereik "
-                f"({work_s:.1f}s – {work_e:.1f}s) op basis van de huidige tijdlijn en toont de video direct hieronder."
-            ),
-        ):
-            out_p = config.CACHE_DIR / f"preview_{track['track_id']}_{active_key}.mp4"
-            with st.status(
-                f"🎬 Preview renderen ({work_s:.1f}s – {work_e:.1f}s)...",
-                expanded=True,
-            ) as render_status:
-                pbar = st.progress(0.0, text="Clips en stills samenstellen...")
-                render_timeline_preview(
-                    timeline,
-                    track,
-                    assets_by_id,
-                    out_p,
-                    start_sec=work_s,
-                    end_sec=work_e if is_partial_work else None,
-                    progress_cb=lambda f, msg: pbar.progress(min(1.0, max(0.0, f)), text=msg),
-                )
-                st.session_state["preview_video_path"] = str(out_p)
-                st.session_state["preview_video_sig"] = current_preview_sig
-                render_status.update(label="✅ Preview-video klaar!", state="complete")
-            st.rerun()
-
-        proj_name = pr2.text_input(
+        # Project name + Save & Load montage projects
+        pn_col, ps1, ps2, ps3 = st.columns([1.8, 1.5, 1.6, 0.9])
+        proj_name = pn_col.text_input(
             "Projectnaam",
             value=st.session_state.get("project_name", "AI_Music_Video_01"),
             help="Naam waaronder deze montage-tijdlijn en takes worden opgeslagen in de database en geëxporteerd naar DaVinci Resolve.",
         )
         st.session_state["project_name"] = proj_name
-
-        # Save & Load montage projects
-        ps1, ps2, ps3 = st.columns([1.4, 1.8, 1.0])
         if ps1.button(
-            "💾 Montage-Project Opslaan in Database",
+            "💾 Project Opslaan",
             use_container_width=True,
             help="Slaat de huidige tijdlijn, alle gegenereerde A/B/C takes en instellingen op onder bovenstaande projectnaam.",
         ):
@@ -1235,7 +1689,7 @@ def render_tab_director(
                 st.session_state["active_take_key"] = "A"
                 if loaded.get("track_id"):
                     st.session_state["active_track_id"] = loaded["track_id"]
-                st.rerun()
+                _rerun_app()
 
         # Clear up-to-date vs stale preview indicator directly above the video player
         preview_path = st.session_state.get("preview_video_path")
@@ -1249,7 +1703,7 @@ def render_tab_director(
                 )
             else:
                 st.caption(
-                    f"🟢 **Preview is actueel** voor Take {active_key} (`{work_s:.1f}s – {work_e:.1f}s`)."
+                    f"🟢 **Preview is actueel** voor **{pool_choice}** · Take {active_key} (`{work_s:.1f}s – {work_e:.1f}s`)."
                 )
             st.video(preview_path)
         else:
@@ -1257,100 +1711,155 @@ def render_tab_director(
                 "🎬 Tijdlijn staat klaar — klik op **▶ Preview Renderen & Afspelen** om de MP4-preview voor het gouden audio-bereik te renderen."
             )
 
-    # Interactive Shot-List Inspector & Swapper
-    with st.expander("🎞️ Shot-List Inspector — Wissel Clips, Pas Still-Beweging aan of Lock Slots", expanded=False):
-        st.caption(
-            "📊 "
-            + format_shotlist_diversity_line(
-                timeline,
-                pool_videos=n_v,
-                pool_stills=max(n_i, len(strobe_stills)),
-                muted_skipped=muted_skipped,
-            )
-        )
-        asset_id_list = [a["file_id"] for a in all_assets]
-        asset_label_map = {a["file_id"]: f"{a['filename']} ({'Still' if a['media_type']=='image' else 'Video'})" for a in all_assets}
-        for s in timeline["slots"]:
-            idx = s["slot_idx"]
-            is_still_slot = str(s.get("v1_media_type") or "").strip().lower() in ("image", "still", "photo")
-            is_strobe_still = is_still_slot and bool(s.get("is_strobe_still") or s.get("is_strobe_burst"))
-            strobe_tag = (
-                " <span style='color:#f472b6;font-weight:600;'>(Still • Strobe)</span>"
-                if is_strobe_still
-                else (" <span style='color:#22d3ee;font-weight:600;'>(Still)</span>" if is_still_slot else "")
-            )
-            with st.container(border=True):
-                sc1, sc2, sc3, sc4, sc5 = st.columns([1.2, 2.2, 1.8, 1.2, 1.0])
-                sc1.markdown(
-                    f"**#{idx+1}** `{s['start_sec']:.2f}–{s['end_sec']:.2f}s`{strobe_tag}  \n"
-                    f"<span style='font-size:0.76rem;color:#d4cef2;'>{s['section_name']} • E:{s['energy']}</span>",
-                    unsafe_allow_html=True,
+    # --- FRAGMENT 2: GEPAGINEERDE SHOT-LIST INSPECTOR (25 slots/pagina) ---
+    @_st_fragment
+    def _render_shotlist_inspector_fragment() -> None:
+        cur_takes = st.session_state.get("takes") or {}
+        cur_ak = st.session_state.get("active_take_key", active_key)
+        cur_tl = cur_takes.get(cur_ak) or timeline
+        if not cur_tl:
+            return
+        all_slots = cur_tl.get("slots") or []
+        with st.expander("🎞️ Shot-List Inspector — Wissel Clips, Pas Still-Beweging aan of Lock Slots", expanded=False):
+            st.caption(
+                "📊 "
+                + format_shotlist_diversity_line(
+                    cur_tl,
+                    pool_videos=n_v,
+                    pool_stills=max(n_i, len(strobe_stills)),
+                    muted_skipped=muted_skipped,
                 )
-                cur_fid = s["v1_file_id"]
-                new_fid = sc2.selectbox(
-                    "V1 Clip",
-                    asset_id_list,
-                    index=asset_id_list.index(cur_fid) if cur_fid in asset_id_list else 0,
-                    format_func=lambda k, _cf=cur_fid, _ss=is_strobe_still: (
-                        f"{assets_by_id[k]['filename']} (Still • Strobe)"
-                        if (_ss and k == _cf and k in assets_by_id)
-                        else asset_label_map.get(k, k)
-                    ),
-                    key=f"slot_pick_{active_key}_{idx}",
-                    label_visibility="collapsed",
-                    help="Kies handmatig een andere clip of still voor dit tijdslot (het slot wordt automatisch gelockt).",
-                )
-                if new_fid != cur_fid:
-                    updated = override_slot_clip(timeline, idx, assets_by_id[new_fid])
-                    st.session_state["takes"][active_key] = updated
-                    st.session_state["locked_slots"][idx] = updated["slots"][idx]
-                    st.rerun()
+            )
+            cur_page = int(st.session_state.get("dir_shotlist_page") or 0)
+            page_slots, cur_page, total_pages, start_offset = paginate_slots(
+                all_slots, page_idx=cur_page, page_size=SHOTLIST_PAGE_SIZE
+            )
+            st.session_state["dir_shotlist_page"] = cur_page
 
-                if s["v1_media_type"] == "image":
-                    pkeys = list(STILL_MOTION_PROFILES.keys())
-                    cur_mp = s.get("v1_still_motion") if s.get("v1_still_motion") in pkeys else "drift_push_in"
-                    new_mp = sc3.selectbox(
-                        "Still Motion",
-                        pkeys,
-                        index=pkeys.index(cur_mp),
-                        format_func=lambda k: STILL_MOTION_PROFILES[k]["label"],
-                        key=f"slot_still_{active_key}_{idx}",
-                        label_visibility="collapsed",
-                        help="Kies het specifieke Ken Burns / camerabewegingsprofiel voor deze still.",
-                    )
-                    if new_mp != cur_mp:
-                        timeline["slots"][idx]["v1_still_motion"] = new_mp
-                        timeline["slots"][idx]["locked"] = True
-                        st.session_state["locked_slots"][idx] = timeline["slots"][idx]
-                        st.rerun()
-                else:
-                    sc3.caption(f"In: {s.get('v1_in_sec',0):.2f}s • Snelheid: {s.get('v1_speed',1.0):.2f}x")
-
-                if s.get("v2_filename"):
-                    if sc4.button(
-                        f"⇄ Swap V2 ({s['v2_filename'][:14]})",
-                        key=f"swap_{active_key}_{idx}",
-                        use_container_width=True,
-                        help="Wisselt de V1-clip om met het V2 runner-up alternatief en lockt dit slot.",
-                    ):
-                        updated = swap_slot_with_v2(timeline, idx)
-                        st.session_state["takes"][active_key] = updated
-                        st.session_state["locked_slots"][idx] = updated["slots"][idx]
-                        st.rerun()
-                else:
-                    sc4.caption("Geen V2")
-
-                is_lk = bool(s.get("locked"))
-                if sc5.button(
-                    "🔓 Unlock" if is_lk else "🔒 Lock",
-                    key=f"lk_{active_key}_{idx}",
+            if total_pages > 1:
+                pg1, pg2, pg3 = st.columns([1.0, 2.4, 1.0])
+                if pg1.button(
+                    "◀ Vorige",
+                    key=f"sl_prev_{cur_ak}",
+                    disabled=(cur_page <= 0),
                     use_container_width=True,
-                    help="Zet dit slot vast zodat het bij een volgende generatie exact behouden blijft, of ontgrendel het weer.",
+                    help="Ga naar de vorige pagina van 25 slots in de Shot-List Inspector.",
                 ):
-                    if is_lk:
-                        timeline["slots"][idx]["locked"] = False
-                        st.session_state["locked_slots"].pop(idx, None)
-                    else:
-                        timeline["slots"][idx]["locked"] = True
-                        st.session_state["locked_slots"][idx] = timeline["slots"][idx]
+                    st.session_state["dir_shotlist_page"] = max(0, cur_page - 1)
                     st.rerun()
+
+                page_labels = [
+                    f"Pagina {p + 1} / {total_pages} (slots #{p * SHOTLIST_PAGE_SIZE + 1}–#{min(len(all_slots), (p + 1) * SHOTLIST_PAGE_SIZE)})"
+                    for p in range(total_pages)
+                ]
+                chosen_page = pg2.selectbox(
+                    "Shot-List Pagina",
+                    list(range(total_pages)),
+                    index=cur_page,
+                    format_func=lambda p: page_labels[p],
+                    key=f"sl_page_sel_{cur_ak}",
+                    label_visibility="collapsed",
+                    help="Blader in compacte pagina's van 25 slots door de tijdlijn zodat de browser altijd vlot blijft.",
+                )
+                if int(chosen_page) != cur_page:
+                    st.session_state["dir_shotlist_page"] = int(chosen_page)
+                    st.rerun()
+
+                if pg3.button(
+                    "Volgende ▶",
+                    key=f"sl_next_{cur_ak}",
+                    disabled=(cur_page >= total_pages - 1),
+                    use_container_width=True,
+                    help="Ga naar de volgende pagina van 25 slots in de Shot-List Inspector.",
+                ):
+                    st.session_state["dir_shotlist_page"] = min(total_pages - 1, cur_page + 1)
+                    st.rerun()
+
+            asset_id_list = [a["file_id"] for a in all_assets]
+            asset_label_map = {a["file_id"]: f"{a['filename']} ({'Still' if a['media_type']=='image' else 'Video'})" for a in all_assets}
+            for s in page_slots:
+                idx = s["slot_idx"]
+                is_still_slot = str(s.get("v1_media_type") or "").strip().lower() in ("image", "still", "photo")
+                is_strobe_still = is_still_slot and bool(s.get("is_strobe_still") or s.get("is_strobe_burst"))
+                strobe_tag = (
+                    " <span style='color:#f472b6;font-weight:600;'>(Still • Strobe)</span>"
+                    if is_strobe_still
+                    else (" <span style='color:#22d3ee;font-weight:600;'>(Still)</span>" if is_still_slot else "")
+                )
+                with st.container(border=True):
+                    sc1, sc2, sc3, sc4, sc5 = st.columns([1.2, 2.2, 1.8, 1.2, 1.0])
+                    sc1.markdown(
+                        f"**#{idx+1}** `{s['start_sec']:.2f}–{s['end_sec']:.2f}s`{strobe_tag}  \n"
+                        f"<span style='font-size:0.76rem;color:#d4cef2;'>{s['section_name']} • E:{s['energy']}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    cur_fid = s["v1_file_id"]
+                    new_fid = sc2.selectbox(
+                        "V1 Clip",
+                        asset_id_list,
+                        index=asset_id_list.index(cur_fid) if cur_fid in asset_id_list else 0,
+                        format_func=lambda k, _cf=cur_fid, _ss=is_strobe_still: (
+                            f"{assets_by_id[k]['filename']} (Still • Strobe)"
+                            if (_ss and k == _cf and k in assets_by_id)
+                            else asset_label_map.get(k, k)
+                        ),
+                        key=f"slot_pick_{cur_ak}_{idx}",
+                        label_visibility="collapsed",
+                        help="Kies handmatig een andere clip of still voor dit tijdslot (het slot wordt automatisch gelockt).",
+                    )
+                    if new_fid != cur_fid:
+                        updated = override_slot_clip(cur_tl, idx, assets_by_id[new_fid])
+                        st.session_state["takes"][cur_ak] = updated
+                        st.session_state["locked_slots"][idx] = updated["slots"][idx]
+                        _rerun_app()
+
+                    if is_still_slot:
+                        pkeys = list(STILL_MOTION_PROFILES.keys())
+                        cur_mp = s.get("v1_still_motion") if s.get("v1_still_motion") in pkeys else "drift_push_in"
+                        new_mp = sc3.selectbox(
+                            "Still Motion",
+                            pkeys,
+                            index=pkeys.index(cur_mp),
+                            format_func=lambda k: STILL_MOTION_PROFILES[k]["label"],
+                            key=f"slot_still_{cur_ak}_{idx}",
+                            label_visibility="collapsed",
+                            help="Kies het specifieke Ken Burns / camerabewegingsprofiel voor deze still.",
+                        )
+                        if new_mp != cur_mp:
+                            cur_tl["slots"][idx]["v1_still_motion"] = new_mp
+                            cur_tl["slots"][idx]["locked"] = True
+                            st.session_state["locked_slots"][idx] = cur_tl["slots"][idx]
+                            _rerun_app()
+                    else:
+                        sc3.caption(f"In: {s.get('v1_in_sec',0):.2f}s • Snelheid: {s.get('v1_speed',1.0):.2f}x")
+
+                    if s.get("v2_filename"):
+                        if sc4.button(
+                            f"⇄ Swap V2 ({s['v2_filename'][:14]})",
+                            key=f"swap_{cur_ak}_{idx}",
+                            use_container_width=True,
+                            help="Wisselt de V1-clip om met het V2 runner-up alternatief en lockt dit slot.",
+                        ):
+                            updated = swap_slot_with_v2(cur_tl, idx)
+                            st.session_state["takes"][cur_ak] = updated
+                            st.session_state["locked_slots"][idx] = updated["slots"][idx]
+                            _rerun_app()
+                    else:
+                        sc4.caption("Geen V2")
+
+                    is_lk = bool(s.get("locked"))
+                    if sc5.button(
+                        "🔓 Unlock" if is_lk else "🔒 Lock",
+                        key=f"lk_{cur_ak}_{idx}",
+                        use_container_width=True,
+                        help="Zet dit slot vast zodat het bij een volgende generatie exact behouden blijft, of ontgrendel het weer.",
+                    ):
+                        if is_lk:
+                            cur_tl["slots"][idx]["locked"] = False
+                            st.session_state["locked_slots"].pop(idx, None)
+                        else:
+                            cur_tl["slots"][idx]["locked"] = True
+                            st.session_state["locked_slots"][idx] = cur_tl["slots"][idx]
+                        _rerun_app()
+
+    _render_shotlist_inspector_fragment()

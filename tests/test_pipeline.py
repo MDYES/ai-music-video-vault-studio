@@ -3164,6 +3164,310 @@ console.log("NLE_JS_SMOKE_OK");
         self.assertTrue(out_mp4.exists())
         self.assertGreater(out_mp4.stat().st_size, 3000)
 
+    def test_31_director_fragments_caching_pagination_and_stale_css(self) -> None:
+        """Verify @st.fragment isolation, @st.cache_data audio/Plotly caching, 25-slot pagination, and anti-black-flash CSS."""
+        import io
+        import wave
+        import ui_theme
+        from ui import tab_director
+
+        # 1. Anti-black-flash CSS rule in ui_theme.OBSIDIAN_AURORA_CSS
+        self.assertIn('[data-stale="true"]', ui_theme.OBSIDIAN_AURORA_CSS)
+        self.assertIn("opacity: 0.90 !important;", ui_theme.OBSIDIAN_AURORA_CSS)
+        self.assertIn("transition: opacity 0.12s ease !important;", ui_theme.OBSIDIAN_AURORA_CSS)
+
+        # 2. Fragment isolation, cache_data decorators, and Pre-Render Overzicht present in ui/tab_director.py
+        dir_src = (Path(__file__).resolve().parent.parent / "ui" / "tab_director.py").read_text(encoding="utf-8")
+        self.assertIn("@_st_fragment", dir_src)
+        self.assertIn("@_st_cache_data", dir_src)
+        self.assertIn("def _render_director_controls_fragment", dir_src)
+        self.assertIn("def _render_shotlist_inspector_fragment", dir_src)
+        self.assertIn("Pre-Render Overzicht", dir_src)
+        self.assertEqual(tab_director.SHOTLIST_PAGE_SIZE, 25)
+
+        # 3. Cached audio payload trimming for WAV ranges (start=2s, end=5s)
+        wav_path = self.paths["beat_wav"]
+        full_size = wav_path.stat().st_size
+        full_bytes, full_mime, full_trimmed = tab_director._load_cached_audio_payload(
+            track_id="trk_cache_test",
+            abs_path_str=str(wav_path),
+            file_mtime=round(wav_path.stat().st_mtime, 3),
+            audio_start=0,
+            audio_end=None,
+        )
+        self.assertEqual(full_mime, "audio/wav")
+        self.assertFalse(full_trimmed)
+        self.assertEqual(len(full_bytes), full_size)
+
+        trim_bytes, trim_mime, is_trimmed = tab_director._load_cached_audio_payload(
+            track_id="trk_cache_test",
+            abs_path_str=str(wav_path),
+            file_mtime=round(wav_path.stat().st_mtime, 3),
+            audio_start=2,
+            audio_end=5,
+        )
+        self.assertEqual(trim_mime, "audio/wav")
+        self.assertTrue(is_trimmed)
+        self.assertLess(len(trim_bytes), full_size)
+        with wave.open(io.BytesIO(trim_bytes), "rb") as wf:
+            dur = wf.getnframes() / float(wf.getframerate())
+            self.assertAlmostEqual(dur, 3.0, delta=0.15)
+
+        # 4. Lightweight timeline hash + cached Plotly figure generation
+        mock_track = {
+            "track_id": "trk_plot_cache",
+            "duration_sec": 30.0,
+            "bpm": 120.0,
+            "energy_curve": [{"t": float(t), "v": 6.0} for t in range(31)],
+            "sections": [{"name": "Drop", "start": 10.0, "end": 25.0}],
+        }
+        mock_tl_a = {
+            "slots": [
+                {
+                    "slot_idx": 0,
+                    "start_sec": 10.0,
+                    "end_sec": 12.0,
+                    "duration_sec": 2.0,
+                    "v1_file_id": "v1",
+                    "v1_filename": "clip_a.mp4",
+                    "v1_media_type": "video",
+                    "v1_in_sec": 0.0,
+                    "v2_file_id": "v2",
+                    "v2_filename": "clip_b.mp4",
+                    "transition_in": "hard_cut",
+                    "energy": 7.5,
+                    "section_name": "Drop",
+                }
+            ],
+            "v3_flashes": [],
+        }
+        mock_tl_b = {
+            "slots": [dict(mock_tl_a["slots"][0], v1_file_id="v9", v1_filename="clip_z.mp4")],
+            "v3_flashes": [],
+        }
+        h_a1 = tab_director._compute_timeline_chart_hash(mock_tl_a)
+        h_a2 = tab_director._compute_timeline_chart_hash(mock_tl_a)
+        h_b = tab_director._compute_timeline_chart_hash(mock_tl_b)
+        self.assertEqual(h_a1, h_a2)
+        self.assertNotEqual(h_a1, h_b)
+        self.assertEqual(tab_director._compute_timeline_chart_hash(None), "empty")
+
+        fig = tab_director._get_cached_nle_timeline(
+            track_id="trk_plot_cache",
+            work_s=10.0,
+            work_e=25.0,
+            timeline_hash=h_a1,
+            highlight_label="🟡 Drop (10.0–25.0s)",
+            _timeline=mock_tl_a,
+            _track=mock_track,
+        )
+        self.assertIsNotNone(fig)
+        self.assertGreaterEqual(len(fig.data), 2)
+
+        # 5. Shot-List Inspector pagination: 138 slots -> 6 pages of 25 slots, clamping out-of-range page index
+        slots_138 = [{"slot_idx": i} for i in range(138)]
+        p0, c0, tot0, s0 = tab_director.paginate_slots(slots_138, 0, 25)
+        self.assertEqual((len(p0), c0, tot0, s0), (25, 0, 6, 0))
+        p5, c5, tot5, s5 = tab_director.paginate_slots(slots_138, 5, 25)
+        self.assertEqual((len(p5), c5, tot5, s5), (13, 5, 6, 125))
+        p_clamp, c_clamp, tot_clamp, _ = tab_director.paginate_slots(slots_138, 99, 25)
+        self.assertEqual((len(p_clamp), c_clamp, tot_clamp), (13, 5, 6))
+        p_neg, c_neg, _, _ = tab_director.paginate_slots(slots_138, -3, 25)
+        self.assertEqual((len(p_neg), c_neg), (25, 0))
+        p_empty, c_empty, tot_empty, s_empty = tab_director.paginate_slots([], 0, 25)
+        self.assertEqual((len(p_empty), c_empty, tot_empty, s_empty), (0, 0, 1, 0))
+
+    def test_32_scene_switch_wipes_state_and_renders_exclusively_new_scene(self) -> None:
+        """Verify switching forrestlanding -> fallingclouds wipes stale takes/preview and rebuilds+renders 100% fallingclouds."""
+        import copy
+        import shutil
+        import db
+        import edit_engine
+        import preview_renderer
+        from ui import tab_director
+
+        conn = db.get_conn()
+        try:
+            # Ensure both scenes exist in DB
+            db.create_scene(conn, "forrestlanding")
+            db.create_scene(conn, "fallingclouds")
+            base_assets = db.fetch_assets(conn)
+            v_proto = next(a for a in base_assets if a.get("media_type") != "image")
+            i_proto = next(a for a in base_assets if a.get("media_type") == "image")
+
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(media_assets)").fetchall()]
+
+            def _clone_to_scene(proto: dict, fid: str, fname: str, scene_name: str, muted: int = 0) -> None:
+                src_p = self.vault_dir / proto["rel_path"]
+                dst_rel = f"scenes/{scene_name}/{fname}"
+                dst_p = self.vault_dir / dst_rel
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                if not dst_p.exists():
+                    shutil.copyfile(src_p, dst_p)
+                rec = copy.deepcopy(proto)
+                rec["file_id"] = fid
+                rec["filename"] = fname
+                rec["rel_path"] = dst_rel
+                rec["scene_label"] = scene_name
+                rec["sort_order"] = 0
+                rec["preview_muted"] = muted
+                rec["analyzed_at"] = rec.get("analyzed_at") or "2026-12-12T16:00:00"
+                insert_cols = [c for c in cols if c in rec]
+                placeholders = ", ".join("?" for _ in insert_cols)
+                col_list = ", ".join(insert_cols)
+                conn.execute(
+                    f"INSERT OR REPLACE INTO media_assets ({col_list}) VALUES ({placeholders})",
+                    [rec[c] for c in insert_cols],
+                )
+
+            # Populate forrestlanding: 2 videos + 2 stills
+            for idx in range(2):
+                _clone_to_scene(v_proto, f"t32_fl_v{idx}", f"t32_fl_v{idx}.mp4", "forrestlanding")
+                _clone_to_scene(i_proto, f"t32_fl_i{idx}", f"t32_fl_i{idx}.png", "forrestlanding")
+
+            # Populate fallingclouds: 2 videos + 2 active stills + 1 muted still
+            for idx in range(2):
+                _clone_to_scene(v_proto, f"t32_fc_v{idx}", f"t32_fc_v{idx}.mp4", "fallingclouds")
+                _clone_to_scene(i_proto, f"t32_fc_i{idx}", f"t32_fc_i{idx}.png", "fallingclouds")
+            _clone_to_scene(i_proto, "t32_fc_muted", "t32_fc_muted.png", "fallingclouds", muted=1)
+            conn.commit()
+
+            track = {
+                "track_id": "t32_scene_switch_trk",
+                "filename": "beat_wav.wav",
+                "abs_path": str(self.paths["beat_wav"]),
+                "duration_sec": 16.0,
+                "bpm": 124.0,
+                "is_beat_driven": True,
+                "beats": [round(i * 0.4839, 4) for i in range(34)],
+                "downbeats": [round(i * 1.9355, 4) for i in range(9)],
+                "phrases": [0.0, 8.0, 16.0],
+                "energy_curve": [{"t": float(t), "v": 7.5} for t in range(17)],
+                "percussive_curve": [{"t": float(t), "v": 7.0} for t in range(17)],
+                "harmonic_curve": [{"t": float(t), "v": 6.0} for t in range(17)],
+                "sections": [{"name": "Drop", "start": 0.0, "end": 16.0}],
+            }
+
+            # Step 1: Select forrestlanding, build timeline & render preview
+            state: dict = {}
+            changed_init = tab_director.sync_director_scene_state(
+                state, "Scène: forrestlanding", "scene", "forrestlanding"
+            )
+            self.assertFalse(changed_init)
+            self.assertEqual(state["director_last_scene"], "Scène: forrestlanding")
+
+            s_fl = edit_engine.settings_from_preset("alchemist_auto")
+            tl_fl, assets_fl, _, mode_fl, name_fl = tab_director.build_fresh_director_timeline(
+                conn,
+                "Scène: forrestlanding",
+                track,
+                s_fl,
+                exclude_muted=True,
+                allow_cross_scene_stills=False,
+                audio_start_sec=0.0,
+                audio_end_sec=4.0,
+                analyze_missing=False,
+            )
+            self.assertEqual((mode_fl, name_fl), ("scene", "forrestlanding"))
+            fl_ids = {sl["v1_file_id"] for sl in tl_fl["slots"]}
+            self.assertTrue(fl_ids)
+            self.assertTrue(all(assets_fl[fid]["scene_label"] == "forrestlanding" for fid in fl_ids))
+
+            fl_hash = tab_director._compute_timeline_chart_hash(tl_fl)
+            fl_mp4 = self.config.CACHE_DIR / tab_director.build_preview_video_filename(
+                track["track_id"], "forrestlanding", fl_hash, take_key="A"
+            )
+            self.assertIn("forrestlanding", fl_mp4.name)
+            self.assertIn(fl_hash, fl_mp4.name)
+            preview_renderer.render_timeline_preview(
+                tl_fl, track, assets_fl, fl_mp4, start_sec=0.0, end_sec=3.0, resolution=(320, 180), fps=24.0
+            )
+            self.assertTrue(fl_mp4.exists())
+
+            # Simulate cached session_state from forrestlanding
+            state["takes"] = {"A": tl_fl}
+            state["active_take_key"] = "A"
+            state["locked_slots"] = {0: next(iter(fl_ids))}
+            state["preview_video_path"] = str(fl_mp4)
+            state["preview_video_sig"] = "sig_forrestlanding"
+            state["dir_cached_pool"] = ["stale_fl_pool"]
+
+            # Step 2: Switch to fallingclouds -> MUST wipe takes, preview, locked_slots, cached pool immediately
+            changed_sw = tab_director.sync_director_scene_state(
+                state, "Scène: fallingclouds", "scene", "fallingclouds"
+            )
+            self.assertTrue(changed_sw)
+            self.assertEqual(state["director_last_scene"], "Scène: fallingclouds")
+            self.assertEqual(state["director_active_scene_name"], "fallingclouds")
+            self.assertEqual(state["takes"], {})
+            self.assertIsNone(state["preview_video_path"])
+            self.assertEqual(state["preview_video_sig"], "")
+            self.assertEqual(state["locked_slots"], {})
+            self.assertIsNone(state["dir_cached_pool"])
+
+            # Step 3: Adjust parameters/audio and build+render fresh timeline for fallingclouds
+            s_fc = edit_engine.settings_from_preset("alchemist_auto")
+            s_fc.min_clip_sec = 0.6
+            s_fc.max_clip_sec = 1.6
+            tl_fc, assets_fc, _, mode_fc, name_fc = tab_director.build_fresh_director_timeline(
+                conn,
+                "Scène: fallingclouds",
+                track,
+                s_fc,
+                exclude_muted=True,
+                allow_cross_scene_stills=False,
+                audio_start_sec=2.0,
+                audio_end_sec=8.0,
+                analyze_missing=False,
+            )
+            self.assertEqual((mode_fc, name_fc), ("scene", "fallingclouds"))
+            self.assertGreater(len(tl_fc["slots"]), 0)
+
+            used_fc_ids = set()
+            for sl in tl_fc["slots"]:
+                used_fc_ids.add(sl["v1_file_id"])
+                if sl.get("v2_file_id"):
+                    used_fc_ids.add(sl["v2_file_id"])
+            for vf in tl_fc.get("v3_flashes") or []:
+                used_fc_ids.add(vf["file_id"])
+
+            # 0 clips/stills from forrestlanding, 0 muted items, 100% from fallingclouds
+            fl_leaks = [fid for fid in used_fc_ids if assets_fc[fid]["scene_label"] == "forrestlanding"]
+            self.assertEqual(fl_leaks, [], f"Foreign forrestlanding media leaked: {fl_leaks}")
+            self.assertNotIn("t32_fc_muted", used_fc_ids)
+            self.assertTrue(
+                all(assets_fc[fid]["scene_label"] == "fallingclouds" for fid in used_fc_ids),
+                f"Expected 100% fallingclouds media, got: {[(fid, assets_fc[fid]['scene_label']) for fid in used_fc_ids]}",
+            )
+
+            # Unique MP4 filename with fallingclouds + timeline hash and real MP4 render
+            fc_hash = tab_director._compute_timeline_chart_hash(tl_fc)
+            fc_mp4 = self.config.CACHE_DIR / tab_director.build_preview_video_filename(
+                track["track_id"], "fallingclouds", fc_hash, take_key="A"
+            )
+            self.assertIn("fallingclouds", fc_mp4.name)
+            self.assertIn(fc_hash, fc_mp4.name)
+            self.assertNotEqual(fl_mp4.name, fc_mp4.name)
+
+            # Hard pre-render check passes for fallingclouds, FAILS if foreign scene clip is present
+            self.assertTrue(
+                edit_engine.validate_timeline_scene_membership(
+                    tl_fc, assets_fc, "fallingclouds", allow_cross_scene_stills=False
+                )
+            )
+            with self.assertRaises(ValueError):
+                edit_engine.validate_timeline_scene_membership(
+                    tl_fl, assets_fc, "fallingclouds", allow_cross_scene_stills=False
+                )
+
+            preview_renderer.render_timeline_preview(
+                tl_fc, track, assets_fc, fc_mp4, start_sec=2.0, end_sec=5.0, resolution=(320, 180), fps=24.0
+            )
+            self.assertTrue(fc_mp4.exists())
+            self.assertGreater(fc_mp4.stat().st_size, 3000)
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

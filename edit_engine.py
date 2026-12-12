@@ -199,22 +199,33 @@ def select_director_pools(
     scope_mode: str = "vault",
     exclude_muted: bool = True,
     allow_cross_scene_stills: bool = False,
+    target_scene_name: str = "",
 ) -> dict[str, Any]:
     """Build consistent active montage pool + strobe still pool respecting scene scope & mute filter.
 
     - When ``exclude_muted=True``, muted videos AND muted stills are excluded from BOTH
       the regular montage pool and the strobe still pool.
+    - When ``scope_mode == "scene"`` and ``target_scene_name`` is non-empty, ``scoped_assets`` is
+      strictly enforced to contain only items belonging to that scene.
     - When ``scope_mode == "scene"`` (or ``"filtered"``) and ``allow_cross_scene_stills=False``,
       ONLY stills belonging to ``scoped_assets`` are eligible for regular montage and strobe flashes.
     - Vault-wide stills are only used when ``scope_mode == "vault"`` or ``allow_cross_scene_stills=True``.
     """
-    muted_skipped = sum(1 for a in scoped_assets if is_asset_muted(a)) if exclude_muted else 0
+    eff_scoped = list(scoped_assets)
+    if scope_mode == "scene" and (target_scene_name or "").strip():
+        tgt_norm = target_scene_name.strip().lower()
+        eff_scoped = [
+            a for a in eff_scoped
+            if str(a.get("scene_label") or "").strip().lower() == tgt_norm
+        ]
+
+    muted_skipped = sum(1 for a in eff_scoped if is_asset_muted(a)) if exclude_muted else 0
     muted_stills_skipped = (
-        sum(1 for a in scoped_assets if _is_still_asset(a) and is_asset_muted(a))
+        sum(1 for a in eff_scoped if _is_still_asset(a) and is_asset_muted(a))
         if exclude_muted
         else 0
     )
-    active_pool = [a for a in scoped_assets if not (exclude_muted and is_asset_muted(a))]
+    active_pool = [a for a in eff_scoped if not (exclude_muted and is_asset_muted(a))]
 
     scene_own_stills = [a for a in active_pool if _is_still_asset(a)]
     use_vault_stills = (scope_mode == "vault") or bool(allow_cross_scene_stills)
@@ -235,6 +246,67 @@ def select_director_pools(
         "muted_stills_skipped": muted_stills_skipped,
         "uses_cross_scene_stills": use_vault_stills and scope_mode != "vault",
     }
+
+
+def validate_timeline_scene_membership(
+    timeline: dict[str, Any],
+    assets_by_id: dict[str, dict[str, Any]],
+    target_scene_name: str,
+    allow_cross_scene_stills: bool = False,
+) -> bool:
+    """Hard pre-render invariant: when a specific scene is selected, EVERY slot and flash MUST belong to it.
+
+    Raises ``ValueError`` with offending items if any foreign-scene asset is found.
+    Returns ``True`` when valid (or when ``target_scene_name`` is empty, meaning all scenes/Vault).
+    """
+    tgt = (target_scene_name or "").strip()
+    if not tgt:
+        return True
+    tgt_norm = tgt.lower()
+    violations: list[str] = []
+
+    for sl in timeline.get("slots") or []:
+        slot_idx = sl.get("slot_idx")
+        for track_key in ("v1_file_id", "v2_file_id"):
+            fid = sl.get(track_key)
+            if not fid:
+                continue
+            asset = assets_by_id.get(fid)
+            if asset is None:
+                violations.append(f"slot#{slot_idx} {track_key}={fid} (niet gevonden in catalogus)")
+                continue
+            actual_scene = str(asset.get("scene_label") or "").strip()
+            if actual_scene.lower() != tgt_norm:
+                if allow_cross_scene_stills and _is_still_asset(asset):
+                    continue
+                violations.append(
+                    f"slot#{slot_idx} {track_key}={asset.get('filename', fid)} "
+                    f"(scène='{actual_scene}', verwacht='{tgt}')"
+                )
+
+    if not allow_cross_scene_stills:
+        for vf in timeline.get("v3_flashes") or []:
+            fid = vf.get("file_id")
+            if not fid:
+                continue
+            asset = assets_by_id.get(fid)
+            if asset is None:
+                violations.append(f"v3_flash {fid} (niet gevonden in catalogus)")
+                continue
+            actual_scene = str(asset.get("scene_label") or "").strip()
+            if actual_scene.lower() != tgt_norm:
+                violations.append(
+                    f"v3_flash {asset.get('filename', fid)} "
+                    f"(scène='{actual_scene}', verwacht='{tgt}')"
+                )
+
+    if violations:
+        preview_list = "; ".join(violations[:5])
+        extra = f" (+{len(violations) - 5} meer)" if len(violations) > 5 else ""
+        raise ValueError(
+            f"Scène-controle gefaald voor '{tgt}': {len(violations)} item(s) buiten de gekozen scène ({preview_list}{extra})."
+        )
+    return True
 
 
 def resolve_audio_range(
