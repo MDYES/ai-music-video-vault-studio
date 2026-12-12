@@ -2093,6 +2093,66 @@ console.log("NLE_JS_SMOKE_OK");
                         self.assertTrue(m_popen.called)
                         self.assertNotIn("--background", m_popen.call_args.args[0])
 
+    def test_23_cloud_sync_system_chrome_login_and_isolation(self) -> None:
+        """Verify genuine Chrome 1-time login lifecycle, Chrome/Chromium profile isolation, needs_login fix, and zero stealth hacks."""
+        import tempfile
+        from unittest import mock
+        import cloud_sync
+
+        cs_txt = (PROJECT_ROOT / "cloud_sync.py").read_text(encoding="utf-8")
+        for forbidden_hack in ("AutomationControlled", "ignore_default_args", "playwright_stealth", "navigator.webdriver"):
+            self.assertNotIn(forbidden_hack, cs_txt)
+
+        ui_txt = (PROJECT_ROOT / "studio_ui.py").read_text(encoding="utf-8")
+        for req_sym in ("start_chrome_login", "finish_chrome_login", "get_pending_chrome_login"):
+            self.assertIn(req_sym, ui_txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            v_dir = Path(td)
+            # Failed login state (needs_login=True) MUST return False even if Default/ dir exists
+            (cloud_sync._profile_dir("kling", vault_dir=v_dir) / "Default").mkdir(parents=True, exist_ok=True)
+            cloud_sync.save_sync_state(
+                {"platforms": {"kling": {"connected": False, "needs_login": True}}},
+                vault_dir=v_dir,
+            )
+            self.assertFalse(cloud_sync.is_platform_connected("kling", vault_dir=v_dir))
+
+            fake_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 999999
+
+            with mock.patch.object(cloud_sync, "find_system_chrome", return_value=fake_chrome):
+                with mock.patch.object(cloud_sync.subprocess, "Popen", return_value=fake_proc) as m_popen:
+                    sres = cloud_sync.start_chrome_login("kling", vault_dir=v_dir)
+
+            self.assertTrue(sres["started"])
+            self.assertEqual(sres["pid"], 999999)
+            self.assertEqual(sres["browser_channel"], "chrome")
+            popen_args = m_popen.call_args.args[0]
+            self.assertEqual(popen_args[0], fake_chrome)
+            expected_prof = cloud_sync._profile_dir("kling", vault_dir=v_dir, channel="chrome")
+            self.assertNotEqual(str(expected_prof), str(cloud_sync._profile_dir("kling", vault_dir=v_dir)))
+            self.assertIn(f"--user-data-dir={expected_prof}", popen_args)
+            self.assertFalse(any("enable-automation" in str(a) or "webdriver" in str(a) for a in popen_args))
+
+            pending = cloud_sync.get_pending_chrome_login("kling", vault_dir=v_dir)
+            self.assertIsNotNone(pending)
+            self.assertEqual(pending["pid"], 999999)
+
+            cookies_file = expected_prof / "Default" / "Network" / "Cookies"
+            cookies_file.parent.mkdir(parents=True, exist_ok=True)
+            cookies_file.write_bytes(b"SQLite format 3\x00dummy")
+
+            with mock.patch.object(cloud_sync, "_terminate_pid_gracefully") as m_term:
+                fres = cloud_sync.finish_chrome_login("kling", vault_dir=v_dir)
+
+            m_term.assert_called_once()
+            self.assertTrue(fres["connected"])
+            self.assertEqual(fres["browser_channel"], "chrome")
+            self.assertIsNone(cloud_sync.get_pending_chrome_login("kling", vault_dir=v_dir))
+            self.assertTrue(cloud_sync.is_platform_connected("kling", vault_dir=v_dir))
+            self.assertEqual(cloud_sync._platform_channel("kling", vault_dir=v_dir), "chrome")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

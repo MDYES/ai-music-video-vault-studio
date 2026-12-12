@@ -636,39 +636,119 @@ def _render_cloud_sync_panel(conn, key_prefix: str = "sb") -> None:
         c_k, c_f = st.columns(2)
         k_lbl = "↻ Kling" if kling_ok else "🔐 Koppel Kling"
         f_lbl = "↻ Flow" if flow_ok else "🔐 Koppel Flow"
+        has_chrome = bool(cloud_sync.find_system_chrome())
+
         if c_k.button(k_lbl, key=f"{key_prefix}_conn_kling", use_container_width=True):
-            with st.spinner("Kling browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
-                cres = cloud_sync.connect_platform_interactive("kling")
-            if cres.get("connected"):
-                st.session_state["_cloud_sync_feedback"] = {
-                    "level": "success",
-                    "message": "Kling AI verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
-                    "details": [],
-                }
+            if has_chrome:
+                sres = cloud_sync.start_chrome_login("kling")
+                if sres.get("started"):
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "info",
+                        "message": (
+                            "Echte Google Chrome geopend voor Kling — log in (Google-login of e-mail werkt hier normaal) "
+                            "en klik daarna op '✅ Kling-login afronden'."
+                        ),
+                        "details": [],
+                    }
+                else:
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "warning",
+                        "message": str(sres.get("error") or "Kon Google Chrome niet openen voor Kling."),
+                        "details": [],
+                    }
             else:
-                st.session_state["_cloud_sync_feedback"] = {
-                    "level": "warning",
-                    "message": str(cres.get("error") or "Kling login niet afgerond."),
-                    "details": [],
-                }
+                with st.spinner("Kling browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
+                    cres = cloud_sync.connect_platform_interactive("kling")
+                if cres.get("connected"):
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "success",
+                        "message": "Kling AI verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
+                        "details": [],
+                    }
+                else:
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "warning",
+                        "message": str(cres.get("error") or "Kling login niet afgerond."),
+                        "details": [
+                            "Blokkeert Google het inloggen ('browser may not be secure')? "
+                            "Installeer Google Chrome of log bij Kling in met e-mail + wachtwoord/code."
+                        ],
+                    }
             st.rerun()
 
         if c_f.button(f_lbl, key=f"{key_prefix}_conn_flow", use_container_width=True):
-            with st.spinner("Google Flow browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
-                fres = cloud_sync.connect_platform_interactive("google_flow")
-            if fres.get("connected"):
-                st.session_state["_cloud_sync_feedback"] = {
-                    "level": "success",
-                    "message": "Google Flow verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
-                    "details": [],
-                }
+            if has_chrome:
+                sres = cloud_sync.start_chrome_login("google_flow")
+                if sres.get("started"):
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "info",
+                        "message": (
+                            "Echte Google Chrome geopend voor Google Flow — log in (Google-login of e-mail werkt hier normaal) "
+                            "en klik daarna op '✅ Google Flow-login afronden'."
+                        ),
+                        "details": [],
+                    }
+                else:
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "warning",
+                        "message": str(sres.get("error") or "Kon Google Chrome niet openen voor Google Flow."),
+                        "details": [],
+                    }
             else:
-                st.session_state["_cloud_sync_feedback"] = {
-                    "level": "warning",
-                    "message": str(fres.get("error") or "Google Flow login niet afgerond."),
-                    "details": [],
-                }
+                with st.spinner("Google Flow browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
+                    fres = cloud_sync.connect_platform_interactive("google_flow")
+                if fres.get("connected"):
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "success",
+                        "message": "Google Flow verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
+                        "details": [],
+                    }
+                else:
+                    st.session_state["_cloud_sync_feedback"] = {
+                        "level": "warning",
+                        "message": str(fres.get("error") or "Google Flow login niet afgerond."),
+                        "details": [
+                            "Blokkeert Google het inloggen ('browser may not be secure')? "
+                            "Installeer Google Chrome of log in via Chrome."
+                        ],
+                    }
             st.rerun()
+
+        for p_key, p_lbl in (("kling", "Kling"), ("google_flow", "Google Flow")):
+            if cloud_sync.get_pending_chrome_login(p_key):
+                st.info(
+                    f"🌐 Echte Google Chrome is open voor **{p_lbl}**. "
+                    f"Log daar rustig in en klik daarna hieronder op **Afronden**."
+                )
+                fc1, fc2 = st.columns([3, 1])
+                if fc1.button(
+                    f"✅ {p_lbl}-login afronden",
+                    key=f"{key_prefix}_finish_{p_key}",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    fres = cloud_sync.finish_chrome_login(p_key)
+                    if fres.get("connected"):
+                        st.session_state["_cloud_sync_feedback"] = {
+                            "level": "success",
+                            "message": f"{p_lbl} verbonden via Chrome! Klik op 'Sync Kling & Flow → Vault' om op te halen.",
+                            "details": [],
+                        }
+                    else:
+                        st.session_state["_cloud_sync_feedback"] = {
+                            "level": "warning",
+                            "message": str(fres.get("error") or f"{p_lbl} Chrome-login nog niet afgerond."),
+                            "details": [],
+                        }
+                    st.rerun()
+                if fc2.button(
+                    "✖️",
+                    key=f"{key_prefix}_cancel_{p_key}",
+                    use_container_width=True,
+                    help="Annuleer lopende Chrome-login",
+                ):
+                    cloud_sync.cancel_chrome_login(p_key)
+                    st.rerun()
 
         _render_cloud_sync_feedback(key_prefix=key_prefix)
 

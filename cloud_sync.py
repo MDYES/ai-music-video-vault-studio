@@ -4,8 +4,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -213,11 +216,38 @@ def _state_path(vault_dir: Path | None = None) -> Path:
     return Path(vault_dir).expanduser().resolve() / "_catalog" / "cloud_sync_state.json"
 
 
-def _profile_dir(platform: str, vault_dir: Path | None = None) -> Path:
+def find_system_chrome() -> str | None:
+    """Return executable path of genuine installed Google Chrome (never Playwright Chromium/CFT), or None."""
+    candidates = [
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        Path.home() / "Applications" / "Google Chrome.app" / "Contents/MacOS/Google Chrome",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    for cmd_name in ("google-chrome", "google-chrome-stable"):
+        found = shutil.which(cmd_name)
+        if found:
+            return found
+    return None
+
+
+def _profile_dir(
+    platform: str,
+    vault_dir: Path | None = None,
+    channel: str | None = None,
+) -> Path:
     clean = "google_flow" if platform in ("flow", "google_flow", "google-flow") else "kling"
+    folder = f"{clean}_chrome" if channel == "chrome" else clean
     if vault_dir is None:
-        return config.SYNC_PROFILE_DIR / clean
-    return Path(vault_dir).expanduser().resolve() / "_catalog" / ".sync_profile" / clean
+        return config.SYNC_PROFILE_DIR / folder
+    return Path(vault_dir).expanduser().resolve() / "_catalog" / ".sync_profile" / folder
+
+
+def _platform_channel(platform: str, vault_dir: Path | None = None) -> str:
+    state = load_sync_state(vault_dir=vault_dir)
+    p_info = (state.get("platforms") or {}).get(platform) or {}
+    return "chrome" if p_info.get("browser_channel") == "chrome" else ""
 
 
 def load_sync_state(vault_dir: Path | None = None) -> dict[str, Any]:
@@ -243,11 +273,19 @@ def save_sync_state(state: dict[str, Any], vault_dir: Path | None = None) -> Non
 def is_platform_connected(platform: str, vault_dir: Path | None = None) -> bool:
     state = load_sync_state(vault_dir=vault_dir)
     p_info = (state.get("platforms") or {}).get(platform) or {}
-    prof = _profile_dir(platform, vault_dir=vault_dir)
+    if bool(p_info.get("needs_login")):
+        return False
+    ch = "chrome" if p_info.get("browser_channel") == "chrome" else ""
+    prof = _profile_dir(platform, vault_dir=vault_dir, channel=ch or None)
     if bool(p_info.get("connected")) and prof.exists():
         return True
-    # Also recognize populated persistent Chromium profile directory
-    return (prof / "Default").exists()
+    if p_info:
+        return False
+    # Legacy fallback when no explicit platform state entry exists yet
+    return (
+        (_profile_dir(platform, vault_dir=vault_dir, channel="chrome") / "Default").exists()
+        or (_profile_dir(platform, vault_dir=vault_dir) / "Default").exists()
+    )
 
 
 def _extract_prompt_from_dict(node: dict[str, Any], inherited_prompt: str = "") -> str:
@@ -653,10 +691,16 @@ def _connect_platform_in_process(
                 pass
 
             deadline = time.monotonic() + max(30, int(timeout_sec))
-            banner_msg = (
-                f"AI Video Vault — Log in bij {cfg['label']} en sluit daarna dit browservenster "
-                "zodra je je eigen creaties ziet."
-            )
+            if platform == "kling":
+                banner_msg = (
+                    "AI Video Vault — Log in bij Kling AI (tip: gebruik e-mail + wachtwoord/code "
+                    "als Google-login wordt geblokkeerd) en sluit daarna dit venster zodra je je creaties ziet."
+                )
+            else:
+                banner_msg = (
+                    f"AI Video Vault — Log in bij {cfg['label']} en sluit daarna dit browservenster "
+                    "zodra je je eigen creaties ziet."
+                )
             while time.monotonic() < deadline:
                 try:
                     live_pages = [p for p in ctx.pages if not p.is_closed()]
@@ -733,6 +777,7 @@ def _connect_platform_in_process(
     plats[platform] = {
         "connected": connected,
         "needs_login": (not connected),
+        "browser_channel": "",
         "connected_at": _utc_now() if connected else prev.get("connected_at", ""),
         "last_sync_at": prev.get("last_sync_at", ""),
     }
@@ -740,9 +785,176 @@ def _connect_platform_in_process(
     return {
         "platform": platform,
         "connected": connected,
+        "browser_channel": "",
         "profile_dir": str(prof),
         "saw_target_domain": saw_target_domain,
         "error": "" if connected else f"Login voor {cfg['label']} niet afgerond of venster gesloten vóór inloggen.",
+    }
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _terminate_pid_gracefully(pid: int, timeout_sec: float = 6.0) -> None:
+    """Ask a spawned Vault login Chrome process to quit cleanly so SQLite cookies flush and locks release."""
+    if not _is_pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except Exception:
+        return
+
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return
+        time.sleep(0.2)
+    try:
+        if _is_pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def _cleanup_stale_singleton_locks(prof: Path) -> None:
+    """Remove Chromium Singleton* lock files only when no live PID owns SingletonLock."""
+    lock_path = prof / "SingletonLock"
+    if lock_path.is_symlink() or lock_path.exists():
+        try:
+            target = os.readlink(lock_path) if lock_path.is_symlink() else ""
+            m = re.search(r"-(\d+)$", target)
+            if m and _is_pid_alive(int(m.group(1))):
+                return
+        except Exception:
+            pass
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p = prof / name
+        if p.is_symlink() or p.exists():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+
+
+def get_pending_chrome_login(platform: str, vault_dir: Path | None = None) -> dict[str, Any] | None:
+    """Return pending interactive system-Chrome login metadata if present."""
+    state = load_sync_state(vault_dir=vault_dir)
+    entry = (state.get("pending_logins") or {}).get(platform)
+    return entry if isinstance(entry, dict) and entry else None
+
+
+def start_chrome_login(platform: str, vault_dir: Path | None = None) -> dict[str, Any]:
+    """Launch genuine installed Google Chrome (non-automated) into an isolated Vault profile for 1-time login."""
+    if platform not in PLATFORM_CONFIGS:
+        return {"platform": platform, "started": False, "error": f"Onbekend platform: {platform}"}
+    chrome_bin = find_system_chrome()
+    if not chrome_bin:
+        return {"platform": platform, "started": False, "error": "Google Chrome niet gevonden."}
+
+    cfg = PLATFORM_CONFIGS[platform]
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    prof = _profile_dir(platform, vault_dir=v_dir, channel="chrome")
+    prof.mkdir(parents=True, exist_ok=True)
+
+    state = load_sync_state(vault_dir=v_dir)
+    pending = (state.get("pending_logins") or {}).get(platform)
+    if isinstance(pending, dict) and pending.get("pid"):
+        _terminate_pid_gracefully(int(pending["pid"]), timeout_sec=3.0)
+    _cleanup_stale_singleton_locks(prof)
+
+    try:
+        proc = subprocess.Popen(
+            [
+                chrome_bin,
+                f"--user-data-dir={prof}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                cfg["login_url"],
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        return {"platform": platform, "started": False, "error": f"Kon Google Chrome niet openen: {exc}"}
+
+    state.setdefault("pending_logins", {})[platform] = {
+        "pid": int(proc.pid),
+        "profile_dir": str(prof),
+        "started_at": _utc_now(),
+        "browser_channel": "chrome",
+    }
+    save_sync_state(state, vault_dir=v_dir)
+    return {
+        "platform": platform,
+        "started": True,
+        "pid": int(proc.pid),
+        "profile_dir": str(prof),
+        "browser_channel": "chrome",
+        "error": "",
+    }
+
+
+def cancel_chrome_login(platform: str, vault_dir: Path | None = None) -> None:
+    """Cancel an in-progress Chrome login, closing the spawned Vault Chrome PID if still open."""
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    state = load_sync_state(vault_dir=v_dir)
+    pending = (state.get("pending_logins") or {}).pop(platform, None)
+    if isinstance(pending, dict) and pending.get("pid"):
+        _terminate_pid_gracefully(int(pending["pid"]), timeout_sec=4.0)
+    save_sync_state(state, vault_dir=v_dir)
+
+
+def finish_chrome_login(platform: str, vault_dir: Path | None = None) -> dict[str, Any]:
+    """Finalize system-Chrome login: close tracked Chrome PID cleanly, verify profile files, and mark connected."""
+    if platform not in PLATFORM_CONFIGS:
+        return {"platform": platform, "connected": False, "error": f"Onbekend platform: {platform}"}
+    cfg = PLATFORM_CONFIGS[platform]
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    state = load_sync_state(vault_dir=v_dir)
+    pending = (state.get("pending_logins") or {}).pop(platform, None)
+    if isinstance(pending, dict) and pending.get("pid"):
+        _terminate_pid_gracefully(int(pending["pid"]), timeout_sec=6.0)
+
+    prof = _profile_dir(platform, vault_dir=v_dir, channel="chrome")
+    def_dir = prof / "Default"
+    has_data = def_dir.exists() and any(
+        (def_dir / rel).exists()
+        for rel in ("Network/Cookies", "Cookies", "Preferences")
+    )
+    ok = bool(has_data)
+
+    plats = state.setdefault("platforms", {})
+    prev = plats.get(platform) or {}
+    plats[platform] = {
+        "connected": ok,
+        "needs_login": (not ok),
+        "browser_channel": "chrome",
+        "connected_at": _utc_now() if ok else prev.get("connected_at", ""),
+        "last_sync_at": prev.get("last_sync_at", ""),
+    }
+    save_sync_state(state, vault_dir=v_dir)
+    return {
+        "platform": platform,
+        "connected": ok,
+        "browser_channel": "chrome",
+        "profile_dir": str(prof),
+        "error": "" if ok else (
+            f"Chrome-profiel voor {cfg['label']} niet gevonden — log eerst in en klik daarna op Afronden."
+        ),
     }
 
 
@@ -751,12 +963,23 @@ def connect_platform_interactive(
     timeout_sec: int = 240,
     vault_dir: Path | None = None,
     use_subprocess: bool = True,
+    prefer_system_chrome: bool = True,
 ) -> dict[str, Any]:
-    """Open a visible persistent Chromium profile once so the user signs into Kling or Flow cleanly."""
+    """Open genuine Chrome (when available) or visible Chromium once so the user signs into Kling or Flow cleanly."""
     if platform not in PLATFORM_CONFIGS:
         return {"platform": platform, "connected": False, "error": f"Onbekend platform: {platform}"}
 
     v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    if prefer_system_chrome and find_system_chrome():
+        sres = start_chrome_login(platform, vault_dir=v_dir)
+        if not sres.get("started"):
+            return {"platform": platform, "connected": False, "error": str(sres.get("error") or "Kon Chrome niet starten.")}
+        pid = int(sres.get("pid") or 0)
+        deadline = time.monotonic() + max(30, int(timeout_sec))
+        while time.monotonic() < deadline and _is_pid_alive(pid):
+            time.sleep(0.8)
+        return finish_chrome_login(platform, vault_dir=v_dir)
+
     if not use_subprocess:
         return _connect_platform_in_process(platform, timeout_sec=timeout_sec, vault_dir=v_dir)
 
@@ -776,6 +999,7 @@ def connect_platform_interactive(
         str(Path(__file__).resolve()),
         "--login",
         platform,
+        "--chromium-only",
         "--vault-dir",
         str(v_dir),
         "--timeout",
@@ -842,7 +1066,8 @@ def _sync_platform_in_process(
             ],
         }
 
-    prof = _profile_dir(platform, vault_dir=v_dir)
+    browser_channel = _platform_channel(platform, vault_dir=v_dir)
+    prof = _profile_dir(platform, vault_dir=v_dir, channel=browser_channel or None)
     if not is_platform_connected(platform, vault_dir=v_dir):
         return {
             "platform": platform,
@@ -855,6 +1080,16 @@ def _sync_platform_in_process(
             "errors": [],
         }
 
+    pending_state = load_sync_state(vault_dir=v_dir)
+    pending_entry = (pending_state.get("pending_logins") or {}).get(platform)
+    if isinstance(pending_entry, dict) and pending_entry.get("pid"):
+        try:
+            _terminate_pid_gracefully(int(pending_entry["pid"]), timeout_sec=4.0)
+        except Exception:
+            pass
+        (pending_state.get("pending_logins") or {}).pop(platform, None)
+        save_sync_state(pending_state, vault_dir=v_dir)
+
     cfg = PLATFORM_CONFIGS[platform]
     captured_payloads: list[Any] = []
     captured_resp_count = 0
@@ -862,11 +1097,30 @@ def _sync_platform_in_process(
     needs_login = False
 
     with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(
-            str(prof),
-            headless=headless,
-            viewport={"width": 1280, "height": 840},
-        )
+        launch_kwargs: dict[str, Any] = {
+            "headless": headless,
+            "viewport": {"width": 1280, "height": 840},
+        }
+        if browser_channel == "chrome" and find_system_chrome():
+            launch_kwargs["channel"] = "chrome"
+        try:
+            ctx = pw.chromium.launch_persistent_context(str(prof), **launch_kwargs)
+        except Exception as exc:
+            err_msg = (
+                f"Kon Google Chrome-profiel niet openen voor sync (sluit open Vault-Chrome vensters met ⌘Q en probeer opnieuw): {exc}"
+                if browser_channel == "chrome"
+                else f"Kon browser-profiel niet openen voor sync: {exc}"
+            )
+            return {
+                "platform": platform,
+                "status": "error",
+                "needs_login": False,
+                "imported": 0,
+                "duplicates": 0,
+                "prompts_enriched": 0,
+                "found_remote": 0,
+                "errors": [err_msg],
+            }
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
@@ -957,7 +1211,11 @@ def _sync_platform_in_process(
 
             if needs_login:
                 state = load_sync_state(vault_dir=v_dir)
-                state.setdefault("platforms", {})[platform] = {"connected": False, "needs_login": True}
+                state.setdefault("platforms", {})[platform] = {
+                    "connected": False,
+                    "needs_login": True,
+                    "browser_channel": browser_channel,
+                }
                 save_sync_state(state, vault_dir=v_dir)
                 return {
                     "platform": platform,
@@ -1001,6 +1259,7 @@ def _sync_platform_in_process(
     plats[platform] = {
         "connected": True,
         "needs_login": False,
+        "browser_channel": browser_channel,
         "last_sync_at": _utc_now(),
         "last_imported": rec["imported"],
         "last_duplicates": rec["duplicates"],
@@ -1200,6 +1459,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=240, help="Login timeout in seconden")
     parser.add_argument("--max-scrolls", type=int, default=8, help="Max scroll-stappen per pagina")
     parser.add_argument("--headed", action="store_true", help="Toon browservenster tijdens sync")
+    parser.add_argument("--chromium-only", action="store_true", help="Forceer Playwright Chromium i.p.v. systeem-Chrome")
     args = parser.parse_args(argv)
 
     v_dir: Path | None = None
@@ -1210,7 +1470,13 @@ def main(argv: list[str] | None = None) -> int:
 
     config.ensure_dirs()
     if args.login:
-        res = _connect_platform_in_process(args.login, timeout_sec=args.timeout, vault_dir=v_dir)
+        res = connect_platform_interactive(
+            args.login,
+            timeout_sec=args.timeout,
+            vault_dir=v_dir,
+            use_subprocess=False,
+            prefer_system_chrome=(not args.chromium_only),
+        )
         print(_JSON_SENTINEL + json.dumps(res, ensure_ascii=False))
         return 0 if res.get("connected") else 1
 
