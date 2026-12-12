@@ -1,9 +1,12 @@
 """SQLite database layer with safe zero-data-loss migrations for AI Video Vault."""
 from __future__ import annotations
 
+import base64
 import json
+import re
 import sqlite3
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -254,6 +257,18 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL,
                 updated_at TEXT DEFAULT ''
+            )
+            """
+        )
+        did_ddl = True
+
+    if "ignored_remote_assets" not in existing_tables:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ignored_remote_assets (
+                remote_key TEXT PRIMARY KEY,
+                source TEXT DEFAULT '',
+                created_at TEXT DEFAULT ''
             )
             """
         )
@@ -1459,4 +1474,300 @@ def export_agent_manifest(
     with open(m_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
     return manifest
+
+
+_KLING_OFFICIAL_ELEMENT_ID_RE = re.compile(r"(?:^|:)o_\d+$", re.IGNORECASE)
+_KLING_OFFICIAL_FILENAME_RE = re.compile(r"^kling_o_\d+(?:_|\.)", re.IGNORECASE)
+_SLOP_URL_RE = re.compile(
+    r"(?:/ai_portal/|/kling/element/|/login/[^/]*\.(?:mp4|mov|webm|m4v|jpg|jpeg|png|webp)|"
+    r"gstatic\.com/aitestkitchen/website/flow/landing_page|/website/flow/|/landing_page/|"
+    r"/(?:showcase|gallery|featured|explore|examples?|samples?|marketing|promo|demo)/|"
+    r"skill[-_](?:danjia[-_]|phase\d+[-_])?covers|/kling-web/assets/|home-background|home-title)",
+    re.IGNORECASE,
+)
+
+
+def _decode_kling_kimg_payload(url: str) -> str:
+    """Decode base64 path segments inside Kling /kimg/<b64>.origin URLs to expose hidden preset paths like kling/element/."""
+    raw = (url or "").strip()
+    if "/kimg/" not in raw.lower():
+        return ""
+    try:
+        path = urllib.parse.urlsplit(raw).path or ""
+        seg = path.split("/kimg/", 1)[1].split("/", 1)[0].split(".", 1)[0]
+        if not seg:
+            return ""
+        pad = "=" * (-len(seg) % 4)
+        decoded = base64.urlsafe_b64decode(seg + pad)
+        return decoded.decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def _extract_numeric_work_id(source_id: str = "", filename: str = "") -> int:
+    sid = (source_id or "").strip()
+    if sid:
+        tail = sid.rsplit(":", 1)[-1].strip()
+        if tail.isdigit():
+            try:
+                return int(tail)
+            except ValueError:
+                pass
+    m = re.search(r"kling_(\d{9,})", filename or "", re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    return 0
+
+
+def is_cloud_sync_asset(asset: dict[str, Any]) -> bool:
+    """Return True if a media_assets row originated from Kling or Google Flow cloud sync (never local archive)."""
+    plat = str(asset.get("platform") or "").strip().lower()
+    origin = str(asset.get("asset_origin") or "").strip().lower()
+    sid = str(asset.get("source_id") or "").strip().lower()
+    if plat in ("kling", "google_flow", "flow"):
+        return True
+    if origin in ("kling_mcp", "google_flow", "cloud_sync"):
+        return True
+    if sid.startswith(("kling:", "google_flow:")):
+        return True
+    return False
+
+
+def is_cloud_sync_slop_asset(asset: dict[str, Any]) -> bool:
+    """Return True if a cloud-sync asset matches known slop/preset/showcase/unlinked patterns."""
+    if not is_cloud_sync_asset(asset):
+        return False
+    fname = str(asset.get("filename") or "").strip()
+    sid = str(asset.get("source_id") or "").strip()
+    surl = str(asset.get("source_url") or "").strip()
+    prompt = str(asset.get("prompt") or "").strip()
+
+    if "kling_dom_" in fname.lower() or "kling_dom_" in sid.lower() or ":dom:" in sid.lower():
+        return True
+    if _KLING_OFFICIAL_ELEMENT_ID_RE.search(sid) or _KLING_OFFICIAL_FILENAME_RE.match(fname):
+        return True
+    if surl and _SLOP_URL_RE.search(surl):
+        return True
+    decoded_kimg = _decode_kling_kimg_payload(surl)
+    if decoded_kimg and ("kling/element/" in decoded_kimg.lower() or "ai_portal/" in decoded_kimg.lower()):
+        return True
+
+    # Missing prompt AND missing personal workId/project linkage
+    tail = sid.rsplit(":", 1)[-1].strip() if sid else ""
+    has_personal_link = bool(sid and tail and tail != "0" and not _KLING_OFFICIAL_ELEMENT_ID_RE.search(sid))
+    if not prompt and not has_personal_link:
+        return True
+    return False
+
+
+def extract_asset_remote_keys(asset: dict[str, Any]) -> list[str]:
+    """Extract canonical remote_key identifiers (source_id, workId, clean source_url) for ignore-list blocking."""
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        clean = (val or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            keys.append(clean)
+
+    sid = str(asset.get("source_id") or "").strip()
+    if sid:
+        _add(sid)
+        tail = sid.rsplit(":", 1)[-1].strip()
+        if len(tail) >= 3 and tail not in ("work", "still", "dom"):
+            _add(tail)
+
+    for id_k in ("work_id", "material_id"):
+        iv = str(asset.get(id_k) or "").strip()
+        if iv:
+            _add(iv)
+
+    surl = str(asset.get("source_url") or asset.get("url") or "").strip()
+    if surl:
+        _add(surl)
+        clean_url = surl.split("?", 1)[0].strip()
+        if clean_url and clean_url != surl:
+            _add(clean_url)
+
+    return keys
+
+
+def add_ignored_remote_assets(
+    conn: sqlite3.Connection,
+    entries: list[tuple[str, str]],
+) -> int:
+    """Insert (remote_key, source) pairs into ignored_remote_assets so future syncs skip them."""
+    clean_entries = [
+        (str(k).strip(), str(src or "").strip())
+        for k, src in (entries or [])
+        if str(k or "").strip()
+    ]
+    if not clean_entries:
+        return 0
+    now = utc_now_iso()
+
+    def _do(cn: sqlite3.Connection) -> int:
+        cn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ignored_remote_assets (
+                remote_key TEXT PRIMARY KEY,
+                source TEXT DEFAULT '',
+                created_at TEXT DEFAULT ''
+            )
+            """
+        )
+        added = 0
+        for rkey, src in clean_entries:
+            cur = cn.execute(
+                """
+                INSERT OR IGNORE INTO ignored_remote_assets (remote_key, source, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (rkey, src, now),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                added += 1
+        cn.commit()
+        return added
+
+    return _run_with_io_retry(conn, _do)
+
+
+def load_ignored_remote_keys(conn: sqlite3.Connection) -> set[str]:
+    """Return all blocked remote_key strings stored in ignored_remote_assets."""
+    def _do(cn: sqlite3.Connection) -> set[str]:
+        try:
+            rows = cn.execute("SELECT remote_key FROM ignored_remote_assets").fetchall()
+            return {str(r[0]).strip() for r in rows if r and str(r[0] or "").strip()}
+        except sqlite3.OperationalError:
+            return set()
+
+    return _run_with_io_retry(conn, _do)
+
+
+def is_remote_asset_ignored(
+    conn: sqlite3.Connection,
+    candidate_keys: list[str] | set[str],
+    ignored_cache: set[str] | None = None,
+) -> bool:
+    """Return True if any candidate remote key (source_id, workId, URL) is blocked in ignored_remote_assets."""
+    keys = {str(k).strip() for k in (candidate_keys or []) if str(k or "").strip()}
+    if not keys:
+        return False
+    blocked = ignored_cache if ignored_cache is not None else load_ignored_remote_keys(conn)
+    return bool(keys & blocked)
+
+
+def cleanup_uncategorized_cloud_sync_assets(
+    conn: sqlite3.Connection,
+    vault_dir: Path | None = None,
+    keep_per_platform: int = 15,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely remove slop & older cloud-sync items ONLY in 'Niet ingedeeld' (never touching assigned scenes),
+    delete their disk files, and record their remote keys in ignored_remote_assets."""
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR.resolve()
+    keep_n = max(0, int(keep_per_platform))
+
+    uncat_rows = _run_with_io_retry(
+        conn,
+        lambda cn: cn.execute(
+            "SELECT * FROM media_assets WHERE scene_label IS NULL OR TRIM(scene_label) = ''"
+        ).fetchall(),
+    )
+    uncat_dicts = [dict(r) for r in uncat_rows]
+
+    slop_items: list[dict[str, Any]] = []
+    valid_by_platform: dict[str, list[dict[str, Any]]] = {}
+
+    for row in uncat_dicts:
+        if not is_cloud_sync_asset(row):
+            continue
+        if is_cloud_sync_slop_asset(row):
+            slop_items.append(row)
+            continue
+        plat = str(row.get("platform") or "").strip().lower()
+        plat_key = "google_flow" if plat in ("google_flow", "flow") or str(row.get("source_id") or "").startswith("google_flow:") else "kling"
+        valid_by_platform.setdefault(plat_key, []).append(row)
+
+    kept_items: list[dict[str, Any]] = []
+    old_items: list[dict[str, Any]] = []
+
+    for plat_key, items in valid_by_platform.items():
+        if plat_key == "kling":
+            # Kling workIds are strictly monotonic Snowflake IDs (higher = newer generation)
+            items.sort(
+                key=lambda r: (
+                    _extract_numeric_work_id(str(r.get("source_id") or ""), str(r.get("filename") or "")),
+                    str(r.get("created_at") or ""),
+                    str(r.get("file_id") or ""),
+                ),
+                reverse=True,
+            )
+        else:
+            items.sort(
+                key=lambda r: (
+                    str(r.get("created_at") or ""),
+                    str(r.get("file_id") or ""),
+                ),
+                reverse=True,
+            )
+        kept_items.extend(items[:keep_n])
+        old_items.extend(items[keep_n:])
+
+    to_remove = slop_items + old_items
+    removed_filenames = [str(r.get("filename") or r.get("file_id") or "") for r in to_remove]
+    kept_filenames = [str(r.get("filename") or r.get("file_id") or "") for r in kept_items]
+    ignore_entries: list[tuple[str, str]] = []
+    for r in to_remove:
+        plat = str(r.get("platform") or "").strip().lower() or "cloud_sync"
+        for rk in extract_asset_remote_keys(r):
+            ignore_entries.append((rk, plat))
+
+    ignored_added = 0
+    files_deleted = 0
+    if not dry_run and to_remove:
+        ignored_added = add_ignored_remote_assets(conn, ignore_entries)
+        file_ids = [str(r["file_id"]) for r in to_remove if r.get("file_id")]
+
+        def _delete_rows(cn: sqlite3.Connection) -> None:
+            for fid in file_ids:
+                cn.execute("DELETE FROM media_assets WHERE file_id = ? AND (scene_label IS NULL OR TRIM(scene_label) = '')", (fid,))
+            cn.commit()
+
+        _run_with_io_retry(conn, _delete_rows)
+
+        for r in to_remove:
+            rel_p = str(r.get("rel_path") or "").strip()
+            if not rel_p:
+                continue
+            try:
+                abs_p = (v_dir / rel_p).resolve()
+                # Safety guard: ONLY delete files strictly inside the Vault directory
+                if v_dir in abs_p.parents or abs_p == v_dir:
+                    if abs_p.is_file():
+                        abs_p.unlink()
+                        files_deleted += 1
+                    sidecar = abs_p.with_suffix(".txt")
+                    if sidecar.is_file():
+                        sidecar.unlink()
+            except OSError:
+                pass
+
+        sync_json_and_sidecar(conn, vault_dir=v_dir, json_path=v_dir / "_catalog" / "catalog.json")
+
+    return {
+        "kept_count": len(kept_items),
+        "removed_count": len(to_remove),
+        "removed_slop_count": len(slop_items),
+        "removed_old_count": len(old_items),
+        "ignored_keys_added": ignored_added,
+        "files_deleted": files_deleted,
+        "removed_filenames": removed_filenames,
+        "kept_filenames": kept_filenames,
+    }
 

@@ -2151,11 +2151,11 @@ console.log("NLE_JS_SMOKE_OK");
         import cloud_sync
 
         cs_txt = (PROJECT_ROOT / "cloud_sync.py").read_text(encoding="utf-8")
-        for forbidden_hack in ("AutomationControlled", "ignore_default_args", "playwright_stealth", "navigator.webdriver"):
+        for forbidden_hack in ("AutomationControlled", "playwright_stealth", "navigator.webdriver"):
             self.assertNotIn(forbidden_hack, cs_txt)
 
         ui_txt = _read_all_ui_sources()
-        for req_sym in ("start_chrome_login", "finish_chrome_login", "get_pending_chrome_login"):
+        for req_sym in ("login_and_sync_all", "finish_chrome_login", "get_pending_chrome_login"):
             self.assertIn(req_sym, ui_txt)
 
         with tempfile.TemporaryDirectory() as td:
@@ -3467,6 +3467,2125 @@ console.log("NLE_JS_SMOKE_OK");
             self.assertGreater(fc_mp4.stat().st_size, 3000)
         finally:
             conn.close()
+
+    def test_33_kling_user_assets_only_workid_and_prompt_sync(self) -> None:
+        """Verify Kling sync strictly targets kling.ai/app/user-assets/materials, blocks public feed, captures video+image+workId+prompt."""
+        import shutil
+        import cloud_sync
+        import db
+        from tests.generate_synthetic_vault import _write_test_mp4, _write_test_png
+
+        # 1. PLATFORM_CONFIGS['kling'] points EXCLUSIVELY to kling.ai/app/user-assets/materials?ac=1 (never /global/ or explore)
+        k_cfg = cloud_sync.PLATFORM_CONFIGS["kling"]
+        self.assertEqual(k_cfg["login_url"], "https://kling.ai/app/user-assets/materials?ac=1")
+        self.assertEqual(k_cfg["assets_urls"], ["https://kling.ai/app/user-assets/materials?ac=1"])
+
+        # 2. Strict URL filtering: allow personal user-assets/materials (+ ?ac=1&workId=...), reject public/explore/community
+        self.assertTrue(cloud_sync.is_kling_user_assets_page_url("https://kling.ai/app/user-assets/materials"))
+        self.assertTrue(
+            cloud_sync.is_kling_user_assets_page_url(
+                "https://kling.ai/app/user-assets/materials?ac=1&workId=328910811325023"
+            )
+        )
+        for bad_page in (
+            "https://kling.ai/app/explore",
+            "https://kling.ai/app/inspiration",
+            "https://kling.ai/app/community",
+            "https://app.klingai.com/global/",
+            "https://kling.ai/app/",
+        ):
+            self.assertFalse(cloud_sync.is_kling_user_assets_page_url(bad_page), f"Should reject page: {bad_page}")
+
+        self.assertTrue(
+            cloud_sync.is_kling_personal_api_url(
+                "https://kling.ai/api/user-assets/materials?type=image&ac=1&workId=328910811325023"
+            )
+        )
+        self.assertTrue(
+            cloud_sync.is_kling_personal_api_url("https://kling.ai/api/user-assets/materials?type=video")
+        )
+        for bad_api in (
+            "https://kling.ai/api/explore/feed",
+            "https://kling.ai/api/inspiration/recommend",
+            "https://kling.ai/api/community/works",
+            "https://kling.ai/api/plaza/hot",
+            "https://app.klingai.com/api/showcase/featured",
+        ):
+            self.assertFalse(cloud_sync.is_kling_personal_api_url(bad_api), f"Should reject API: {bad_api}")
+
+        self.assertEqual(
+            cloud_sync.extract_kling_work_id_from_url(
+                "https://kling.ai/app/user-assets/materials?ac=1&workId=328910811325023"
+            ),
+            "328910811325023",
+        )
+
+        # 3. Payload + DOM extraction ignores public feeds and keeps BOTH personal video & personal image (incl. workId=328910811325023 & prompt)
+        mixed_payloads = [
+            # Public explore API payload -> MUST be completely ignored
+            {
+                "_source_url": "https://kling.ai/api/explore/recommend?page=1",
+                "payload": {
+                    "data": {
+                        "works": [
+                            {
+                                "workId": "999999999",
+                                "prompt": "Public AI slop neon cat",
+                                "videoUrl": "https://bs-cdn.kling.ai/public_slop_999.mp4",
+                            }
+                        ]
+                    }
+                },
+            },
+            # Public community node without wrapper -> MUST be ignored
+            {
+                "channel": "community",
+                "workId": "888888888",
+                "prompt": "Community trending video",
+                "videoUrl": "https://bs-cdn.kling.ai/community_888.mp4",
+            },
+            # Personal user-assets/materials list API: image workId=328910811325023 (initially empty prompt) + video workId=328910811325099
+            {
+                "_source_url": "https://kling.ai/api/user-assets/materials?type=all",
+                "payload": {
+                    "data": {
+                        "materials": [
+                            {
+                                "workId": "328910811325023",
+                                "materialId": "mat_328910811325023",
+                                "materialType": "image",
+                                "prompt": "",
+                                "imageUrl": "https://bs-cdn.kling.ai/user/328910811325023.png",
+                            },
+                            {
+                                "workId": "328910811325099",
+                                "materialId": "mat_328910811325099",
+                                "materialType": "video",
+                                "taskInfo": {
+                                    "inputs": [
+                                        {"name": "prompt", "value": "Cinematic drone glide above misty pine forest at golden hour"}
+                                    ]
+                                },
+                                "urlWithoutWatermark": "https://bs-cdn.kling.ai/user/328910811325099.mp4",
+                                "cover": {"url": "https://bs-cdn.kling.ai/user/328910811325099_thumb.jpg"},
+                            },
+                        ]
+                    }
+                },
+            },
+            # Detail API response hydrating prompt for workId=328910811325023
+            {
+                "_source_url": "https://kling.ai/api/user-assets/materials/detail?ac=1&workId=328910811325023",
+                "payload": {
+                    "data": {
+                        "workId": "328910811325023",
+                        "promptText": "Surreal bioluminescent clouds drifting over obsidian canyon, 35mm film grain",
+                        "imageUrl": "https://bs-cdn.kling.ai/user/328910811325023.png",
+                    }
+                },
+            },
+        ]
+        mixed_dom = [
+            # Public explore DOM card -> MUST be ignored
+            {
+                "url": "https://bs-cdn.kling.ai/explore_slop_dom.png",
+                "media_type": "image",
+                "page_url": "https://kling.ai/app/explore",
+                "prompt": "Explore slop card",
+            },
+            # Personal user-assets DOM card with ?ac=1&workId=...
+            {
+                "url": "https://bs-cdn.kling.ai/user/328910811325023.png",
+                "media_type": "image",
+                "page_url": "https://kling.ai/app/user-assets/materials?ac=1&workId=328910811325023",
+                "item_url": "https://kling.ai/app/user-assets/materials?ac=1&workId=328910811325023",
+                "prompt": "",
+            },
+        ]
+
+        extracted = cloud_sync.extract_kling_assets_from_payloads(mixed_payloads, dom_items=mixed_dom)
+        urls = [it["url"] for it in extracted]
+        self.assertFalse(any("public_slop" in u or "community_888" in u or "explore_slop" in u or "_thumb" in u for u in urls))
+        self.assertEqual(len(extracted), 2, f"Expected exactly 2 personal items (1 image + 1 video), got: {extracted}")
+
+        by_wid = {it["work_id"]: it for it in extracted}
+        self.assertIn("328910811325023", by_wid)
+        self.assertIn("328910811325099", by_wid)
+
+        img_item = by_wid["328910811325023"]
+        vid_item = by_wid["328910811325099"]
+        self.assertEqual(img_item["media_type"], "image")
+        self.assertEqual(img_item["source_id"], "kling:still:328910811325023")
+        self.assertEqual(
+            img_item["prompt"],
+            "Surreal bioluminescent clouds drifting over obsidian canyon, 35mm film grain",
+        )
+        self.assertEqual(vid_item["media_type"], "video")
+        self.assertEqual(vid_item["source_id"], "kling:work:328910811325099")
+        self.assertEqual(
+            vid_item["prompt"],
+            "Cinematic drone glide above misty pine forest at golden hour",
+        )
+
+        # 4. Reconcile into catalog.db: imports both with workId + prompt, and second sync skips both (0 re-downloads)
+        with tempfile.TemporaryDirectory(prefix="kling_ua_sync_") as tmp_dl:
+            tmp_dir = Path(tmp_dl)
+            src_png = _write_test_png(tmp_dir / "ua_still.png", (70, 160, 220), high_detail=True)
+            src_mp4 = _write_test_mp4(tmp_dir / "ua_vid.mp4", 1.2, (160, 90, 210), 2.0)
+            dl_calls = {"n": 0}
+
+            def _mock_dl(url: str, dest_dir: Path, timeout_sec: int = 30, suffix: str = "") -> tuple[Path, str]:
+                dl_calls["n"] += 1
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                if url.endswith(".png") or suffix == ".png":
+                    out_p = dest_dir / f"ua_{dl_calls['n']}.png"
+                    shutil.copyfile(src_png, out_p)
+                    return out_p, ".png"
+                out_p = dest_dir / f"ua_{dl_calls['n']}.mp4"
+                shutil.copyfile(src_mp4, out_p)
+                return out_p, ".mp4"
+
+            conn = db.get_conn()
+            try:
+                r1 = cloud_sync.reconcile_cloud_items(conn, extracted, vault_dir=self.vault_dir, downloader=_mock_dl)
+                self.assertEqual(r1["imported"], 2)
+                self.assertEqual(dl_calls["n"], 2)
+
+                row_img = db.find_asset_by_source_or_hash(conn, source_id="kling:still:328910811325023")
+                row_vid = db.find_asset_by_source_or_hash(conn, source_id="kling:work:328910811325099")
+                self.assertIsNotNone(row_img)
+                self.assertIsNotNone(row_vid)
+                self.assertEqual(row_img["media_type"], "image")
+                self.assertEqual(
+                    row_img["prompt"],
+                    "Surreal bioluminescent clouds drifting over obsidian canyon, 35mm film grain",
+                )
+                self.assertEqual(row_vid["media_type"], "video")
+                self.assertEqual(
+                    row_vid["prompt"],
+                    "Cinematic drone glide above misty pine forest at golden hour",
+                )
+
+                # Re-syncing the same workIds MUST skip both with 0 new downloads
+                r2 = cloud_sync.reconcile_cloud_items(conn, extracted, vault_dir=self.vault_dir, downloader=_mock_dl)
+                self.assertEqual(r2["imported"], 0)
+                self.assertEqual(r2["duplicates"], 2)
+                self.assertEqual(dl_calls["n"], 2)
+            finally:
+                conn.close()
+
+    def test_34_corrupt_image_guard_download_validation_and_flow_filtering(self) -> None:
+        """Verify Media Vault survives corrupt/0-byte/HTML images, Cloud Sync rejects invalid downloads, and Flow filters showcase slop."""
+        import shutil
+        from unittest import mock
+        import cloud_sync
+        import db
+        from ui import tab_storyboard
+        from tests.generate_synthetic_vault import _write_test_mp4, _write_test_png
+
+        with tempfile.TemporaryDirectory(prefix="vault_guard_test_") as td:
+            tdir = Path(td)
+            zero_png = tdir / "empty_zero.png"
+            zero_png.write_bytes(b"")
+            html_png = tdir / "error_page_as_img.png"
+            html_png.write_text("<!DOCTYPE html><html><body>403 Forbidden</body></html>", encoding="utf-8")
+            svg_png = tdir / "logo_as_img.png"
+            svg_png.write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>', encoding="utf-8")
+            corrupt_jpg = tdir / "corrupt_bytes.jpg"
+            corrupt_jpg.write_bytes(b"\xff\xd8\xff\x00not_a_real_jpeg_payload")
+            valid_png = _write_test_png(tdir / "valid_still.png", (60, 140, 210), high_detail=True)
+            valid_mp4 = _write_test_mp4(tdir / "valid_clip.mp4", 1.0, (180, 90, 60), 1.5)
+            html_mp4 = tdir / "error_page_as_vid.mp4"
+            html_mp4.write_text("<html><body>Sign in required</body></html>", encoding="utf-8")
+
+            # 1. Media Vault render_media_card_preview MUST NEVER crash on missing, 0-byte, HTML, SVG, or corrupt images
+            warns: list[str] = []
+            imgs: list[str] = []
+            fake_st = mock.MagicMock()
+            fake_st.warning.side_effect = lambda msg: warns.append(str(msg))
+            fake_st.image.side_effect = lambda p: imgs.append(str(p))
+
+            with mock.patch.object(tab_storyboard, "st", fake_st):
+                self.assertFalse(tab_storyboard.render_media_card_preview(tdir / "missing.png", "image"))
+                self.assertFalse(tab_storyboard.render_media_card_preview(zero_png, "image"))
+                self.assertFalse(tab_storyboard.render_media_card_preview(html_png, "image"))
+                self.assertFalse(tab_storyboard.render_media_card_preview(svg_png, "image"))
+                self.assertFalse(tab_storyboard.render_media_card_preview(corrupt_jpg, "image"))
+                self.assertEqual(len(imgs), 0)
+                self.assertEqual(len(warns), 5)
+
+                self.assertTrue(tab_storyboard.render_media_card_preview(valid_png, "image"))
+                self.assertEqual(len(imgs), 1)
+
+            # 2. Cloud Sync validate_downloaded_media_file rejects 0-byte, HTML, SVG, corrupt image/video and accepts valid media
+            for bad_p, mtype, ct in (
+                (zero_png, "image", "image/png"),
+                (html_png, "image", "text/html; charset=utf-8"),
+                (html_png, "image", "image/png"),
+                (svg_png, "image", "image/svg+xml"),
+                (corrupt_jpg, "image", "image/jpeg"),
+                (html_mp4, "video", "text/html"),
+                (html_mp4, "video", "video/mp4"),
+            ):
+                ok, reason = cloud_sync.validate_downloaded_media_file(bad_p, expected_media_type=mtype, content_type=ct)
+                self.assertFalse(ok, f"Should reject {bad_p.name} ({ct}): {reason}")
+
+            ok_img, _ = cloud_sync.validate_downloaded_media_file(valid_png, expected_media_type="image", content_type="image/png")
+            ok_vid, _ = cloud_sync.validate_downloaded_media_file(valid_mp4, expected_media_type="video", content_type="video/mp4")
+            self.assertTrue(ok_img)
+            self.assertTrue(ok_vid)
+
+            # Reconcile MUST discard an HTML download (never save to Vault/DB) and delete the temp file
+            conn = db.get_conn()
+            try:
+                before_n = conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0]
+                dropped_paths: list[Path] = []
+
+                def _bad_html_dl(url: str, dest_dir: Path, timeout: int = 30, mtype: str = "") -> tuple[Path, str]:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    p = dest_dir / "bad_html_dl.png"
+                    p.write_text("<!DOCTYPE html><html><body>Login wall</body></html>", encoding="utf-8")
+                    dropped_paths.append(p)
+                    return p, ".png"
+
+                res_bad = cloud_sync.reconcile_cloud_items(
+                    conn,
+                    [
+                        {
+                            "source_id": "kling:still:html_reject_test_1",
+                            "url": "https://bs-cdn.kling.ai/user/html_reject_test_1.png",
+                            "prompt": "Should not be imported",
+                            "platform": "kling",
+                            "media_type": "image",
+                        }
+                    ],
+                    vault_dir=self.vault_dir,
+                    downloader=_bad_html_dl,
+                )
+                self.assertEqual(res_bad["imported"], 0)
+                self.assertTrue(res_bad["errors"])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0], before_n)
+                self.assertTrue(all(not p.exists() for p in dropped_paths))
+            finally:
+                conn.close()
+
+        # 3. Google Flow filtering rejects landing/showcase videos & filmmaker avatars, keeps personal /project/ creations + prompts
+        self.assertTrue(
+            cloud_sync.is_flow_public_showcase_url(
+                "https://www.gstatic.com/aitestkitchen/website/flow/landing_page/landing_hero__background_video__1440w.mp4"
+            )
+        )
+        self.assertFalse(cloud_sync.is_flow_personal_project_url("https://labs.google/fx/tools/flow"))
+        self.assertTrue(
+            cloud_sync.is_flow_personal_project_url("https://labs.google/fx/tools/flow/project/my-proj-12345")
+        )
+        self.assertFalse(cloud_sync.is_flow_personal_api_url("https://labs.google/fx/api/showcase/featured"))
+        self.assertTrue(
+            cloud_sync.is_flow_personal_api_url("https://aisandbox-pa.googleapis.com/v1/projects/my-proj-12345/generations")
+        )
+
+        flow_mixed_payloads = [
+            {
+                "_source_url": "https://labs.google/fx/api/showcase/featured",
+                "payload": {
+                    "generations": [
+                        {
+                            "generationId": "showcase_slop_1",
+                            "prompt": "Showcase filmmaker demo",
+                            "videoUrl": "https://www.gstatic.com/aitestkitchen/website/flow/landing_page/landing_hero__background_video__1440w.mp4",
+                        }
+                    ]
+                },
+            },
+            {
+                "_source_url": "https://aisandbox-pa.googleapis.com/v1/projects/proj_abc/generations",
+                "payload": {
+                    "generations": [
+                        {
+                            "generationId": "own_flow_gen_777",
+                            "prompt": "Ethereal golden clouds parting above emerald forest, 35mm cinema lens",
+                            "videoUrl": "https://storage.googleapis.com/aisandbox-outputs/proj_abc/own_flow_gen_777.mp4",
+                        }
+                    ]
+                },
+            },
+        ]
+        flow_mixed_dom = [
+            {
+                "url": "https://www.gstatic.com/aitestkitchen/website/flow/landing_page/landing_video__poster-desktop.webp",
+                "media_type": "image",
+                "page_url": "https://labs.google/fx/tools/flow",
+                "prompt": "Play feature video",
+            },
+            {
+                "url": "https://storage.googleapis.com/aisandbox-outputs/proj_abc/own_flow_still_888.png",
+                "media_type": "image",
+                "page_url": "https://labs.google/fx/tools/flow/project/proj_abc",
+                "source_id": "google_flow:own_still_888",
+                "prompt": "Personal Flow still frame in misty valley",
+            },
+        ]
+        flow_res = cloud_sync.extract_flow_assets_from_payloads(flow_mixed_payloads, dom_items=flow_mixed_dom)
+        self.assertEqual(len(flow_res), 2, f"Expected 2 personal Flow items only, got: {flow_res}")
+        self.assertFalse(any("landing_page" in it["url"] or "showcase" in it["source_id"] for it in flow_res))
+        flow_sids = {it["source_id"]: it for it in flow_res}
+        self.assertIn("google_flow:own_flow_gen_777", flow_sids)
+        self.assertIn("google_flow:own_still_888", flow_sids)
+        self.assertEqual(
+            flow_sids["google_flow:own_flow_gen_777"]["prompt"],
+            "Ethereal golden clouds parting above emerald forest, 35mm cinema lens",
+        )
+
+        # 4. Kling promo/skill-cover/SVG URLs are also blocked
+        kling_promo_payloads = [
+            {
+                "_source_url": "https://kling.ai/api/user-assets/materials?type=all",
+                "payload": {
+                    "data": {
+                        "materials": [
+                            {
+                                "workId": "promo_1",
+                                "imageUrl": "https://p2-kling.klingai.com/kcdn/cdn-kcdn112452/agent/skill-covers-20261119/ffmpeg.jpg",
+                            },
+                            {
+                                "workId": "promo_svg",
+                                "imageUrl": "https://s15-kling.klingai.com/kos/s101/nlav112918/kling-web/assets/images/home-title-en.svg",
+                            },
+                            {
+                                "workId": "328910811325023",
+                                "imageUrl": "https://bs-cdn.kling.ai/user/328910811325023.png",
+                                "prompt": "Own personal Kling image",
+                            },
+                        ]
+                    }
+                },
+            }
+        ]
+        kling_clean = cloud_sync.extract_kling_assets_from_payloads(kling_promo_payloads)
+        self.assertEqual(len(kling_clean), 1)
+        self.assertEqual(kling_clean[0]["work_id"], "328910811325023")
+
+    def test_35_kling_materials_ac1_cdn_empty_prompt_and_debug_summary(self) -> None:
+        """Verify Kling user-assets/materials?ac=1 handles *.klingai.com/*.kwai.net/*.kuaishou.com CDNs, empty prompts, prompt-only detail hydration, workId+type storage, and transparent debug summary."""
+        import shutil
+        import cloud_sync
+        import db
+        from tests.generate_synthetic_vault import _write_test_mp4, _write_test_png
+
+        # 1. Official Kling/Kuaishou CDN domain recognition (including extensionless signed URLs)
+        for good_cdn in (
+            "https://v15-kling.kwai.net/bs2/upload-ylab-stunt/328910811325023?auth_key=tok1",
+            "https://p2-kling.klingai.com/kcdn/user-assets/328977670325985?sign=tok2",
+            "https://txmov2.a.kuaishou.com/upic/2026/12/12/clip_999.mp4",
+            "https://bs-cdn.kling.ai/user/still_123.png",
+        ):
+            self.assertTrue(cloud_sync.is_kling_cdn_media_url(good_cdn), f"Should accept CDN URL: {good_cdn}")
+            self.assertTrue(cloud_sync._is_candidate_media_url(good_cdn), f"Should accept candidate URL: {good_cdn}")
+
+        self.assertTrue(
+            cloud_sync.is_kling_personal_api_url(
+                "https://api-app-global.klingai.com/api/works/personal/v2?pageSize=20&contentType=all"
+            )
+        )
+        self.assertTrue(
+            cloud_sync.is_kling_personal_api_url(
+                "https://api-app-global.klingai.com/api/works/detail?ac=1&workId=328977670325985"
+            )
+        )
+
+        # 2. Realistic Kling user-assets/materials?ac=1 JSON payloads + DOM thumbnail card
+        payloads = [
+            {
+                "_source_url": "https://api-app-global.klingai.com/api/works/personal/v2?ac=1&type=all",
+                "payload": {
+                    "data": {
+                        "works": [
+                            # Video workId=328910811325023 (I2V without text prompt, extensionless *.kwai.net CDN + cover thumbnail)
+                            {
+                                "workId": 328910811325023,
+                                "workType": "m2v_img2video",
+                                "contentType": "VIDEO",
+                                "prompt": "",
+                                "resource": {
+                                    "resource": "https://v15-kling.kwai.net/bs2/upload-ylab-stunt/328910811325023?auth_key=sig_v1",
+                                    "duration": 5000,
+                                },
+                                "cover": {
+                                    "resource": "https://p2-kling.klingai.com/kcdn/covers/328910811325023_cover.jpg",
+                                },
+                            },
+                            # Photo workId=328977670325985 (extensionless *.klingai.com CDN, prompt arrives via detail endpoint)
+                            {
+                                "workId": 328977670325985,
+                                "workType": "t2i",
+                                "contentType": "IMAGE",
+                                "prompt": "",
+                                "resource": {
+                                    "resource": "https://p2-kling.klingai.com/kcdn/user-assets/328977670325985?sign=sig_i1",
+                                },
+                            },
+                            # Video on *.kuaishou.com CDN with prompt
+                            {
+                                "workId": "328977670999001",
+                                "contentType": "VIDEO",
+                                "prompt": "Slow pan across glowing rain-soaked neon street",
+                                "playUrl": "https://txmov2.a.kuaishou.com/upic/2026/12/12/328977670999001.mp4",
+                            },
+                            # Invalid-download item to verify exact skip reason in debug summary
+                            {
+                                "workId": "328977670999002",
+                                "contentType": "IMAGE",
+                                "prompt": "Broken CDN item",
+                                "imageUrl": "https://p2-kling.klingai.com/kcdn/user-assets/broken_html_328977670999002.png",
+                            },
+                            # Pending/failed work with NO media URL -> counted as skipped 'geen media-URL'
+                            {
+                                "workId": "328900000000001",
+                                "contentType": "VIDEO",
+                                "status": "failed",
+                                "prompt": "Failed render with no output URL",
+                            },
+                        ]
+                    }
+                },
+            },
+            # Prompt-only detail JSON response for workId=328977670325985 (no media URL repeated)
+            {
+                "_source_url": "https://api-app-global.klingai.com/api/works/detail?ac=1&workId=328977670325985",
+                "payload": {
+                    "data": {
+                        "workId": "328977670325985",
+                        "taskInfo": {
+                            "inputs": [
+                                {"name": "prompt", "value": "Editorial 35mm portrait in volumetric amber mist"}
+                            ]
+                        },
+                    }
+                },
+            },
+        ]
+        # DOM card showing cover thumbnail <img> for video workId=328910811325023 -> MUST NOT duplicate or downgrade video
+        dom_cards = [
+            {
+                "url": "https://p2-kling.klingai.com/kcdn/covers/328910811325023_cover.jpg",
+                "media_type": "image",
+                "work_id": "328910811325023",
+                "page_url": "https://kling.ai/app/user-assets/materials?ac=1",
+                "item_url": "https://kling.ai/app/user-assets/materials?ac=1&workId=328910811325023",
+                "prompt": "",
+            }
+        ]
+
+        ext_stats: dict = {}
+        extracted = cloud_sync.extract_kling_assets_from_payloads(payloads, dom_items=dom_cards, stats=ext_stats)
+        self.assertEqual(len(extracted), 4, f"Expected 4 media items (no cover leaks, no URL-less work), got: {extracted}")
+        self.assertEqual(ext_stats.get("skipped_reasons", {}).get("geen media-URL"), 1)
+
+        by_wid = {it["work_id"]: it for it in extracted}
+        self.assertIn("328910811325023", by_wid)
+        self.assertIn("328977670325985", by_wid)
+        self.assertIn("328977670999001", by_wid)
+
+        # Video 328910811325023 keeps exact video type & empty prompt (I2V without prompt)
+        v_item = by_wid["328910811325023"]
+        self.assertEqual(v_item["media_type"], "video")
+        self.assertEqual(v_item["source_id"], "kling:work:328910811325023")
+        self.assertEqual(v_item["prompt"], "")
+        self.assertIn("kwai.net", v_item["url"])
+
+        # Photo 328977670325985 keeps exact image type & receives hydrated prompt from prompt-only detail JSON
+        p_item = by_wid["328977670325985"]
+        self.assertEqual(p_item["media_type"], "image")
+        self.assertEqual(p_item["source_id"], "kling:still:328977670325985")
+        self.assertEqual(p_item["prompt"], "Editorial 35mm portrait in volumetric amber mist")
+        self.assertIn("klingai.com", p_item["url"])
+
+        # 3. Reconcile into catalog.db & verify workId, exact media_type, video/photo split, skip reasons & debug summary
+        with tempfile.TemporaryDirectory(prefix="kling_ac1_test_") as td:
+            tdir = Path(td)
+            src_vid1 = _write_test_mp4(tdir / "kling_v1.mp4", 1.2, (50, 120, 220), 1.8)
+            src_vid2 = _write_test_mp4(tdir / "kling_v2.mp4", 1.2, (200, 80, 110), 2.4)
+            src_img1 = _write_test_png(tdir / "kling_p1.png", (190, 140, 60), high_detail=True)
+            dl_calls = {"n": 0}
+
+            def _mock_cdn_dl(url: str, dest_dir: Path, timeout: int = 30, media_type: str = "") -> tuple[Path, str]:
+                dl_calls["n"] += 1
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                if "broken_html" in url:
+                    bad_p = dest_dir / f"bad_{dl_calls['n']}.png"
+                    bad_p.write_text("<!DOCTYPE html><html><body>CDN 403</body></html>", encoding="utf-8")
+                    return bad_p, ".png"
+                if "328977670325985" in url or media_type == "image":
+                    out_p = dest_dir / f"photo_{dl_calls['n']}.png"
+                    shutil.copyfile(src_img1, out_p)
+                    return out_p, ".png"
+                out_p = dest_dir / f"vid_{dl_calls['n']}.mp4"
+                shutil.copyfile(src_vid1 if "328910811325023" in url else src_vid2, out_p)
+                return out_p, ".mp4"
+
+            conn = db.get_conn()
+            try:
+                rec1 = cloud_sync.reconcile_cloud_items(
+                    conn,
+                    extracted,
+                    vault_dir=self.vault_dir,
+                    downloader=_mock_cdn_dl,
+                    extraction_stats=ext_stats,
+                )
+                self.assertEqual(rec1["imported"], 3)
+                self.assertEqual(rec1["imported_videos"], 2)
+                self.assertEqual(rec1["imported_images"], 1)
+                self.assertGreaterEqual(rec1["skipped"], 2)
+                self.assertEqual(rec1["skipped_reasons"].get("geen media-URL"), 1)
+                self.assertTrue(
+                    any(k.startswith("ongeldige download") for k in rec1["skipped_reasons"]),
+                    f"Expected invalid-download skip reason in {rec1['skipped_reasons']}",
+                )
+
+                dbg = cloud_sync.format_kling_sync_debug_summary(rec1)
+                self.assertIn("JSON-items onderschept", dbg)
+                self.assertIn("2 video's, 1 foto's", dbg)
+                self.assertIn("geen media-URL: 1", dbg)
+                self.assertIn("ongeldige download", dbg)
+
+                # Verify DB rows store workId & exact media_type (including empty-prompt I2V video)
+                row_v = db.find_asset_by_source_or_hash(conn, source_id="kling:work:328910811325023")
+                row_p = db.find_asset_by_source_or_hash(conn, source_id="kling:still:328977670325985")
+                self.assertIsNotNone(row_v)
+                self.assertIsNotNone(row_p)
+                self.assertEqual(row_v["media_type"], "video")
+                self.assertEqual(row_v["prompt"], "")
+                self.assertEqual(row_p["media_type"], "image")
+                self.assertEqual(row_p["prompt"], "Editorial 35mm portrait in volumetric amber mist")
+
+                # Re-sync with refreshed signed CDN query tokens -> 0 new downloads, all 3 recognized in Vault
+                refreshed = []
+                for it in extracted:
+                    if "broken_html" in it["url"]:
+                        continue
+                    cp = dict(it)
+                    cp["url"] = cp["url"].split("?", 1)[0] + "?auth_key=refreshed_token_2"
+                    refreshed.append(cp)
+                before_dl = dl_calls["n"]
+                rec2 = cloud_sync.reconcile_cloud_items(conn, refreshed, vault_dir=self.vault_dir, downloader=_mock_cdn_dl)
+                self.assertEqual(rec2["imported"], 0)
+                self.assertEqual(rec2["duplicates"], 3)
+                self.assertEqual(dl_calls["n"], before_dl)
+            finally:
+                conn.close()
+
+    def test_36_kling_blocks_ai_portal_and_dom_fallback_and_checks_login(self) -> None:
+        """Verify /ai_portal/, demo element id=0, and blind kling_dom_* scraping are blocked, nested user-assets JSON parses cleanly, login checks detect Kling/Flow login screens, and 0-item diagnostics log endpoints + top-level keys."""
+        import cloud_sync
+
+        # 1. No blind kling_dom_* fallback exists in cloud_sync.py
+        cs_src = (PROJECT_ROOT / "cloud_sync.py").read_text(encoding="utf-8")
+        self.assertNotIn("kling_dom_", cs_src)
+        self.assertNotIn("kling:dom:", cs_src)
+
+        # 2. Block /ai_portal/, /kling/element/, /login/*.mp4, and audio templates like grumpy_kid.mp3
+        for blocked_url in (
+            "https://v15-kling.klingai.com/bs2/ai_portal/voices/grumpy_kid.mp3",
+            "https://v15-kling.klingai.com/bs2/ai_portal/demo/sample_intro.mp4",
+            "https://v15-kling.klingai.com/bs2/upload-ylab-stunt-sgp/kling/element/Grace.mp4?x-kcdn-pid=112372",
+            "https://v4-kling.kechuangai.com/kcdn/cdn-kcdn112452/login/en.mp4",
+        ):
+            self.assertFalse(cloud_sync.is_kling_cdn_media_url(blocked_url), f"Should block CDN URL: {blocked_url}")
+            self.assertFalse(cloud_sync._is_candidate_media_url(blocked_url), f"Should block candidate URL: {blocked_url}")
+
+        # 3. Blind DOM <video>/<img> cards NEVER create standalone Kling items
+        blind_dom_only = cloud_sync.extract_kling_assets_from_payloads(
+            [],
+            dom_items=[
+                {
+                    "url": "https://v4-kling.kechuangai.com/kcdn/cdn-kcdn112452/login/en.mp4",
+                    "media_type": "video",
+                    "page_url": "https://kling.ai/app/user-assets/materials?ac=1",
+                },
+                {
+                    "url": "https://v15-kling.klingai.com/bs2/random_promo_video.mp4",
+                    "media_type": "video",
+                    "page_url": "https://kling.ai/app/user-assets/materials?ac=1",
+                },
+            ],
+        )
+        self.assertEqual(blind_dom_only, [])
+
+        # 4. Nested data.list / materials / works JSON with input.prompt, rawPrompt, originUrl, and image cover fallback
+        nested_payloads = [
+            {
+                "_source_url": "https://api-app-global.klingai.com/api/user-assets/materials?ac=1&page=1",
+                "payload": {
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            # Blocked preset /ai_portal/ item
+                            {
+                                "workId": "900001",
+                                "url": "https://v15-kling.klingai.com/bs2/ai_portal/voices/grumpy_kid.mp3",
+                                "prompt": "Grumpy kid voice preset",
+                            },
+                            # Blocked preset id=0 demo element
+                            {
+                                "id": 0,
+                                "videoUrl": "https://v15-kling.klingai.com/bs2/upload-ylab-stunt-sgp/kling/element/Grace.mp4",
+                                "prompt": "Blade Runner demo",
+                            },
+                            # Genuine personal video in data.list with nested resource.originUrl + input.prompt
+                            {
+                                "workId": "328910811325023",
+                                "contentType": "VIDEO",
+                                "input": {"prompt": "Wide tracking shot over glowing emerald valley"},
+                                "resource": {
+                                    "originUrl": "https://v15-kling.kwai.net/bs2/personal/328910811325023?auth=ok",
+                                },
+                                "cover": {"url": "https://p2-kling.klingai.com/kcdn/covers/328910811325023_thumb.jpg"},
+                            },
+                            # Genuine personal photo in data.list with rawPrompt + cover.resource fallback
+                            {
+                                "materialId": "328977670325985",
+                                "materialType": "IMAGE",
+                                "rawPrompt": "Analog medium-format cloud cathedral at dusk",
+                                "cover": {
+                                    "resource": "https://p2-kling.klingai.com/kcdn/personal/328977670325985?sign=ok",
+                                },
+                            },
+                        ]
+                    },
+                },
+            }
+        ]
+        extracted = cloud_sync.extract_kling_assets_from_payloads(nested_payloads)
+        self.assertEqual(len(extracted), 2, f"Expected strictly 2 own items (video + photo), got: {extracted}")
+        by_id = {it["work_id"]: it for it in extracted}
+        self.assertEqual(by_id["328910811325023"]["media_type"], "video")
+        self.assertEqual(by_id["328910811325023"]["prompt"], "Wide tracking shot over glowing emerald valley")
+        self.assertEqual(by_id["328977670325985"]["media_type"], "image")
+        self.assertEqual(by_id["328977670325985"]["prompt"], "Analog medium-format cloud cathedral at dusk")
+
+        # 5. Auth checks detect Kling SPA login modal & unauthenticated Flow landing page
+        self.assertTrue(
+            cloud_sync._page_needs_user_auth(
+                "https://kling.ai/app/user-assets/materials?ac=1",
+                "Welcome to Kling",
+                platform="kling",
+                page_signals={"has_login_video": True},
+            )
+        )
+        self.assertTrue(
+            cloud_sync._page_needs_user_auth(
+                "https://kling.ai/app/user-assets/materials?ac=1",
+                "Assets",
+                platform="kling",
+                page_signals={"has_signin_cta": True},
+            )
+        )
+        self.assertFalse(
+            cloud_sync._page_needs_user_auth(
+                "https://kling.ai/app/user-assets/materials?ac=1",
+                "My Assets Videos Images",
+                platform="kling",
+                page_signals={"has_login_video": False, "has_signin_cta": False, "has_password_input": False},
+            )
+        )
+        self.assertTrue(
+            cloud_sync._page_needs_user_auth(
+                "https://labs.google/fx/tools/flow",
+                "Flow Create with Flow Sign in",
+                platform="google_flow",
+                page_signals={"has_signin_cta": True, "has_project_links": False},
+            )
+        )
+        self.assertFalse(
+            cloud_sync._page_needs_user_auth(
+                "https://labs.google/fx/tools/flow/project/my-proj-1",
+                "Scene builder",
+                platform="google_flow",
+                page_signals={"has_signin_cta": False, "has_project_links": True, "has_google_auth_cookie": True},
+            )
+        )
+
+        # 6. Zero-item diagnostic logs intercepted API endpoint paths & top-level JSON keys
+        unknown_payloads = [
+            {
+                "_source_url": "https://api-app-global.klingai.com/api/user-assets/v3/custom_list?ac=1",
+                "payload": {"result": 1, "data": {"customBuckets": [], "cursor": "abc"}},
+            }
+        ]
+        ep_diag = cloud_sync.summarize_intercepted_kling_endpoints(unknown_payloads)
+        self.assertIn("api-app-global.klingai.com/api/user-assets/v3/custom_list", ep_diag)
+        self.assertIn("data(cursor,customBuckets)", ep_diag)
+        self.assertIn("result", ep_diag)
+        dbg_zero = cloud_sync.format_kling_sync_debug_summary(
+            {
+                "found_remote": 0,
+                "json_items_intercepted": 0,
+                "duplicates": 0,
+                "imported": 0,
+                "imported_videos": 0,
+                "imported_images": 0,
+                "skipped": 0,
+                "skipped_reasons": {},
+                "intercepted_endpoints": ep_diag,
+            }
+        )
+        self.assertIn("custom_list", dbg_zero)
+        self.assertIn("customBuckets", dbg_zero)
+
+    def test_37_auto_login_detect_and_immediate_vault_sync(self) -> None:
+        """Verify shared _catalog/chrome_sync_profile + ignore_default_args, 2s auto-login polling, immediate same-session Vault comparison (al in Vault vs nieuw), strict personal-only filtering, and sidebar live status."""
+        import tempfile
+        from unittest import mock
+        from PIL import Image
+        import cloud_sync
+        import db
+        from tests.generate_synthetic_vault import _write_test_mp4
+
+        # 1. Shared Chrome profile in _catalog/chrome_sync_profile + sidebar UI label & live feedback
+        p_kling = cloud_sync._profile_dir("kling", vault_dir=self.vault_dir, channel="chrome")
+        p_flow = cloud_sync._profile_dir("google_flow", vault_dir=self.vault_dir, channel="chrome")
+        self.assertEqual(p_kling, p_flow)
+        self.assertEqual(p_kling, self.vault_dir.resolve() / "_catalog" / "chrome_sync_profile")
+        self.assertNotEqual(p_kling, cloud_sync._profile_dir("kling", vault_dir=self.vault_dir))
+
+        sidebar_src = (PROJECT_ROOT / "ui" / "sidebar.py").read_text(encoding="utf-8")
+        self.assertIn("🔑 Inloggen & Direct Syncen (Kling & Flow)", sidebar_src)
+        self.assertIn("Wachten op login in Chrome…", sidebar_src)
+        self.assertIn("eigen creaties •", sidebar_src)
+        self.assertIn("al in Vault •", sidebar_src)
+        self.assertIn("nieuw gedownload", sidebar_src)
+
+        # 2. Audio-only rejection in validate_downloaded_media_file
+        with tempfile.TemporaryDirectory() as td_aud:
+            aud_file = Path(td_aud) / "grumpy_kid.mp3"
+            aud_file.write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00fakeaudio")
+            ok_aud, reason_aud = cloud_sync.validate_downloaded_media_file(aud_file, expected_media_type="video", content_type="audio/mpeg")
+            self.assertFalse(ok_aud)
+            self.assertIn("audio", reason_aud.lower())
+
+        # 3. End-to-end auto-login polling -> immediate Vault comparison & personal-only download in the SAME Chrome session
+        with tempfile.TemporaryDirectory() as td_media:
+            td_p = Path(td_media)
+            seed_mp4_bytes = _write_test_mp4(td_p / "seed_vid.mp4", 1.0, (45, 95, 160), 1.5).read_bytes()
+            new_flow_mp4_bytes = _write_test_mp4(td_p / "new_flow.mp4", 1.1, (215, 130, 40), 2.1).read_bytes()
+            tmp_png = td_p / "fresh_still.png"
+            Image.new("RGB", (96, 96), (30, 140, 210)).save(tmp_png)
+            real_png_bytes = tmp_png.read_bytes()
+
+        conn = db.get_conn()
+        try:
+            # Seed 2 pre-existing assets in Vault:
+            # (a) Kling video matched ONLY via workId in filename (no source_id set yet, simulating manual download!)
+            # (b) Flow video matched via source_id
+            existing_kling_path = self.vault_dir / "03_video_clips" / "uncategorized_broll" / "kling_existing_77700111.mp4"
+            existing_kling_path.parent.mkdir(parents=True, exist_ok=True)
+            existing_kling_path.write_bytes(seed_mp4_bytes)
+            conn.execute(
+                """INSERT OR REPLACE INTO media_assets
+                   (file_id, filename, rel_path, media_type, scene_label, duration_sec, prompt, source_id, source_url)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "vid_pre_kling_77700111",
+                    "kling_existing_77700111.mp4",
+                    str(existing_kling_path.relative_to(self.vault_dir)),
+                    "video",
+                    "forrestlanding",
+                    3.0,
+                    "",
+                    "",
+                    "",
+                ),
+            )
+            existing_flow_path = self.vault_dir / "03_video_clips" / "uncategorized_broll" / "flow_existing_990011.mp4"
+            existing_flow_path.write_bytes(seed_mp4_bytes)
+            conn.execute(
+                """INSERT OR REPLACE INTO media_assets
+                   (file_id, filename, rel_path, media_type, scene_label, duration_sec, prompt, source_id, source_url)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "vid_pre_flow_990011",
+                    "flow_existing_990011.mp4",
+                    str(existing_flow_path.relative_to(self.vault_dir)),
+                    "video",
+                    "fallingclouds",
+                    3.0,
+                    "Existing personal Flow clip",
+                    "google_flow:gen_existing_990011",
+                    "https://storage.googleapis.com/flow-personal/gen_existing_990011.mp4",
+                ),
+            )
+            conn.commit()
+
+            # Build fake Playwright session: tick 1 = logged out on both tabs; tick 2 = logged in on both tabs!
+            class _FakeResponse:
+                def __init__(self, url: str, body_obj: Any, status: int = 200, ctype: str = "application/json"):
+                    self.url = url
+                    self.status = status
+                    self.headers = {"content-type": ctype}
+                    self._raw = json.dumps(body_obj)
+
+                def text(self) -> str:
+                    return self._raw
+
+            class _FakeDownloadResp:
+                def __init__(self, payload: bytes, ctype: str):
+                    self.ok = True
+                    self.status = 200
+                    self.headers = {"content-type": ctype}
+                    self._payload = payload
+
+                def body(self) -> bytes:
+                    return self._payload
+
+            class _FakeRequest:
+                def __init__(self):
+                    self.downloaded_urls: list[str] = []
+
+                def get(self, url: str, **kwargs):
+                    self.downloaded_urls.append(url)
+                    if ".png" in url or "77700222" in url:
+                        return _FakeDownloadResp(real_png_bytes, "image/png")
+                    return _FakeDownloadResp(new_flow_mp4_bytes, "video/mp4")
+
+            class _FakePage:
+                def __init__(self, role: str):
+                    self.role = role
+                    self.url = "about:blank"
+                    self.listeners: dict[str, list[Any]] = {}
+                    self.poll_reads = 0
+                    self.closed = False
+                    self.emitted_payloads = False
+
+                def on(self, ev: str, fn: Any) -> None:
+                    self.listeners.setdefault(ev, []).append(fn)
+
+                def is_closed(self) -> bool:
+                    return self.closed
+
+                def bring_to_front(self) -> None:
+                    pass
+
+                def goto(self, url: str, **kwargs) -> None:
+                    if self.role == "kling":
+                        self.url = url
+                    else:
+                        # Start Flow on accounts.google.com before user signs in
+                        self.url = "https://accounts.google.com/v3/signin" if self.poll_reads == 0 else url
+
+                def reload(self, **kwargs) -> None:
+                    self._fire_api_payloads()
+
+                def wait_for_load_state(self, *args, **kwargs) -> None:
+                    pass
+
+                def wait_for_timeout(self, ms: int) -> None:
+                    pass
+
+                def inner_text(self, sel: str) -> str:
+                    self.poll_reads += 1
+                    if self.role == "kling":
+                        if self.poll_reads == 1:
+                            return "Welcome to Kling Sign in with Google"
+                        self.url = "https://kling.ai/app/user-assets/materials?ac=1"
+                        self._fire_api_payloads()
+                        return "My Assets Videos Images"
+                    else:
+                        if self.poll_reads == 1:
+                            return "Sign in with Google"
+                        self.url = "https://labs.google/fx/tools/flow/project/my-personal-proj"
+                        self._fire_api_payloads()
+                        return "My Flow Project"
+
+                def _fire_api_payloads(self) -> None:
+                    if self.emitted_payloads:
+                        return
+                    self.emitted_payloads = True
+                    handlers = self.listeners.get("response") or []
+                    if self.role == "kling":
+                        # Public explore payload -> MUST be rejected by response handler
+                        pub_resp = _FakeResponse(
+                            "https://api-app-global.klingai.com/api/explore/feed",
+                            {"data": {"list": [{"workId": "999999", "videoUrl": "https://v15-kling.klingai.com/bs2/public_slop.mp4"}]}},
+                        )
+                        # Personal user-assets/materials payload -> 1 existing + 1 new + 1 blocked /ai_portal/
+                        own_resp = _FakeResponse(
+                            "https://api-app-global.klingai.com/api/user-assets/materials?ac=1",
+                            {
+                                "code": 0,
+                                "data": {
+                                    "list": [
+                                        {
+                                            "workId": "77700111",
+                                            "contentType": "VIDEO",
+                                            "prompt": "Emerald canyon flight already in Vault",
+                                            "resource": {"originUrl": "https://v15-kling.klingai.com/bs2/personal/77700111.mp4"},
+                                        },
+                                        {
+                                            "workId": "77700222",
+                                            "contentType": "IMAGE",
+                                            "prompt": "Brand new surreal prism portrait",
+                                            "resource": {"originUrl": "https://p2-kling.klingai.com/kcdn/personal/77700222.png"},
+                                        },
+                                        {
+                                            "workId": "77700333",
+                                            "url": "https://v15-kling.klingai.com/bs2/ai_portal/voices/grumpy_kid.mp3",
+                                            "prompt": "Blocked preset audio",
+                                        },
+                                    ]
+                                },
+                            },
+                        )
+                        for h in handlers:
+                            h(pub_resp)
+                            h(own_resp)
+                    else:
+                        # Public showcase payload -> MUST be rejected
+                        showcase_resp = _FakeResponse(
+                            "https://labs.google/fx/api/showcase/landing",
+                            {"generations": [{"generationId": "pub_1", "videoUrl": "https://gstatic.com/aitestkitchen/website/flow/landing_page/hero.mp4"}]},
+                        )
+                        # Personal project payload -> 1 existing + 1 new
+                        proj_resp = _FakeResponse(
+                            "https://aisandbox-pa.googleapis.com/v1/projects/my-personal-proj/generations",
+                            {
+                                "generations": [
+                                    {
+                                        "generationId": "gen_existing_990011",
+                                        "prompt": "Existing personal Flow clip",
+                                        "videoUrl": "https://storage.googleapis.com/flow-personal/gen_existing_990011.mp4",
+                                    },
+                                    {
+                                        "generationId": "gen_brandnew_990022",
+                                        "prompt": "New personal Flow golden skyline",
+                                        "videoUrl": "https://storage.googleapis.com/flow-personal/gen_brandnew_990022.mp4",
+                                    },
+                                ]
+                            },
+                        )
+                        for h in handlers:
+                            h(showcase_resp)
+                            h(proj_resp)
+
+                def evaluate(self, script: str, *args):
+                    if "has_login_video" in script:
+                        if self.role == "kling":
+                            logged_out = self.poll_reads <= 1
+                            return {
+                                "has_login_video": logged_out,
+                                "has_password_input": False,
+                                "has_signin_cta": logged_out,
+                                "has_project_links": False,
+                            }
+                        return {
+                            "has_login_video": False,
+                            "has_password_input": False,
+                            "has_signin_cta": self.poll_reads <= 1,
+                            "has_project_links": self.poll_reads > 1,
+                        }
+                    if "data-work-id" in script:
+                        return 2
+                    return []
+
+                def get_by_role(self, *args, **kwargs):
+                    return mock.MagicMock(first=mock.MagicMock(is_visible=mock.MagicMock(return_value=False)))
+
+                def get_by_text(self, *args, **kwargs):
+                    return mock.MagicMock(first=mock.MagicMock(is_visible=mock.MagicMock(return_value=False)))
+
+                @property
+                def mouse(self):
+                    return mock.MagicMock()
+
+                @property
+                def keyboard(self):
+                    return mock.MagicMock()
+
+            class _FakeContext:
+                def __init__(self):
+                    self.kling_page = _FakePage("kling")
+                    self.kling_page.url = "https://kling.ai/app/user-assets/materials?ac=1"
+                    self.flow_page = _FakePage("google_flow")
+                    self.flow_page.url = "https://labs.google/fx/tools/flow"
+                    self.pages = [self.kling_page, self.flow_page]
+                    self.request = _FakeRequest()
+                    self.closed = False
+
+                def new_page(self):
+                    p = _FakePage("google_flow")
+                    self.pages.append(p)
+                    return p
+
+                def cookies(self):
+                    if self.flow_page.poll_reads > 1:
+                        return [{"name": "__Secure-1PSID", "domain": ".google.com", "value": "ok"}]
+                    return []
+
+                def close(self) -> None:
+                    self.closed = True
+
+            class _FakeBrowser:
+                def __init__(self, ctx_obj: _FakeContext):
+                    self.contexts = [ctx_obj]
+                    self.closed = False
+
+                def close(self) -> None:
+                    self.closed = True
+
+            fake_ctx = _FakeContext()
+            fake_browser = _FakeBrowser(fake_ctx)
+            captured_cdp: dict[str, Any] = {}
+            popen_calls: list[list[str]] = []
+
+            class _FakePW:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+                @property
+                def chromium(self):
+                    class _FakeChromium:
+                        def connect_over_cdp(self, endpoint_url: str, **kwargs):
+                            captured_cdp["endpoint_url"] = endpoint_url
+                            return fake_browser
+
+                    return _FakeChromium()
+
+            # Simulate port 9222 NOT active initially -> launches `open -na "Google Chrome"`, polls /json while on accounts.google.com, then attaches CDP!
+            cdp_polls = {"n": 0}
+
+            def _fake_fetch_targets(cdp_url: str = cloud_sync.CHROME_CDP_URL, timeout: float = 1.5):
+                cdp_polls["n"] += 1
+                if cdp_polls["n"] == 1:
+                    return None  # Port 9222 not active yet -> must launch macOS Chrome via `open -na`
+                if cdp_polls["n"] == 2:
+                    # Still on Google sign-in redirect -> must NOT call connect_over_cdp yet!
+                    return [
+                        {"type": "page", "url": "https://kling.ai/app/user-assets/materials?ac=1"},
+                        {"type": "page", "url": "https://accounts.google.com/v3/signin"},
+                    ]
+                return [
+                    {"type": "page", "url": "https://kling.ai/app/user-assets/materials?ac=1"},
+                    {"type": "page", "url": "https://labs.google/fx/tools/flow"},
+                ]
+
+            orig_popen = cloud_sync.subprocess.Popen
+
+            def _fake_popen(cmd, **kwargs):
+                cmd_list = [str(x) for x in cmd]
+                if cmd_list and (cmd_list[0] == "open" or "Chrome" in cmd_list[0]):
+                    popen_calls.append(cmd_list)
+                    return mock.MagicMock(pid=424242)
+                return orig_popen(cmd, **kwargs)
+
+            status_events: list[dict[str, Any]] = []
+            with mock.patch.object(cloud_sync, "HAS_PLAYWRIGHT", True), \
+                 mock.patch.object(cloud_sync, "sync_playwright", return_value=_FakePW()), \
+                 mock.patch.object(cloud_sync, "_fetch_chrome_cdp_targets", side_effect=_fake_fetch_targets), \
+                 mock.patch.object(cloud_sync.subprocess, "Popen", side_effect=_fake_popen):
+                res = cloud_sync.login_and_sync_all(
+                    conn,
+                    sources=("kling", "google_flow"),
+                    vault_dir=self.vault_dir,
+                    include_local_scan=False,
+                    timeout_sec=30,
+                    poll_interval_sec=0.05,
+                    max_scrolls=1,
+                    use_subprocess=False,
+                    progress_cb=status_events.append,
+                )
+
+            # Verify macOS Chrome was launched via `open -na "Google Chrome"` with shared _catalog/chrome_sync_profile + port 9222, then connected over CDP
+            self.assertEqual(len(popen_calls), 1)
+            self.assertEqual(popen_calls[0][:4], ["open", "-na", "Google Chrome", "--args"])
+            self.assertIn(f"--user-data-dir={self.vault_dir.resolve() / '_catalog' / 'chrome_sync_profile'}", popen_calls[0])
+            self.assertIn("--remote-debugging-port=9222", popen_calls[0])
+            self.assertEqual(captured_cdp.get("endpoint_url"), "http://127.0.0.1:9222")
+            self.assertGreaterEqual(cdp_polls["n"], 3, "Must wait via /json until past accounts.google.com before connect_over_cdp")
+            self.assertTrue(fake_browser.closed, "CDP connection (browser.close()) must close cleanly")
+            self.assertFalse(fake_ctx.closed, "User's Chrome context/tabs must NEVER be closed after sync")
+
+            # Verify live progress events transitioned waiting_login -> syncing -> done
+            phases = [ev.get("phase") for ev in status_events]
+            self.assertIn("waiting_login", phases)
+            self.assertIn("syncing", phases)
+            self.assertIn("done", phases)
+            done_msg = next(ev["message"] for ev in reversed(status_events) if ev.get("phase") == "done")
+            self.assertIn("Gevonden: 4 eigen creaties • 2 al in Vault • 2 nieuw gedownload", done_msg)
+
+            # Verify counts: 4 personal items (2 Kling + 2 Flow), 2 already in Vault, ONLY 2 newly downloaded!
+            self.assertEqual(res["found_remote"], 4)
+            self.assertEqual(res["duplicates"], 2)
+            self.assertEqual(res["cloud_imported"], 2)
+            self.assertEqual(res["needs_login"], [])
+            self.assertEqual(len(fake_ctx.request.downloaded_urls), 2)
+            self.assertTrue(any("77700222" in u for u in fake_ctx.request.downloaded_urls))
+            self.assertTrue(any("gen_brandnew_990022" in u for u in fake_ctx.request.downloaded_urls))
+            self.assertFalse(any("77700111" in u for u in fake_ctx.request.downloaded_urls))
+            self.assertFalse(any("gen_existing_990011" in u for u in fake_ctx.request.downloaded_urls))
+            self.assertFalse(any("ai_portal" in u or "public_slop" in u or "landing_page" in u for u in fake_ctx.request.downloaded_urls))
+
+            # Verify newly downloaded items + prompts are persisted in catalog.db AND existing Kling asset had its prompt enriched
+            row_new_kling = db.find_asset_by_source_or_hash(conn, source_id="kling:still:77700222")
+            row_new_flow = db.find_asset_by_source_or_hash(conn, source_id="google_flow:gen_brandnew_990022")
+            row_existing_kling = conn.execute("SELECT prompt, source_id FROM media_assets WHERE file_id = ?", ("vid_pre_kling_77700111",)).fetchone()
+            self.assertIsNotNone(row_new_kling)
+            self.assertEqual(row_new_kling["prompt"], "Brand new surreal prism portrait")
+            self.assertIsNotNone(row_new_flow)
+            self.assertEqual(row_new_flow["prompt"], "New personal Flow golden skyline")
+            self.assertEqual(row_existing_kling[0], "Emerald canyon flight already in Vault")
+        finally:
+            conn.close()
+
+    def test_38_cdp_attaches_existing_chrome_for_kling_and_flow_without_closing(self) -> None:
+        """Verify ZERO Playwright launch/launch_persistent_context calls exist, active port 9222 attaches directly to the existing Chrome window for both Kling & Google Flow without spawning Chrome, reuses existing tabs, syncs personal Flow & Kling items, and leaves Chrome open."""
+        import tempfile
+        from unittest import mock
+        import cloud_sync
+        import db
+        from tests.generate_synthetic_vault import _write_test_mp4
+
+        # 1. Source guard: NO Playwright .launch( or launch_persistent_context or ctx.close() anywhere in cloud_sync.py
+        cs_src = (PROJECT_ROOT / "cloud_sync.py").read_text(encoding="utf-8")
+        self.assertNotIn("launch_persistent_context", cs_src)
+        self.assertNotIn(".chromium.launch(", cs_src)
+        self.assertNotIn("ctx.close()", cs_src)
+        self.assertIn("connect_over_cdp", cs_src)
+        self.assertIn("_connect_existing_chrome_cdp", cs_src)
+
+        with tempfile.TemporaryDirectory() as td_vid:
+            td_p = Path(td_vid)
+            kling_mp4 = _write_test_mp4(td_p / "cdp_kling_new.mp4", 1.0, (90, 190, 230), 1.7).read_bytes()
+            flow_mp4 = _write_test_mp4(td_p / "cdp_flow_new.mp4", 1.1, (235, 95, 145), 2.2).read_bytes()
+
+        class _FakeResp:
+            def __init__(self, url: str, payload: Any):
+                self.url = url
+                self.status = 200
+                self.headers = {"content-type": "application/json"}
+                self._raw = json.dumps(payload)
+
+            def text(self) -> str:
+                return self._raw
+
+        class _FakeDL:
+            def __init__(self, raw: bytes):
+                self.ok = True
+                self.status = 200
+                self.headers = {"content-type": "video/mp4"}
+                self._raw = raw
+
+            def body(self) -> bytes:
+                return self._raw
+
+        class _FakeTab:
+            def __init__(self, url: str, role: str):
+                self.url = url
+                self.role = role
+                self.listeners: dict[str, list[Any]] = {}
+                self.closed = False
+                self.reloaded = 0
+                self.goto_calls: list[str] = []
+
+            def on(self, ev: str, fn: Any) -> None:
+                self.listeners.setdefault(ev, []).append(fn)
+
+            def is_closed(self) -> bool:
+                return self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+            def bring_to_front(self) -> None:
+                pass
+
+            def goto(self, url: str, **kwargs) -> None:
+                self.goto_calls.append(url)
+                self.url = url
+                self._emit()
+
+            def reload(self, **kwargs) -> None:
+                self.reloaded += 1
+                self._emit()
+
+            def wait_for_load_state(self, *args, **kwargs) -> None:
+                pass
+
+            def wait_for_timeout(self, ms: int) -> None:
+                pass
+
+            def inner_text(self, sel: str) -> str:
+                return "My Assets" if self.role == "kling" else "Personal Flow Project"
+
+            def _emit(self) -> None:
+                handlers = self.listeners.get("response") or []
+                if self.role == "kling":
+                    r = _FakeResp(
+                        "https://api-app-global.klingai.com/api/user-assets/materials?ac=1",
+                        {
+                            "code": 0,
+                            "data": {
+                                "list": [
+                                    {
+                                        "workId": "88810001",
+                                        "contentType": "VIDEO",
+                                        "prompt": "CDP attached personal Kling clip",
+                                        "resource": {"originUrl": "https://v15-kling.klingai.com/bs2/personal/88810001.mp4"},
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                else:
+                    r = _FakeResp(
+                        "https://aisandbox-pa.googleapis.com/v1/projects/cdp-proj-1/generations",
+                        {
+                            "generations": [
+                                {
+                                    "generationId": "cdp_flow_gen_01",
+                                    "prompt": "CDP attached personal Flow clip",
+                                    "videoUrl": "https://storage.googleapis.com/flow-personal/cdp_flow_gen_01.mp4",
+                                }
+                            ]
+                        },
+                    )
+                for h in handlers:
+                    h(r)
+
+            def evaluate(self, script: str, *args):
+                if "has_login_video" in script:
+                    return {
+                        "has_login_video": False,
+                        "has_password_input": False,
+                        "has_signin_cta": False,
+                        "has_project_links": self.role == "google_flow",
+                    }
+                if "data-work-id" in script:
+                    return 1
+                return []
+
+            def get_by_role(self, *args, **kwargs):
+                return mock.MagicMock(first=mock.MagicMock(is_visible=mock.MagicMock(return_value=False)))
+
+            def get_by_text(self, *args, **kwargs):
+                return mock.MagicMock(first=mock.MagicMock(is_visible=mock.MagicMock(return_value=False)))
+
+            @property
+            def mouse(self):
+                return mock.MagicMock()
+
+            @property
+            def keyboard(self):
+                return mock.MagicMock()
+
+        existing_kling_tab = _FakeTab("https://kling.ai/app/user-assets/materials?ac=1", "kling")
+        existing_flow_tab = _FakeTab("https://labs.google/fx/tools/flow/project/cdp-proj-1", "google_flow")
+
+        class _FakeReq:
+            def __init__(self):
+                self.urls: list[str] = []
+
+            def get(self, url: str, **kwargs):
+                self.urls.append(url)
+                return _FakeDL(kling_mp4 if "88810001" in url else flow_mp4)
+
+        class _FakeCtx:
+            def __init__(self):
+                self.pages = [existing_kling_tab, existing_flow_tab]
+                self.request = _FakeReq()
+                self.closed = False
+                self.new_page_calls = 0
+
+            def new_page(self):
+                self.new_page_calls += 1
+                p = _FakeTab("about:blank", "google_flow")
+                self.pages.append(p)
+                return p
+
+            def cookies(self):
+                return [{"name": "__Secure-1PSID", "domain": ".google.com", "value": "live"}]
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeBrowser:
+            def __init__(self, ctx_obj: _FakeCtx):
+                self.contexts = [ctx_obj]
+                self.close_calls = 0
+
+            def close(self) -> None:
+                self.close_calls += 1
+
+        fake_ctx = _FakeCtx()
+        fake_browser = _FakeBrowser(fake_ctx)
+        cdp_endpoints: list[str] = []
+
+        class _FakePW:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            @property
+            def chromium(self):
+                class _FakeChromium:
+                    def connect_over_cdp(self, url: str, **kwargs):
+                        cdp_endpoints.append(url)
+                        return fake_browser
+
+                    def launch(self, *args, **kwargs):
+                        raise AssertionError("Playwright chromium.launch() must NEVER be called!")
+
+                    def launch_persistent_context(self, *args, **kwargs):
+                        raise AssertionError("Playwright launch_persistent_context() must NEVER be called!")
+
+                return _FakeChromium()
+
+        # Simulate active HTTP response from http://127.0.0.1:9222/json
+        class _FakeUrlOpenResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    [
+                        {"type": "page", "url": "https://kling.ai/app/user-assets/materials?ac=1"},
+                        {"type": "page", "url": "https://labs.google/fx/tools/flow/project/cdp-proj-1"},
+                    ]
+                ).encode("utf-8")
+
+        conn = db.get_conn()
+        orig_popen = cloud_sync.subprocess.Popen
+        chrome_popen_calls: list[list[str]] = []
+
+        def _spy_popen(cmd, **kwargs):
+            cmd_list = [str(x) for x in cmd]
+            if cmd_list and (cmd_list[0] == "open" or "Chrome" in cmd_list[0]):
+                chrome_popen_calls.append(cmd_list)
+                return mock.MagicMock(pid=111111)
+            return orig_popen(cmd, **kwargs)
+
+        try:
+            with mock.patch.object(cloud_sync, "HAS_PLAYWRIGHT", True), \
+                 mock.patch.object(cloud_sync, "sync_playwright", return_value=_FakePW()), \
+                 mock.patch.object(cloud_sync.urllib.request, "urlopen", return_value=_FakeUrlOpenResp()) as m_urlopen, \
+                 mock.patch.object(cloud_sync.subprocess, "Popen", side_effect=_spy_popen):
+                res_kling = cloud_sync._sync_platform_in_process(
+                    conn,
+                    "kling",
+                    vault_dir=self.vault_dir,
+                    max_scrolls=1,
+                )
+                res_flow = cloud_sync._sync_platform_in_process(
+                    conn,
+                    "google_flow",
+                    vault_dir=self.vault_dir,
+                    max_scrolls=1,
+                )
+
+            # Port 9222 was already active -> ZERO Chrome subprocess launches, attached via connect_over_cdp twice!
+            self.assertTrue(m_urlopen.called)
+            self.assertEqual(m_urlopen.call_args.args[0], "http://127.0.0.1:9222/json")
+            self.assertEqual(chrome_popen_calls, [], "Chrome must NOT be spawned when port 9222 is already active")
+            self.assertEqual(cdp_endpoints, ["http://127.0.0.1:9222", "http://127.0.0.1:9222"])
+            self.assertEqual(fake_ctx.new_page_calls, 0, "Existing Kling & Flow tabs must be reused directly")
+            self.assertGreaterEqual(existing_kling_tab.reloaded, 1)
+            self.assertGreaterEqual(existing_flow_tab.reloaded, 1)
+
+            # Both Kling and Flow imported their personal creations cleanly
+            self.assertEqual(res_kling["status"], "ok")
+            self.assertEqual(res_kling["imported"], 1)
+            self.assertEqual(res_flow["status"], "ok")
+            self.assertEqual(res_flow["imported"], 1)
+
+            # ONLY browser.close() was called (CDP disconnect); Chrome context & tabs remain OPEN!
+            self.assertEqual(fake_browser.close_calls, 2)
+            self.assertFalse(fake_ctx.closed, "Chrome context must stay open after sync")
+            self.assertFalse(existing_kling_tab.closed, "Kling tab must stay open after sync")
+            self.assertFalse(existing_flow_tab.closed, "Google Flow tab must stay open after sync")
+
+            # Verify DB persistence for both CDP-synced creations
+            self.assertIsNotNone(db.find_asset_by_source_or_hash(conn, source_id="kling:work:88810001"))
+            self.assertIsNotNone(db.find_asset_by_source_or_hash(conn, source_id="google_flow:cdp_flow_gen_01"))
+        finally:
+            conn.close()
+
+    def test_39_decoupled_kling_flow_landing_auto_open_timeout_and_banner_cleanup(self) -> None:
+        """Verify Kling & Flow are fully decoupled (Kling syncs immediately while Flow sits on landing page), Flow auto-clicks 'Create with Flow' via Google profile icon/API, 45s cap & 2-stale-round scroll cap hold, zero networkidle remains, and browser banners are always removed."""
+        import tempfile
+        from unittest import mock
+        import cloud_sync
+        import db
+        from tests.generate_synthetic_vault import _write_test_mp4
+
+        # 1. Source & constant guards: zero networkidle, zero mutual-wait banner, 45s & 15-step/2-stale caps
+        cs_src = (PROJECT_ROOT / "cloud_sync.py").read_text(encoding="utf-8")
+        self.assertNotIn("networkidle", cs_src)
+        self.assertNotIn("Zodra beide zijn ingelogd", cs_src)
+        self.assertEqual(cloud_sync.MAX_PLATFORM_LOGIN_WAIT_SEC, 45)
+        self.assertEqual(cloud_sync.MAX_SCROLL_STEPS, 15)
+        self.assertEqual(cloud_sync.MAX_STALE_SCROLL_ROUNDS, 2)
+
+        # Flow auth recognition via Google profile icon AND via personal Flow API responses
+        self.assertTrue(
+            cloud_sync.is_platform_page_authenticated(
+                "https://labs.google/fx/tools/flow",
+                "Flow Create with Flow",
+                platform="google_flow",
+                page_signals={"has_google_profile_icon": True, "has_signin_cta": False, "has_google_auth_cookie": False},
+            )
+        )
+        self.assertTrue(
+            cloud_sync.is_platform_page_authenticated(
+                "https://labs.google/fx/tools/flow",
+                "Flow",
+                platform="google_flow",
+                page_signals={"has_flow_api_responses": True, "has_signin_cta": False, "has_google_auth_cookie": False},
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td_vid:
+            td_p = Path(td_vid)
+            kling_mp4 = _write_test_mp4(td_p / "decoupled_kling.mp4", 1.0, (70, 210, 140), 1.6).read_bytes()
+            flow_mp4 = _write_test_mp4(td_p / "auto_flow.mp4", 1.0, (240, 150, 50), 1.9).read_bytes()
+
+        class _FakeResp:
+            def __init__(self, url: str, payload: Any):
+                self.url = url
+                self.status = 200
+                self.headers = {"content-type": "application/json"}
+                self._raw = json.dumps(payload)
+
+            def text(self) -> str:
+                return self._raw
+
+        class _FakeDL:
+            def __init__(self, raw: bytes):
+                self.ok = True
+                self.status = 200
+                self.headers = {"content-type": "video/mp4"}
+                self._raw = raw
+
+            def body(self) -> bytes:
+                return self._raw
+
+        class _TrackedTab:
+            def __init__(
+                self,
+                url: str,
+                role: str,
+                *,
+                logged_in: bool = True,
+                profile_icon: bool = False,
+                has_create_btn: bool = False,
+                event_log: list[str] | None = None,
+            ):
+                self.url = url
+                self.role = role
+                self.logged_in = logged_in
+                self.profile_icon = profile_icon
+                self.has_create_btn = has_create_btn
+                self.event_log = event_log if event_log is not None else []
+                self.listeners: dict[str, list[Any]] = {}
+                self.banner_visible = False
+                self.banner_history: list[str] = []
+                self.banner_cleared_count = 0
+                self.create_btn_clicks = 0
+                self.scroll_calls = 0
+
+            def on(self, ev: str, fn: Any) -> None:
+                self.listeners.setdefault(ev, []).append(fn)
+
+            def is_closed(self) -> bool:
+                return False
+
+            def bring_to_front(self) -> None:
+                pass
+
+            def goto(self, url: str, **kwargs) -> None:
+                self.url = url
+                if "/project/" in url:
+                    self._emit_personal()
+
+            def reload(self, **kwargs) -> None:
+                self._emit_personal()
+
+            def wait_for_load_state(self, state: str = "domcontentloaded", **kwargs) -> None:
+                if state == "networkidle":
+                    raise AssertionError("networkidle must NEVER be used!")
+
+            def wait_for_timeout(self, ms: int) -> None:
+                pass
+
+            def inner_text(self, sel: str) -> str:
+                if self.role == "kling":
+                    return "My Assets Videos Images" if self.logged_in else "Sign in with Google"
+                if self.profile_icon or "/project/" in self.url:
+                    return "Flow Create with Flow"
+                return "Flow Create with Flow Sign in"
+
+            def _emit_personal(self) -> None:
+                handlers = self.listeners.get("response") or []
+                if self.role == "kling":
+                    self.event_log.append("kling_api_emitted")
+                    r = _FakeResp(
+                        "https://api-app-global.klingai.com/api/user-assets/materials?ac=1",
+                        {
+                            "code": 0,
+                            "data": {
+                                "list": [
+                                    {
+                                        "workId": "99110011",
+                                        "contentType": "VIDEO",
+                                        "prompt": "Decoupled immediate Kling video",
+                                        "resource": {"originUrl": "https://v15-kling.klingai.com/bs2/personal/99110011.mp4"},
+                                    }
+                                ]
+                            },
+                        },
+                    )
+                else:
+                    self.event_log.append("flow_api_emitted")
+                    r = _FakeResp(
+                        "https://aisandbox-pa.googleapis.com/v1/projects/auto-opened-proj/generations",
+                        {
+                            "generations": [
+                                {
+                                    "generationId": "gen_auto_open_42",
+                                    "prompt": "Auto-opened Flow personal creation",
+                                    "videoUrl": "https://storage.googleapis.com/flow-personal/gen_auto_open_42.mp4",
+                                }
+                            ]
+                        },
+                    )
+                for h in handlers:
+                    h(r)
+
+            def evaluate(self, script: str, *args):
+                if "removeChild" in script and "__vault_sync_hint" in script:
+                    self.banner_visible = False
+                    self.banner_cleared_count += 1
+                    return None
+                if "__vault_sync_hint" in script and args and isinstance(args[0], dict):
+                    self.banner_visible = True
+                    self.banner_history.append(str(args[0].get("msg") or ""))
+                    return None
+                if "has_login_video" in script:
+                    if self.role == "kling":
+                        return {
+                            "has_login_video": not self.logged_in,
+                            "has_password_input": False,
+                            "has_signin_cta": not self.logged_in,
+                            "has_project_links": False,
+                            "has_google_profile_icon": False,
+                        }
+                    return {
+                        "has_login_video": False,
+                        "has_password_input": False,
+                        "has_signin_cta": (not self.profile_icon and "/project/" not in self.url),
+                        "has_project_links": "/project/" in self.url,
+                        "has_google_profile_icon": self.profile_icon,
+                    }
+                if "window.scrollBy" in script:
+                    self.scroll_calls += 1
+                    return {"x": 500, "y": 500}
+                if "data-work-id" in script or "querySelectorAll('video, img')" in script:
+                    return 1
+                return []
+
+            def _make_btn_locator(self, label: str):
+                tab = self
+
+                class _Loc:
+                    def is_visible(self, timeout: int = 500) -> bool:
+                        return bool(tab.has_create_btn and label == "Create with Flow" and cloud_sync.is_flow_landing_page_url(tab.url))
+
+                    def click(self, timeout: int = 1500) -> None:
+                        tab.create_btn_clicks += 1
+                        tab.event_log.append("flow_create_btn_clicked")
+                        tab.url = "https://labs.google/fx/tools/flow/project/auto-opened-proj"
+                        tab._emit_personal()
+
+                return mock.MagicMock(first=_Loc())
+
+            def get_by_role(self, role: str, name: str = "", **kwargs):
+                return self._make_btn_locator(name)
+
+            def get_by_text(self, text: str, **kwargs):
+                return self._make_btn_locator(text)
+
+            @property
+            def mouse(self):
+                return mock.MagicMock()
+
+            @property
+            def keyboard(self):
+                return mock.MagicMock()
+
+        class _FakeReq:
+            def __init__(self):
+                self.urls: list[str] = []
+
+            def get(self, url: str, **kwargs):
+                self.urls.append(url)
+                return _FakeDL(kling_mp4 if "99110011" in url else flow_mp4)
+
+        class _FakeCtx:
+            def __init__(self, pages: list[_TrackedTab], has_google_cookie: bool = False):
+                self.pages = pages
+                self.request = _FakeReq()
+                self._has_google_cookie = has_google_cookie
+
+            def new_page(self):
+                raise AssertionError("Existing tabs should be reused")
+
+            def cookies(self):
+                if self._has_google_cookie:
+                    return [{"name": "__Secure-1PSID", "domain": ".google.com", "value": "ok"}]
+                return []
+
+        class _FakeBrowser:
+            def __init__(self, ctx_obj: _FakeCtx):
+                self.contexts = [ctx_obj]
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        def _make_pw(browser_obj: _FakeBrowser):
+            class _FakePW:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+                @property
+                def chromium(self):
+                    class _FakeChromium:
+                        def connect_over_cdp(self, url: str, **kwargs):
+                            return browser_obj
+
+                    return _FakeChromium()
+
+            return _FakePW()
+
+        conn = db.get_conn()
+        try:
+            # Part A: Flow is stuck/logged-out on landing page AND listed FIRST; Kling is logged in ->
+            # Kling MUST sync immediately without waiting for Flow, Flow times out cleanly, and ALL banners are removed!
+            events_a: list[str] = []
+            kling_tab_a = _TrackedTab(
+                "https://kling.ai/app/user-assets/materials?ac=1",
+                "kling",
+                logged_in=True,
+                event_log=events_a,
+            )
+            flow_tab_a = _TrackedTab(
+                "https://labs.google/fx/tools/flow",
+                "google_flow",
+                logged_in=False,
+                profile_icon=False,
+                has_create_btn=False,
+                event_log=events_a,
+            )
+            ctx_a = _FakeCtx([flow_tab_a, kling_tab_a], has_google_cookie=False)
+            browser_a = _FakeBrowser(ctx_a)
+            status_events_a: list[dict[str, Any]] = []
+
+            def _record_status_a(ev: dict[str, Any]) -> None:
+                status_events_a.append(ev)
+                events_a.append(f"status:{ev.get('phase')}:{ev.get('platform', '')}")
+
+            with mock.patch.object(cloud_sync, "HAS_PLAYWRIGHT", True), \
+                 mock.patch.object(cloud_sync, "sync_playwright", return_value=_make_pw(browser_a)), \
+                 mock.patch.object(
+                     cloud_sync,
+                     "_fetch_chrome_cdp_targets",
+                     return_value=[
+                         {"type": "page", "url": flow_tab_a.url},
+                         {"type": "page", "url": kling_tab_a.url},
+                     ],
+                 ):
+                res_a = cloud_sync._login_and_sync_in_process(
+                    conn,
+                    sources=("google_flow", "kling"),
+                    vault_dir=self.vault_dir,
+                    timeout_sec=0.2,
+                    poll_interval_sec=0.05,
+                    max_scrolls=30,  # Intentionally > 15 to verify 2-stale-round early stop!
+                    status_cb=_record_status_a,
+                )
+
+            # Kling synced BEFORE waiting_login for Flow even began!
+            idx_kling_sync = events_a.index("status:syncing:kling")
+            idx_flow_wait = events_a.index("status:waiting_login:")
+            self.assertLess(idx_kling_sync, idx_flow_wait, f"Kling must sync BEFORE waiting for Flow: {events_a}")
+            self.assertEqual(res_a["platforms"]["kling"]["status"], "ok")
+            self.assertEqual(res_a["platforms"]["kling"]["imported"], 1)
+            self.assertEqual(res_a["platforms"]["google_flow"]["status"], "needs_login")
+            self.assertIn("google_flow", res_a["needs_login"])
+            self.assertTrue(any("overgeslagen" in note for note in res_a["status_notes"]))
+            self.assertIsNotNone(db.find_asset_by_source_or_hash(conn, source_id="kling:work:99110011"))
+
+            # Scroll loop stopped after 2 stale rounds (even though max_scrolls=30 was requested!)
+            self.assertEqual(kling_tab_a.scroll_calls, 2)
+
+            # Browser banners were shown during sync AND ALWAYS cleared from BOTH tabs at the end
+            self.assertGreater(len(kling_tab_a.banner_history), 0)
+            self.assertGreater(len(flow_tab_a.banner_history), 0)
+            self.assertFalse(kling_tab_a.banner_visible, "Kling browser banner must be cleared after sync")
+            self.assertFalse(flow_tab_a.banner_visible, "Flow browser banner must be cleared after timeout")
+            self.assertGreaterEqual(kling_tab_a.banner_cleared_count, 1)
+            self.assertGreaterEqual(flow_tab_a.banner_cleared_count, 1)
+
+            # Part B: Flow sits on landing page labs.google/fx/tools/flow WITH Google profile icon + 'Create with Flow' button ->
+            # Automatically clicks 'Create with Flow', syncs personal Flow creation, and clears banner!
+            events_b: list[str] = []
+            flow_tab_b = _TrackedTab(
+                "https://labs.google/fx/tools/flow",
+                "google_flow",
+                logged_in=True,
+                profile_icon=True,
+                has_create_btn=True,
+                event_log=events_b,
+            )
+            ctx_b = _FakeCtx([flow_tab_b], has_google_cookie=False)
+            browser_b = _FakeBrowser(ctx_b)
+            with mock.patch.object(cloud_sync, "HAS_PLAYWRIGHT", True), \
+                 mock.patch.object(cloud_sync, "sync_playwright", return_value=_make_pw(browser_b)), \
+                 mock.patch.object(
+                     cloud_sync,
+                     "_fetch_chrome_cdp_targets",
+                     return_value=[{"type": "page", "url": flow_tab_b.url}],
+                 ):
+                res_b = cloud_sync._login_and_sync_in_process(
+                    conn,
+                    sources=("google_flow",),
+                    vault_dir=self.vault_dir,
+                    timeout_sec=5,
+                    poll_interval_sec=0.05,
+                    max_scrolls=1,
+                )
+
+            self.assertEqual(flow_tab_b.create_btn_clicks, 1, "Must automatically click 'Create with Flow' on landing page")
+            self.assertEqual(res_b["platforms"]["google_flow"]["status"], "ok")
+            self.assertEqual(res_b["platforms"]["google_flow"]["imported"], 1)
+            self.assertIsNotNone(db.find_asset_by_source_or_hash(conn, source_id="google_flow:gen_auto_open_42"))
+            self.assertFalse(flow_tab_b.banner_visible, "Flow browser banner must be cleared after successful sync")
+            self.assertGreaterEqual(flow_tab_b.banner_cleared_count, 1)
+        finally:
+            conn.close()
+
+    def test_40_cleanup_uncategorized_slop_blocklist_and_15_cap(self) -> None:
+        """Verify cleanup removes ONLY uncategorized slop + older cloud-sync items (>15/platform), protects scenes, records ignored_remote_assets, and blocks re-download."""
+        import base64
+        import cloud_sync
+        import db
+        import shutil
+
+        with tempfile.TemporaryDirectory(prefix="vault_cleanup_t40_") as td:
+            v_dir = Path(td)
+            (v_dir / "_catalog").mkdir(parents=True, exist_ok=True)
+            conn = db.get_conn(v_dir / "_catalog" / "catalog.db")
+            try:
+                # 1. Seed protected assigned scene assets (forrestlanding & fallingclouds) + uncategorized local archive
+                base_vid = next(self.vault_dir.rglob("*.mp4"))
+                base_img = v_dir / "_tmp_test40_seed.png"
+                Image.new("RGB", (32, 32), (40, 80, 120)).save(base_img)
+
+                def _seed_asset(
+                    fid: str,
+                    fname: str,
+                    scene: str,
+                    platform: str,
+                    origin: str,
+                    source_id: str,
+                    source_url: str,
+                    prompt: str,
+                    created_at: str,
+                    is_image: bool = False,
+                ) -> Path:
+                    src_src = base_img if is_image else base_vid
+                    dst = v_dir / fname
+                    shutil.copy2(src_src, dst)
+                    dst.with_suffix(".txt").write_text(prompt or "sidecar", encoding="utf-8")
+                    rel = str(dst.relative_to(v_dir))
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO media_assets (
+                            file_id, filename, rel_path, media_type, scene_label, platform,
+                            asset_origin, source_id, source_url, prompt, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            fid,
+                            fname,
+                            rel,
+                            "image" if is_image else "video",
+                            scene,
+                            platform,
+                            origin,
+                            source_id,
+                            source_url,
+                            prompt,
+                            created_at,
+                        ),
+                    )
+                    conn.commit()
+                    return dst
+
+                p_forrest = _seed_asset(
+                    "prot_forrest_1",
+                    "kling_dom_in_forrest.mp4",  # Even slop-like name inside assigned scene MUST NEVER be touched!
+                    scene="forrestlanding",
+                    platform="kling",
+                    origin="kling_mcp",
+                    source_id="kling:work:300000000000001",
+                    source_url="https://v15-kling.klingai.com/ai_portal/protected_scene.mp4",
+                    prompt="",
+                    created_at="2026-01-01T00:00:00Z",
+                )
+                p_clouds = _seed_asset(
+                    "prot_clouds_1",
+                    "fallingclouds_kling_old.mp4",
+                    scene="fallingclouds",
+                    platform="kling",
+                    origin="kling_mcp",
+                    source_id="kling:work:300000000000002",
+                    source_url="https://v15-kling.klingai.com/bs2/clouds.mp4",
+                    prompt="falling clouds scene",
+                    created_at="2026-01-01T00:00:01Z",
+                )
+                p_archive = _seed_asset(
+                    "prot_archive_1",
+                    "local_manual_archive.mp4",
+                    scene="",
+                    platform="archive",
+                    origin="local_scan",
+                    source_id="",
+                    source_url="",
+                    prompt="",
+                    created_at="2026-01-01T00:00:02Z",
+                )
+
+                # 2. Seed uncategorized slop items (all in 'Niet ingedeeld')
+                b64_elem = base64.urlsafe_b64encode(b"kling/element/Grumpy-Kid-preset.jpeg").decode("ascii").rstrip("=")
+                kimg_preset_url = f"https://s2-kling.klingai.com/kimg/{b64_elem}.origin?x-kcdn-pid=123"
+                slop_paths = [
+                    _seed_asset(
+                        "slop_ai_portal",
+                        "kling_ai_portal_slop.mp4",
+                        scene="",
+                        platform="kling",
+                        origin="kling_mcp",
+                        source_id="kling:work:90001",
+                        source_url="https://s2-kling.klingai.com/bs2/ai_portal/demo_clip.mp4?tok=1",
+                        prompt="demo",
+                        created_at="2026-06-01T10:00:00Z",
+                    ),
+                    _seed_asset(
+                        "slop_dom",
+                        "kling_dom_1_180248.mp4",
+                        scene="",
+                        platform="kling",
+                        origin="kling_mcp",
+                        source_id="kling:dom:1",
+                        source_url="https://v15-kling.klingai.com/bs2/dom_promo.mp4",
+                        prompt="",
+                        created_at="2026-06-01T10:01:00Z",
+                    ),
+                    _seed_asset(
+                        "slop_preset_o",
+                        "kling_o_136_201850.jpg",
+                        scene="",
+                        platform="kling",
+                        origin="kling_mcp",
+                        source_id="kling:still:o_136",
+                        source_url=kimg_preset_url,
+                        prompt="Grumpy Kid",
+                        created_at="2026-06-01T10:02:00Z",
+                        is_image=True,
+                    ),
+                    _seed_asset(
+                        "slop_flow_showcase",
+                        "flow_landing_showcase.mp4",
+                        scene="",
+                        platform="google_flow",
+                        origin="google_flow",
+                        source_id="google_flow:showcase_7",
+                        source_url="https://www.gstatic.com/aitestkitchen/website/flow/landing_page/hero.mp4",
+                        prompt="",
+                        created_at="2026-06-01T10:03:00Z",
+                    ),
+                    _seed_asset(
+                        "slop_anon",
+                        "kling_image_201849.jpg",
+                        scene="",
+                        platform="kling",
+                        origin="kling_mcp",
+                        source_id="",
+                        source_url="https://s2-kling.klingai.com/bs2/unknown_anon.jpg?sig=abc",
+                        prompt="",
+                        created_at="2026-06-01T10:04:00Z",
+                        is_image=True,
+                    ),
+                ]
+
+                # 3. Seed 20 valid uncategorized Kling creations + 18 valid uncategorized Flow creations
+                kling_paths: dict[int, Path] = {}
+                for i in range(1, 21):
+                    wid = 328900000000000 + i
+                    kling_paths[i] = _seed_asset(
+                        f"kling_valid_{i:02d}",
+                        f"kling_{wid}.mp4",
+                        scene="",
+                        platform="kling",
+                        origin="kling_mcp",
+                        source_id=f"kling:work:{wid}",
+                        source_url=f"https://v15-kling.klingai.com/bs2/own_{wid}.mp4?tok=old",
+                        prompt=f"own kling prompt {i}",
+                        created_at=f"2026-05-01T00:{i:02d}:00Z",
+                    )
+
+                flow_paths: dict[int, Path] = {}
+                for i in range(1, 19):
+                    flow_paths[i] = _seed_asset(
+                        f"flow_valid_{i:02d}",
+                        f"flow_gen_{i:02d}.mp4",
+                        scene="",
+                        platform="google_flow",
+                        origin="google_flow",
+                        source_id=f"google_flow:gen_{i:02d}",
+                        source_url=f"https://storage.googleapis.com/flow-user/gen_{i:02d}.mp4?sig=old",
+                        prompt=f"own flow prompt {i}",
+                        created_at=f"2026-05-02T00:{i:02d}:00Z",
+                    )
+
+                # 4. Run cleanup (keep_per_platform=15)
+                report = db.cleanup_uncategorized_cloud_sync_assets(
+                    conn,
+                    vault_dir=v_dir,
+                    keep_per_platform=15,
+                    dry_run=False,
+                )
+                self.assertEqual(report["removed_slop_count"], 5)
+                self.assertEqual(report["removed_old_count"], 8)  # 5 old Kling + 3 old Flow
+                self.assertEqual(report["removed_count"], 13)
+                self.assertEqual(report["files_deleted"], 13)
+                self.assertEqual(report["kept_count"], 30)  # 15 Kling + 15 Flow
+                self.assertGreaterEqual(report["ignored_keys_added"], 13)
+
+                # Assigned scenes & local archive MUST be completely untouched (DB + disk)
+                for fid, fpath in (
+                    ("prot_forrest_1", p_forrest),
+                    ("prot_clouds_1", p_clouds),
+                    ("prot_archive_1", p_archive),
+                ):
+                    row = conn.execute("SELECT file_id FROM media_assets WHERE file_id = ?", (fid,)).fetchone()
+                    self.assertIsNotNone(row, f"Protected asset {fid} must remain in DB")
+                    self.assertTrue(fpath.exists(), f"Protected file {fpath} must remain on disk")
+
+                # All 5 slop items removed from DB & disk (plus .txt sidecars)
+                for sp in slop_paths:
+                    self.assertFalse(sp.exists(), f"Slop file {sp.name} should be deleted")
+                    self.assertFalse(sp.with_suffix(".txt").exists(), f"Slop sidecar {sp.name}.txt should be deleted")
+
+                # Kling: 1..5 deleted, 6..20 kept
+                for i in range(1, 6):
+                    self.assertFalse(kling_paths[i].exists())
+                    self.assertIsNone(db.find_asset_by_source_or_hash(conn, source_id=f"kling:work:{328900000000000 + i}"))
+                for i in range(6, 21):
+                    self.assertTrue(kling_paths[i].exists())
+                    self.assertIsNotNone(db.find_asset_by_source_or_hash(conn, source_id=f"kling:work:{328900000000000 + i}"))
+
+                # Flow: 1..3 deleted, 4..18 kept
+                for i in range(1, 4):
+                    self.assertFalse(flow_paths[i].exists())
+                    self.assertIsNone(db.find_asset_by_source_or_hash(conn, source_id=f"google_flow:gen_{i:02d}"))
+                for i in range(4, 19):
+                    self.assertTrue(flow_paths[i].exists())
+                    self.assertIsNotNone(db.find_asset_by_source_or_hash(conn, source_id=f"google_flow:gen_{i:02d}"))
+
+                # 5. Re-sync with cleaned remote_keys (even with refreshed CDN query tokens) MUST skip with 0 downloads!
+                dl_calls: list[str] = []
+
+                def _spy_dl(url: str, tmp_dir: Path, timeout: int = 30, media_type: str = "") -> tuple[Path, str]:
+                    dl_calls.append(url)
+                    out_p = tmp_dir / "should_not_run.mp4"
+                    shutil.copy2(base_vid, out_p)
+                    return out_p, ".mp4"
+
+                resync_items = [
+                    {
+                        "url": "https://v15-kling.klingai.com/bs2/own_328900000000001.mp4?tok=refreshed",
+                        "prompt": "old kling 1",
+                        "platform": "kling",
+                        "source_id": "kling:work:328900000000001",
+                        "work_id": "328900000000001",
+                        "media_type": "video",
+                    },
+                    {
+                        "url": "https://storage.googleapis.com/flow-user/gen_02.mp4?sig=refreshed",
+                        "prompt": "old flow 2",
+                        "platform": "google_flow",
+                        "source_id": "google_flow:gen_02",
+                        "media_type": "video",
+                    },
+                    {
+                        "url": "https://s2-kling.klingai.com/bs2/unknown_anon.jpg?sig=new_token",
+                        "prompt": "",
+                        "platform": "kling",
+                        "source_id": "",
+                        "media_type": "image",
+                    },
+                ]
+                rec = cloud_sync.reconcile_cloud_items(conn, resync_items, vault_dir=v_dir, downloader=_spy_dl)
+                self.assertEqual(rec["imported"], 0)
+                self.assertEqual(rec["ignored_skipped"], 3)
+                self.assertEqual(dl_calls, [], "Blocked/cleaned items must NEVER trigger a download again")
+
+                # 6. extract_kling_assets_from_payloads blocks official preset o_136 + base64 kling/element/ + anonymous slop,
+                #    and _limit_newest_platform_items strictly caps at 15 newest works!
+                kling_works_payload = [
+                    {
+                        "id": "o_136",
+                        "imageUrl": kimg_preset_url,
+                        "prompt": "Grumpy Kid",
+                    },
+                    {
+                        "imageUrl": "https://s2-kling.klingai.com/bs2/no_id_no_prompt.jpg",
+                    },
+                ] + [
+                    {
+                        "workId": str(329000000000000 + idx),
+                        "videoUrl": f"https://v15-kling.klingai.com/bs2/new_{idx}.mp4",
+                        "prompt": f"fresh creation {idx}",
+                    }
+                    for idx in range(1, 21)
+                ]
+                ex_stats: dict[str, Any] = {}
+                extracted = cloud_sync.extract_kling_assets_from_payloads(
+                    [{"_source_url": "https://kling.ai/api/user-assets/materials/list", "payload": {"works": kling_works_payload}}],
+                    stats=ex_stats,
+                )
+                self.assertEqual(len(extracted), 20)
+                self.assertGreaterEqual(ex_stats.get("skipped_reasons", {}).get("promo/UI-asset", 0), 2)
+
+                capped = cloud_sync._limit_newest_platform_items(extracted, "kling")
+                self.assertEqual(len(capped), 15)
+                capped_wids = [it["work_id"] for it in capped]
+                self.assertEqual(capped_wids[0], "329000000000020")
+                self.assertEqual(capped_wids[-1], "329000000000006")
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

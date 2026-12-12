@@ -150,6 +150,74 @@ def render_scanner_controls(conn, all_assets: list[dict[str, Any]], key_prefix: 
         )
 
 
+def _finalize_cloud_sync_result(conn, res: dict[str, Any]) -> None:
+    """Analyze newly imported cloud assets and store structured feedback in session_state."""
+    fresh_after = db.fetch_assets(conn)
+    for item in fresh_after:
+        if not item.get("analyzed_at"):
+            fp = config.VAULT_DIR / item["rel_path"]
+            if fp.exists():
+                ares = analyze_media_asset(fp, item.get("media_type") or "video")
+                if "error" not in ares:
+                    db.update_asset_analysis(conn, item["file_id"], ares)
+    db.sync_json_and_sidecar(conn)
+
+    plats_res = res.get("platforms") or {}
+    found_n = int(res.get("found_remote", 0))
+    cloud_new = int(res.get("cloud_imported", 0))
+    plat_dups = sum(int((p or {}).get("duplicates", 0)) for p in plats_res.values() if isinstance(p, dict))
+    in_vault_n = plat_dups if plats_res else int(res.get("duplicates", 0))
+    local_new = int(res.get("local_ingested", 0)) + int(res.get("local_discovered", 0))
+    total_added = cloud_new + local_new
+
+    details: list[str] = []
+    for p_key, p_lbl in (("kling", "Kling"), ("google_flow", "Google Flow")):
+        p_res = plats_res.get(p_key) or {}
+        st_code = p_res.get("status", "")
+        if st_code == "needs_login":
+            details.append(f"{p_lbl}: nog niet ingelogd — klik op 🔑 Inloggen & Direct Syncen (Kling & Flow)")
+        elif st_code == "missing_playwright":
+            details.append(f"{p_lbl}: Playwright ontbreekt in .venv")
+        elif st_code == "ok":
+            details.append(
+                f"{p_lbl}: {p_res.get('found_remote', 0)} eigen creaties • "
+                f"{p_res.get('duplicates', 0)} al in Vault • "
+                f"{p_res.get('imported', 0)} nieuw gedownload • "
+                f"{p_res.get('prompts_enriched', 0)} prompts verrijkt"
+            )
+        elif p_res.get("errors"):
+            details.append(f"{p_lbl}: {'; '.join(str(x) for x in p_res['errors'][:2])}")
+    for note in (res.get("status_notes") or []):
+        note_s = str(note)
+        if note_s and note_s not in details:
+            details.append(note_s)
+    for err in (res.get("errors") or [])[:4]:
+        err_s = str(err)
+        if err_s and err_s not in details:
+            details.append(err_s)
+
+    needs_login = res.get("needs_login") or []
+    msg = (
+        f"Gevonden: {found_n} eigen creaties • {in_vault_n} al in Vault • {cloud_new} nieuw gedownload"
+    )
+    extra_parts: list[str] = []
+    if local_new > 0:
+        extra_parts.append(f"{local_new} lokaal nieuw")
+    if int(res.get("prompts_enriched", 0)) > 0:
+        extra_parts.append(f"{int(res.get('prompts_enriched', 0))} prompts verrijkt")
+    if extra_parts:
+        msg += f" ({', '.join(extra_parts)})"
+    if needs_login:
+        msg += f" • Login nog nodig: {', '.join(needs_login)}"
+
+    has_issues = bool(res.get("errors") or needs_login)
+    st.session_state["_cloud_sync_feedback"] = {
+        "level": "warning" if has_issues else ("success" if total_added > 0 or res.get("prompts_enriched", 0) > 0 else "info"),
+        "message": msg,
+        "details": details,
+    }
+
+
 def render_cloud_sync_panel(conn, key_prefix: str = "sb") -> None:
     kling_ok = cloud_sync.is_platform_connected("kling")
     flow_ok = cloud_sync.is_platform_connected("google_flow")
@@ -163,151 +231,62 @@ def render_cloud_sync_panel(conn, key_prefix: str = "sb") -> None:
             f"<div class='sync-status-row'><span>☁️ Cloud Sync</span><span>{k_dot} &nbsp; {f_dot}</span></div>",
             unsafe_allow_html=True,
         )
+        live_status_slot = st.empty() if hasattr(st, "empty") else st
+
+        def _on_live_progress(ev: dict[str, Any]) -> None:
+            phase = str(ev.get("phase") or "")
+            txt = str(ev.get("message") or "").strip()
+            if not txt:
+                return
+            if phase == "done":
+                live_status_slot.success(f"✅ {txt}")
+            else:
+                live_status_slot.info(f"⏳ {txt}")
 
         if st.button(
             "🔄 Sync Kling & Flow → Vault",
             key=f"{key_prefix}_cloud_sync_btn",
             type="primary",
             use_container_width=True,
-            help="Vergelijkt alle creaties + prompts uit Kling & Google Flow met catalog.db en haalt alleen ontbrekende bestanden binnen.",
+            help="Vergelijkt uitsluitend jouw eigen creaties + prompts uit Kling & Google Flow met catalog.db en haalt alleen ontbrekende bestanden binnen. Opent automatisch Chrome als inloggen nodig is.",
         ):
-            with st.spinner("Kling, Google Flow & Vault vergelijken (zonder duplicaten)..."):
-                res = cloud_sync.sync_all_sources(conn, include_local_scan=True)
-                fresh_after = db.fetch_assets(conn)
-                for item in fresh_after:
-                    if not item.get("analyzed_at"):
-                        fp = config.VAULT_DIR / item["rel_path"]
-                        if fp.exists():
-                            ares = analyze_media_asset(fp, item.get("media_type") or "video")
-                            if "error" not in ares:
-                                db.update_asset_analysis(conn, item["file_id"], ares)
-                db.sync_json_and_sidecar(conn)
+            live_status_slot.info("⏳ Kling, Google Flow & Vault controleren…")
+            with st.spinner("Kling, Google Flow & Vault vergelijken (uitsluitend eigen creaties)..."):
+                res = cloud_sync.sync_all_sources(
+                    conn,
+                    include_local_scan=True,
+                    allow_interactive_login=True,
+                    progress_cb=_on_live_progress,
+                )
+                _finalize_cloud_sync_result(conn, res)
+            st.rerun()
 
-            total_added = int(res.get("cloud_imported", 0)) + int(res.get("local_ingested", 0)) + int(res.get("local_discovered", 0))
-            details: list[str] = []
-            for p_key, p_lbl in (("kling", "Kling"), ("google_flow", "Google Flow")):
-                p_res = (res.get("platforms") or {}).get(p_key) or {}
-                st_code = p_res.get("status", "")
-                if st_code == "needs_login":
-                    details.append(f"{p_lbl}: niet verbonden — klik op 🔐 Koppel {p_lbl}")
-                elif st_code == "missing_playwright":
-                    details.append(f"{p_lbl}: Playwright ontbreekt in .venv")
-                elif st_code == "ok":
-                    details.append(
-                        f"{p_lbl}: {p_res.get('found_remote', 0)} gevonden • "
-                        f"{p_res.get('imported', 0)} nieuw • {p_res.get('duplicates', 0)} al in Vault • "
-                        f"{p_res.get('prompts_enriched', 0)} prompts verrijkt"
-                    )
-                elif p_res.get("errors"):
-                    details.append(f"{p_lbl}: {'; '.join(str(x) for x in p_res['errors'][:2])}")
-            for note in (res.get("status_notes") or []):
-                details.append(str(note))
-            for err in (res.get("errors") or [])[:4]:
-                if err not in details:
-                    details.append(str(err))
-
-            needs_login = res.get("needs_login") or []
-            msg = (
-                f"Sync klaar: {total_added} nieuw ({res.get('cloud_imported', 0)} cloud, "
-                f"{res.get('local_ingested', 0) + res.get('local_discovered', 0)} lokaal), "
-                f"{res.get('duplicates', 0)} al in Vault, {res.get('prompts_enriched', 0)} prompts verrijkt."
+        if st.button(
+            "🔑 Inloggen & Direct Syncen (Kling & Flow)",
+            key=f"{key_prefix}_login_and_sync_btn",
+            use_container_width=True,
+            help="Opent Google Chrome met Kling (user-assets/materials) & Google Flow, detecteert automatisch zodra je bent ingelogd en vergelijkt + synchroniseert direct je nieuwe eigen creaties naar de Vault.",
+        ):
+            live_status_slot.info(
+                "⏳ Wachten op login in Chrome… zodra je bent ingelogd start de vergelijking en sync automatisch"
             )
-            if needs_login:
-                msg += f" • Koppel 1x: {', '.join(needs_login)}"
-            has_issues = bool(res.get("errors") or needs_login)
-            st.session_state["_cloud_sync_feedback"] = {
-                "level": "warning" if has_issues else ("success" if total_added > 0 or res.get("prompts_enriched", 0) > 0 else "info"),
-                "message": msg,
-                "details": details,
-            }
-            st.rerun()
-
-        c_k, c_f = st.columns(2)
-        k_lbl = "↻ Kling" if kling_ok else "🔐 Koppel Kling"
-        f_lbl = "↻ Flow" if flow_ok else "🔐 Koppel Flow"
-        has_chrome = bool(cloud_sync.find_system_chrome())
-
-        if c_k.button(k_lbl, key=f"{key_prefix}_conn_kling", use_container_width=True):
-            if has_chrome:
-                sres = cloud_sync.start_chrome_login("kling")
-                if sres.get("started"):
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "info",
-                        "message": (
-                            "Echte Google Chrome geopend voor Kling — log in (Google-login of e-mail werkt hier normaal) "
-                            "en klik daarna op '✅ Kling-login afronden'."
-                        ),
-                        "details": [],
-                    }
-                else:
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "warning",
-                        "message": str(sres.get("error") or "Kon Google Chrome niet openen voor Kling."),
-                        "details": [],
-                    }
-            else:
-                with st.spinner("Kling browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
-                    cres = cloud_sync.connect_platform_interactive("kling")
-                if cres.get("connected"):
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "success",
-                        "message": "Kling AI verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
-                        "details": [],
-                    }
-                else:
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "warning",
-                        "message": str(cres.get("error") or "Kling login niet afgerond."),
-                        "details": [
-                            "Blokkeert Google het inloggen ('browser may not be secure')? "
-                            "Installeer Google Chrome of log bij Kling in met e-mail + wachtwoord/code."
-                        ],
-                    }
-            st.rerun()
-
-        if c_f.button(f_lbl, key=f"{key_prefix}_conn_flow", use_container_width=True):
-            if has_chrome:
-                sres = cloud_sync.start_chrome_login("google_flow")
-                if sres.get("started"):
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "info",
-                        "message": (
-                            "Echte Google Chrome geopend voor Google Flow — log in (Google-login of e-mail werkt hier normaal) "
-                            "en klik daarna op '✅ Google Flow-login afronden'."
-                        ),
-                        "details": [],
-                    }
-                else:
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "warning",
-                        "message": str(sres.get("error") or "Kon Google Chrome niet openen voor Google Flow."),
-                        "details": [],
-                    }
-            else:
-                with st.spinner("Google Flow browservenster geopend — log in en sluit dat venster zodra je je creaties ziet..."):
-                    fres = cloud_sync.connect_platform_interactive("google_flow")
-                if fres.get("connected"):
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "success",
-                        "message": "Google Flow verbonden! Klik op 'Sync Kling & Flow → Vault' om je creaties op te halen.",
-                        "details": [],
-                    }
-                else:
-                    st.session_state["_cloud_sync_feedback"] = {
-                        "level": "warning",
-                        "message": str(fres.get("error") or "Google Flow login niet afgerond."),
-                        "details": [
-                            "Blokkeert Google het inloggen ('browser may not be secure')? "
-                            "Installeer Google Chrome of log in via Chrome."
-                        ],
-                    }
+            with st.spinner("Wachten op login in Chrome & direct synchroniseren..."):
+                res = cloud_sync.login_and_sync_all(
+                    conn,
+                    sources=("kling", "google_flow"),
+                    include_local_scan=True,
+                    timeout_sec=300,
+                    poll_interval_sec=2.0,
+                    progress_cb=_on_live_progress,
+                )
+                _finalize_cloud_sync_result(conn, res)
             st.rerun()
 
         for p_key, p_lbl in (("kling", "Kling"), ("google_flow", "Google Flow")):
             if cloud_sync.get_pending_chrome_login(p_key):
                 st.info(
                     f"🌐 Echte Google Chrome is open voor **{p_lbl}**. "
-                    f"Log daar rustig in en klik daarna hieronder op **Afronden**."
+                    f"Log daar rustig in of klik hieronder op **Afronden**."
                 )
                 fc1, fc2 = st.columns([3, 1])
                 if fc1.button(

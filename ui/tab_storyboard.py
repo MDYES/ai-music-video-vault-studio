@@ -7,6 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import streamlit as st
+try:
+    from PIL import Image as _PILImage, UnidentifiedImageError as _PILUnidentifiedImageError
+except ImportError:
+    _PILImage = None  # type: ignore[assignment]
+    _PILUnidentifiedImageError = OSError  # type: ignore[assignment,misc]
 
 import config
 import db
@@ -72,6 +77,39 @@ def render_scene_manager(conn, all_assets: list[dict[str, Any]], scenes: list[di
         st.rerun()
 
 
+def render_media_card_preview(full_path: Path, media_type: str) -> bool:
+    """Safely render a video or still preview in a Vault card without crashing on corrupt/0-byte/HTML files."""
+    if not full_path.exists():
+        st.warning("⚠️ Bestand niet gevonden op schijf.")
+        return False
+    try:
+        if full_path.stat().st_size <= 0:
+            st.warning(f"⚠️ Leeg of beschadigd bestand (0 bytes): `{full_path.name}`")
+            return False
+    except OSError:
+        st.warning(f"⚠️ Kan bestand niet lezen: `{full_path.name}`")
+        return False
+
+    if media_type == "video":
+        try:
+            st.video(str(full_path))
+            return True
+        except Exception:
+            st.warning(f"⚠️ Video onleesbaar: `{full_path.name}`")
+            return False
+
+    # Image: verify header/format with Pillow first and catch UnidentifiedImageError / OSError cleanly
+    try:
+        if _PILImage is not None:
+            with _PILImage.open(full_path) as im:
+                im.verify()
+        st.image(str(full_path))
+        return True
+    except (_PILUnidentifiedImageError, OSError, Exception):
+        st.warning(f"⚠️ Onleesbare afbeelding (`{full_path.name}`) — mogelijk corrupt of geen geldige foto.")
+        return False
+
+
 def render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], key_prefix: str = "grid") -> None:
     with st.container(border=True):
         full_path = config.VAULT_DIR / item["rel_path"]
@@ -94,13 +132,7 @@ def render_grid_card(conn, item: dict[str, Any], scenes: list[dict[str, Any]], k
             unsafe_allow_html=True,
         )
 
-        if full_path.exists():
-            if item["media_type"] == "video":
-                st.video(str(full_path))
-            else:
-                st.image(str(full_path))
-        else:
-            st.warning("Bestand niet gevonden op schijf.")
+        render_media_card_preview(full_path, str(item.get("media_type") or "image"))
 
         q1, q2 = st.columns([2.2, 0.9])
         with q1:
