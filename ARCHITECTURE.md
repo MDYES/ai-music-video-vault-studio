@@ -1,0 +1,107 @@
+# ARCHITECTURE.md — AI Music Video Vault Studio
+
+## 1. Overzicht & Tech Stack
+Lokale media-vault en montagestudio voor het synchroniseren, indexeren, analyseren en monteren van AI-videoclips en stills (o.a. Kling AI & Google Flow) met export naar DaVinci Resolve 4K en HyperFrames.
+- **Runtime & UI:** Python 3.9+ (`_catalog/.venv` op macOS), Streamlit `1.50.0` (`_catalog/studio_ui.py`), Plotly `7.1.0`, custom HTML/JS NLE component (`components/drag_sorter/index.html`)
+- **Database & Media:** SQLite (`_catalog/catalog.db`), OpenCV (`cv2`), PyAV (`av`), Pillow, `librosa`/`soundfile`/`scipy`/`numpy`, `ffmpeg`/`ffprobe`
+- **Cloud Sync & Export:** Playwright `1.60.0` + Chrome CDP (`127.0.0.1:9222`), lokale HTTP Range server (`media_server.py`), FCPXML 1.10, DaVinci Resolve API, `@heygen/hyperframes` CLI (Node 22+)
+
+---
+
+## 2. Mappenstructuur & Modules
+*Vault-root (`/Users/marc/Documents/ai_music_video_vault/`) bevat de media; `_catalog/` is de Git-repository (`MDYES/ai-music-video-vault-studio`). Lees uitsluitend de module die relevant is voor de huidige taak.*
+
+### Vault-mappen (bovenliggende root)
+`00_inbox/` (drop-zone + `kling/`, `google_flow/`) · `01_references/` (`characters/`, `environments/`, `style_looks/`) · `02_stills_keyframes/` (stills + `.txt` sidecars) · `03_video_clips/uncategorized_broll/` (clips + `.txt` sidecars) · `04_audio_stems/` (muziek) · `05_exports/` (FCPXML, HyperFrames) · `Open_Video-Vault.command` (launcher -> `:8501`)
+
+### Code & Data in `_catalog/`
+| Pad (relatief aan `_catalog/`) | Verantwoordelijkheid | Belangrijkste functies / entrypoints |
+| :--- | :--- | :--- |
+| `config.py` | Dynamische Vault/Catalog-paden (`AI_VAULT_DIR`) & mappeninit | `resolve_paths()`, `ensure_dirs()` |
+| `db.py` | SQLite-connectie, iCloud-safe PRAGMAs, migraties, CRUD, backups | `get_conn()`, `fetch_assets()`, `list_scenes()`, `apply_board_layout()`, `find_asset_by_source_or_hash()`, `enrich_asset_prompt_if_better()`, `save_music_track()`, `save_edit_project()`, `load_studio_settings()`, `save_studio_settings()`, `export_agent_manifest()`, `cleanup_uncategorized_cloud_sync_assets()` |
+| `cloud_sync.py` | Kling AI & Google Flow sync via Playwright / Chrome CDP + 3-laags dedup | `sync_all_sources()`, `sync_platform()`, `login_and_sync_all()`, `start_chrome_login()`, `finish_chrome_login()`, `extract_kling_assets_from_payloads()`, `extract_flow_assets_from_payloads()`, `reconcile_cloud_items()`, `main()` |
+| `mcp_importer.py` | Normalisatie, download & import van MCP/cloud payloads en lokale MCP-mappen | `normalize_mcp_items()`, `import_mcp_assets()`, `scan_local_mcp_sources()`, `main()` |
+| `ingest.py` | Lokale scan van `~/Downloads`, `00_inbox/` & ongeregistreerde Vault-mappen | `run_full_scan()`, `run_ingest()`, `scan_vault_untracked_files()`, `calculate_sha256()`, `get_video_metadata()`, `parse_prompt_insights()` |
+| `studio_ui.py` | Streamlit entrypoint & 5-tab navigatie (`vault`, `scene_studio`, `music`, `director`, `export`) | `main()` |
+| `ui/state.py`, `ui/sidebar.py` | Session state, instellingen-persistentie, filters, scan- & sync-controls | `init_session_state()`, `persist_now()`, `render_sidebar()`, `render_cloud_sync_panel()`, `render_scanner_controls()` |
+| `ui/tab_*.py` | 5 pagina-modules (`storyboard`, `scene_studio`, `music`, `director`, `export`) | `render_tab_storyboard()`, `render_tab_scene_studio()`, `render_tab_music()`, `render_tab_director()`, `render_tab_export()` |
+| `ui_theme.py`, `drag_sorter.py` | CSS-thema & Python-bridge voor `components/drag_sorter/index.html` | `inject_theme()`, `render_hyperframes_nle_studio()`, `render_drag_board()`, `render_scene_clip_sorter()` |
+| `media_server.py` | Lokale `ThreadingHTTPServer` met HTTP Range streaming voor NLE-monitor | `ensure_media_server()`, `get_media_url()`, `stop_media_server()` |
+| `video_analyzer.py` | Motion-energy, helderheid, kleur, thumbnails & mini-previews (`cv2` -> `PyAV`) | `analyze_media_asset()`, `get_or_create_thumbnail_b64()`, `get_or_create_mini_preview_b64()` |
+| `audio_analyzer.py` | BPM, beats, downbeats, phrases, secties & curves (`librosa` -> pure Python) | `analyze_music_track()`, `sample_curve_at()`, `get_section_at()` |
+| `edit_engine.py`, `still_motion.py` | Muziekgedreven montage-engine, A/B/C takes & Ken Burns/Dolly still-beweging | `EditSettings`, `generate_timeline()`, `generate_abc_takes()`, `choose_cinematic_still_motion()`, `build_ffmpeg_still_filter()` |
+| `preview_renderer.py` | Tijdlijn- & storyboard-preview rendering (`ffmpeg` -> `PyAV` fallback) | `render_timeline_preview()`, `render_storyboard_preview()`, `select_assets_for_preview()` |
+| `hyperframes_bridge.py` | Export, studio-launch & CLI-render van `@heygen/hyperframes` composities | `export_hyperframes_project()`, `launch_hyperframes_studio()`, `render_with_hyperframes_cli()` |
+| `exporters/` | DaVinci Resolve FCPXML 1.10 (`fcpxml_exporter.py`) & live bridge (`resolve_bridge.py`) | `export_fcpxml()`, `is_resolve_available()`, `push_to_resolve()` |
+| Runtime-data (gitignored) | `catalog.db`, `catalog.json`, `scenes.json`, `studio_settings.json`, `agent_selection.json`, `cloud_sync_state.json`, `cache/` (`thumbs/`, `segments/`, `mini_previews/`, `mcp_tmp/`), `.sync_profile/`, `chrome_sync_profile/`, `kling_browser_profile/`, `_backups/` | — |
+
+---
+
+## 3. Database Schema (`_catalog/catalog.db`)
+*Beheerd via `db.get_conn()` (incl. `MEDIA_EXTRA_COLUMNS` & `SCENE_EXTRA_COLUMNS` auto-migraties). Werk wijzigingen direct hier bij.*
+
+```sql
+CREATE TABLE IF NOT EXISTS media_assets (
+    file_id TEXT PRIMARY KEY,           file_hash TEXT,                       -- UNIQUE partial index: idx_media_assets_file_hash
+    filename TEXT,                      rel_path TEXT,                        -- Relatief t.o.v. VAULT_DIR
+    media_type TEXT,                    platform TEXT DEFAULT 'vault',        -- 'video' | 'image'; 'kling', 'google_flow', etc.
+    prompt TEXT DEFAULT '',             parent_id TEXT,
+    duration_sec REAL DEFAULT 0.0,      fps REAL DEFAULT 24.0,                resolution TEXT DEFAULT '',
+    motion_energy INTEGER DEFAULT 5,    camera_move TEXT DEFAULT 'unknown',   tags TEXT DEFAULT '',
+    rating INTEGER DEFAULT 3,           created_at TEXT DEFAULT '',
+    scene_order INTEGER DEFAULT 999,    scene_label TEXT DEFAULT '',          shot_type TEXT DEFAULT 'unknown',
+    mood TEXT DEFAULT '',               auto_motion_energy REAL,              motion_curve_json TEXT DEFAULT '[]',
+    best_in_sec REAL DEFAULT 0.0,       usable_start_sec REAL DEFAULT 0.0,    usable_end_sec REAL,
+    avg_brightness REAL,                dominant_color TEXT DEFAULT '',       still_motion_preset TEXT DEFAULT 'auto',
+    analyzed_at TEXT DEFAULT '',        preview_muted INTEGER DEFAULT 0,
+    source_id TEXT DEFAULT '',          source_url TEXT DEFAULT '',           -- Index: idx_media_assets_source_id
+    asset_origin TEXT DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_file_hash ON media_assets(file_hash) WHERE file_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_media_assets_source_id ON media_assets(source_id) WHERE source_id IS NOT NULL AND source_id != '';
+
+CREATE TABLE IF NOT EXISTS scenes (
+    scene_id TEXT PRIMARY KEY,          name TEXT UNIQUE NOT NULL,            sort_order INTEGER DEFAULT 10,
+    color TEXT DEFAULT '#8b5cf6',       notes TEXT DEFAULT '',                mood_tags TEXT DEFAULT '',
+    target_energy INTEGER DEFAULT 5,    created_at TEXT DEFAULT '',           updated_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS music_tracks (
+    track_id TEXT PRIMARY KEY,          filename TEXT,                        abs_path TEXT,
+    duration_sec REAL,                  bpm REAL,                             is_beat_driven INTEGER DEFAULT 1,
+    beat_clarity REAL DEFAULT 0.5,      beats_json TEXT DEFAULT '[]',         downbeats_json TEXT DEFAULT '[]',
+    phrases_json TEXT DEFAULT '[]',     energy_curve_json TEXT DEFAULT '[]',  percussive_curve_json TEXT DEFAULT '[]',
+    harmonic_curve_json TEXT DEFAULT '[]', sections_json TEXT DEFAULT '[]',   analyzed_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS edit_projects (
+    project_id TEXT PRIMARY KEY,        name TEXT,                            track_id TEXT,
+    fps REAL DEFAULT 24.0,              width INTEGER DEFAULT 3840,           height INTEGER DEFAULT 2160,
+    settings_json TEXT DEFAULT '{}',    timeline_json TEXT DEFAULT '{}',      takes_json TEXT DEFAULT '{}',
+    created_at TEXT DEFAULT '',         updated_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS studio_settings (
+    key TEXT PRIMARY KEY,               value_json TEXT NOT NULL,             updated_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ignored_remote_assets (
+    remote_key TEXT PRIMARY KEY,        source TEXT DEFAULT '',               created_at TEXT DEFAULT ''
+);
+```
+
+---
+
+## 4. Dataflow & Conventies
+1. **Sync & Ingest-volgorde:** `cloud_sync.sync_all_sources()` draait optioneel eerst `ingest.run_full_scan()` (`mcp_importer.scan_local_mcp_sources()` -> `ingest.run_ingest()` voor `~/Downloads` & `00_inbox/` -> `ingest.scan_vault_untracked_files()`). Daarna haalt `cloud_sync.py` via Playwright/Chrome CDP (`127.0.0.1:9222`) persoonlijke Kling/Flow payloads op -> `reconcile_cloud_items()` filtert bestaande/genegeerde items -> `mcp_importer.import_mcp_assets()` downloadt/valideert naar `02_stills_keyframes/` of `03_video_clips/uncategorized_broll/` (+ `.txt` sidecar), analyseert via `video_analyzer.analyze_media_asset()` en schrijft naar `catalog.db`.
+2. **3-laags Deduplicatie & Idempotentie:** Controle op `ignored_remote_assets.remote_key`, `source_id`/`source_url` (`db.find_asset_by_source_or_hash()`) en SHA-256 `file_hash` (`idx_media_assets_file_hash`) + `rel_path`. Bestaande assets worden verrijkt met betere prompts via `db.enrich_asset_prompt_if_better()`.
+3. **iCloud-safe SQLite:** `db.get_conn()` gebruikt `busy_timeout=15000`, `temp_store=MEMORY`, `journal_mode=MEMORY`, `synchronous=NORMAL` met `_run_with_io_retry()`.
+4. **Tests:** Unit tests leven buiten deze live Vault in de dev-workspace (`/Users/marc/Documents/vibe code projects/ai video vault/tests`).
+
+---
+
+## 5. Werkafspraken voor AI-agents (Token & Snelheid)
+- **Minimale context & scope:** Start nieuwe taken in een schone chat met alleen `@ARCHITECTURE.md` + het relevante bestand. Doorzoek de rest van de repo niet tenzij een import of schema aantoonbaar ontbreekt.
+- **Geen autonome live runs:** Voer geen Python-scripts, live MCP-calls, browser-automations of externe downloads (`kling.ai`, Google Flow) uit zonder expliciete toestemming in de prompt.
+- **Compacte output:** Geef bij bestanden >150 regels alleen gewijzigde functies of een gerichte diff.
+- **Blauwdruk actueel houden:** Werk `_catalog/ARCHITECTURE.md` (altijd <150 regels) in dezelfde iteratie bij zodra een SQLite-tabel/kolom, Python-module of entrypoint wijzigt.
