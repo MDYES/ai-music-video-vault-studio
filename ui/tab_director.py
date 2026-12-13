@@ -34,6 +34,11 @@ from edit_engine import (
     swap_slot_with_v2,
     validate_timeline_scene_membership,
 )
+from hyperframes_bridge import (
+    STROBE_STYLES,
+    export_hyperframes_project,
+    launch_hyperframes_studio,
+)
 from preview_renderer import render_timeline_preview
 from still_motion import STILL_MOTION_PROFILES
 from ui.state import (
@@ -125,7 +130,15 @@ def sync_director_scene_state(
         session_state["_dir_current_preview_sig"] = ""
         session_state["dir_cached_pool"] = None
         session_state["dir_shotlist_page"] = 0
+        session_state["director_hf_last_result"] = None
+        session_state["last_hyperframes_url"] = ""
         session_state["_dir_chart_ver"] = int(session_state.get("_dir_chart_ver") or 0) + 1
+        for k in list(session_state.keys()) if hasattr(session_state, "keys") else []:
+            if isinstance(k, str) and (k.startswith("slot_pick_") or k.startswith("slot_still_")):
+                try:
+                    del session_state[k]
+                except Exception:
+                    pass
     return changed
 
 
@@ -170,7 +183,7 @@ def build_fresh_director_timeline(
     audio_start_sec: float,
     audio_end_sec: float,
     filtered_ids: set[str] | None = None,
-    locked_slots: dict[int, str] | None = None,
+    locked_slots: dict[int, Any] | None = None,
     analyze_missing: bool = True,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], str, str]:
     """Always query fresh assets/scenes from SQLite for ``pool_choice``, build a fresh timeline, and validate scene membership."""
@@ -210,11 +223,30 @@ def build_fresh_director_timeline(
             "Kies een andere scène of unmute clips in Scène-Studio."
         )
 
+    allowed_pool_ids = {
+        str(a.get("file_id") or "").strip()
+        for a in (*fresh_pools["active_pool"], *fresh_pools["strobe_stills"])
+        if str(a.get("file_id") or "").strip()
+    }
+    filtered_locked: dict[int, Any] | None = None
+    if isinstance(locked_slots, dict) and locked_slots:
+        clean_locked: dict[int, Any] = {}
+        for k, v in locked_slots.items():
+            if not isinstance(v, dict):
+                continue
+            lk_fid = str(v.get("v1_file_id") or v.get("file_id") or "").strip()
+            if lk_fid and lk_fid in allowed_pool_ids:
+                try:
+                    clean_locked[int(k)] = dict(v)
+                except (TypeError, ValueError):
+                    pass
+        filtered_locked = clean_locked or None
+
     tl = generate_timeline(
         fresh_pools["active_pool"],
         track,
         settings,
-        locked_slots=locked_slots,
+        locked_slots=filtered_locked,
         project_stills=fresh_pools["strobe_stills"],
         exclude_muted=exclude_muted,
         audio_start_sec=audio_start_sec,
@@ -222,6 +254,18 @@ def build_fresh_director_timeline(
     )
     tl["scene_name"] = fresh_scene_name
     tl["pool_choice"] = pool_choice
+    tl["exclude_muted"] = bool(exclude_muted)
+    tl["allow_cross_scene_stills"] = bool(allow_cross_scene_stills)
+    tl["director_config_sig"] = compute_director_config_signature(
+        track_id=str(track.get("track_id") or ""),
+        audio_start_sec=audio_start_sec,
+        audio_end_sec=audio_end_sec,
+        settings=settings,
+        pool_choice=pool_choice,
+        exclude_muted=exclude_muted,
+        allow_cross_scene_stills=allow_cross_scene_stills,
+        filtered_ids=filtered_ids if fresh_mode == "filtered" else None,
+    )
     fresh_assets_by_id = {a["file_id"]: a for a in fresh_all}
     if fresh_mode == "scene" and fresh_scene_name:
         validate_timeline_scene_membership(
@@ -300,6 +344,33 @@ def _load_cached_audio_payload(
             pass
 
     return p.read_bytes(), mime, False
+
+
+def compute_director_config_signature(
+    *,
+    track_id: str,
+    audio_start_sec: float,
+    audio_end_sec: float,
+    settings: EditSettings,
+    pool_choice: str,
+    exclude_muted: bool,
+    allow_cross_scene_stills: bool,
+    filtered_ids: set[str] | None = None,
+) -> str:
+    """Return a deterministic SHA-1 fingerprint of live Director settings, scene filters, and audio range."""
+    payload: dict[str, Any] = {
+        "track_id": str(track_id or ""),
+        "audio_start_sec": round(float(audio_start_sec), 2),
+        "audio_end_sec": round(float(audio_end_sec), 2),
+        "pool_choice": str(pool_choice or ""),
+        "exclude_muted": bool(exclude_muted),
+        "allow_cross_scene_stills": bool(allow_cross_scene_stills),
+        "settings": settings.to_dict(),
+    }
+    if filtered_ids is not None:
+        payload["filtered_ids"] = sorted(str(fid) for fid in filtered_ids if str(fid or "").strip())
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()
 
 
 def compute_director_preview_signature(
@@ -711,6 +782,604 @@ def ensure_pool_analyzed(conn, pool: list[dict[str, Any]]) -> list[dict[str, Any
     pbar.empty()
     fresh = {a["file_id"]: a for a in db.fetch_assets(conn)}
     return [fresh.get(a["file_id"], a) for a in pool]
+
+
+def resolve_active_director_take_from_state(
+    session_state: Any,
+    *,
+    fallback_take_key: str = "A",
+    fallback_pool_choice: str = "",
+    fallback_scene_name: str = "",
+    assets_by_id: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, str, str, str]:
+    """Read the live visible/edited slots and active scene of the current Take directly from `st.session_state`."""
+    live_takes = session_state.get("takes") or {}
+    if not isinstance(live_takes, dict) or not live_takes:
+        return (
+            None,
+            str(fallback_take_key or "A"),
+            str(fallback_pool_choice or ""),
+            str(fallback_scene_name or ""),
+        )
+
+    take_keys = list(live_takes.keys())
+    live_key = str(session_state.get("active_take_key") or fallback_take_key or take_keys[0])
+    if live_key not in live_takes:
+        live_key = take_keys[0]
+
+    raw_tl = live_takes.get(live_key)
+    if not isinstance(raw_tl, dict):
+        return (
+            None,
+            live_key,
+            str(fallback_pool_choice or ""),
+            str(fallback_scene_name or ""),
+        )
+
+    live_pool_choice = str(
+        session_state.get("director_active_pool_choice")
+        or session_state.get("dir_pool_src")
+        or fallback_pool_choice
+        or raw_tl.get("pool_choice")
+        or ""
+    ).strip()
+    live_scene_name = str(
+        session_state.get("director_active_scene_name")
+        or fallback_scene_name
+        or ""
+    ).strip()
+    if not live_scene_name and live_pool_choice.startswith("Scène: "):
+        live_scene_name = live_pool_choice.split("Scène: ", 1)[1].strip()
+
+    live_slots: list[dict[str, Any]] = []
+    for raw_slot in raw_tl.get("slots") or []:
+        if not isinstance(raw_slot, dict):
+            continue
+        slot = dict(raw_slot)
+        fid = str(slot.get("v1_file_id") or slot.get("file_id") or "").strip()
+        if assets_by_id and fid and fid in assets_by_id:
+            asset = assets_by_id[fid]
+            if "v1_file_id" in slot:
+                if asset.get("rel_path"):
+                    slot["v1_rel_path"] = str(asset["rel_path"])
+                if asset.get("media_type"):
+                    slot["v1_media_type"] = str(asset["media_type"])
+                if asset.get("filename"):
+                    slot["v1_filename"] = str(asset["filename"])
+            else:
+                if asset.get("rel_path"):
+                    slot["rel_path"] = str(asset["rel_path"])
+                if asset.get("media_type"):
+                    slot["media_type"] = str(asset["media_type"])
+                if asset.get("filename"):
+                    slot["filename"] = str(asset["filename"])
+        if live_scene_name and not str(slot.get("scene_label") or "").strip():
+            slot["scene_label"] = live_scene_name
+        live_slots.append(slot)
+
+    live_tl = dict(raw_tl)
+    live_tl["slots"] = live_slots
+    if raw_tl.get("v3_flashes") is not None:
+        live_tl["v3_flashes"] = [dict(vf) for vf in (raw_tl.get("v3_flashes") or []) if isinstance(vf, dict)]
+    if live_pool_choice:
+        live_tl["pool_choice"] = live_pool_choice
+    if live_scene_name:
+        live_tl["scene_name"] = live_scene_name
+
+    return live_tl, live_key, live_pool_choice, live_scene_name
+
+
+def _settings_from_session_state(session_state: Any) -> EditSettings:
+    """Build an `EditSettings` instance safely from the live `session_state['settings_dict']`."""
+    defaults = settings_from_preset("alchemist_auto").to_dict()
+    raw = session_state.get("settings_dict")
+    if isinstance(raw, dict):
+        merged = dict(defaults)
+        for k, v in raw.items():
+            if k in defaults:
+                merged[k] = v
+        return EditSettings(**merged)
+    return EditSettings(**defaults)
+
+
+def _prune_locked_slots_for_pool(
+    session_state: Any,
+    allowed_file_ids: set[str],
+) -> dict[int, dict[str, Any]]:
+    """Remove any `session_state['locked_slots']` referencing `file_id`s outside `allowed_file_ids`."""
+    raw_locked = session_state.get("locked_slots") or {}
+    clean: dict[int, dict[str, Any]] = {}
+    if isinstance(raw_locked, dict):
+        for k, v in raw_locked.items():
+            if not isinstance(v, dict):
+                continue
+            lk_fid = str(v.get("v1_file_id") or v.get("file_id") or "").strip()
+            if not lk_fid or lk_fid not in allowed_file_ids:
+                continue
+            try:
+                idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            slot_copy = dict(v)
+            slot_copy["locked"] = True
+            clean[idx] = slot_copy
+    session_state["locked_slots"] = clean
+    return clean
+
+
+def _clear_stale_slot_widget_keys(
+    session_state: Any,
+    allowed_file_ids: set[str] | None = None,
+    *,
+    clear_all: bool = False,
+) -> None:
+    """Clear Shot-List Inspector widget keys (`slot_pick_*` / `slot_still_*`) that belong to another scene."""
+    if not hasattr(session_state, "keys"):
+        return
+    for key in list(session_state.keys()):
+        if not isinstance(key, str):
+            continue
+        if clear_all and (key.startswith("slot_pick_") or key.startswith("slot_still_")):
+            try:
+                del session_state[key]
+            except Exception:
+                pass
+            continue
+        if key.startswith("slot_pick_") and allowed_file_ids is not None:
+            val = str(session_state.get(key) or "").strip()
+            if val and val not in allowed_file_ids:
+                try:
+                    del session_state[key]
+                except Exception:
+                    pass
+
+
+def _collect_manual_locked_slots(
+    session_state: Any,
+    existing_tl: dict[str, Any] | None = None,
+    *,
+    allowed_file_ids: set[str] | None = None,
+    include_existing_tl_locks: bool = True,
+) -> dict[int, dict[str, Any]]:
+    """Merge manually locked/edited slots within `allowed_file_ids` from the existing Take and `session_state['locked_slots']`."""
+    merged: dict[int, dict[str, Any]] = {}
+    if include_existing_tl_locks and isinstance(existing_tl, dict):
+        for raw_slot in existing_tl.get("slots") or []:
+            if isinstance(raw_slot, dict) and raw_slot.get("locked") and raw_slot.get("slot_idx") is not None:
+                fid = str(raw_slot.get("v1_file_id") or raw_slot.get("file_id") or "").strip()
+                if allowed_file_ids is not None and (not fid or fid not in allowed_file_ids):
+                    continue
+                try:
+                    merged[int(raw_slot["slot_idx"])] = dict(raw_slot)
+                except (TypeError, ValueError):
+                    pass
+    raw_locked = session_state.get("locked_slots") or {}
+    if isinstance(raw_locked, dict):
+        for k, v in raw_locked.items():
+            if not isinstance(v, dict):
+                continue
+            fid = str(v.get("v1_file_id") or v.get("file_id") or "").strip()
+            if allowed_file_ids is not None and (not fid or fid not in allowed_file_ids):
+                continue
+            try:
+                idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            slot_copy = dict(v)
+            slot_copy["locked"] = True
+            merged[idx] = slot_copy
+    return merged
+
+
+def _apply_preserved_locked_slot_overrides(
+    timeline: dict[str, Any],
+    locked_slots: dict[int, dict[str, Any]],
+    assets_by_id: dict[str, dict[str, Any]],
+    *,
+    allowed_file_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Apply manual slot overrides strictly within `allowed_file_ids` so stale locks from other scenes never stick."""
+    if not locked_slots:
+        return timeline
+    tl_out = timeline
+    slots = tl_out.get("slots") or []
+    for idx, lk in sorted(locked_slots.items()):
+        if idx < 0 or idx >= len(slots):
+            continue
+        lk_fid = str(lk.get("v1_file_id") or "").strip()
+        if not lk_fid or lk_fid not in assets_by_id:
+            continue
+        if allowed_file_ids is not None and lk_fid not in allowed_file_ids:
+            continue
+        cur_slot = tl_out["slots"][idx]
+        if str(cur_slot.get("v1_file_id") or "").strip() != lk_fid:
+            tl_out = override_slot_clip(tl_out, idx, assets_by_id[lk_fid])
+            cur_slot = tl_out["slots"][idx]
+        if lk.get("v1_still_motion"):
+            cur_slot["v1_still_motion"] = lk["v1_still_motion"]
+        if lk.get("v1_still_subtlety") is not None:
+            cur_slot["v1_still_subtlety"] = lk["v1_still_subtlety"]
+        if lk.get("v1_in_sec") is not None and str(cur_slot.get("v1_media_type") or "").lower() not in ("image", "still", "photo"):
+            cur_slot["v1_in_sec"] = lk["v1_in_sec"]
+        if lk.get("v1_speed") is not None and str(cur_slot.get("v1_media_type") or "").lower() not in ("image", "still", "photo"):
+            cur_slot["v1_speed"] = lk["v1_speed"]
+        cur_slot["locked"] = True
+    return tl_out
+
+
+def sync_manual_slot_edits_into_take(
+    session_state: Any,
+    timeline: dict[str, Any],
+    take_key: str,
+    assets_by_id: dict[str, dict[str, Any]],
+    *,
+    allowed_file_ids: set[str] | None = None,
+    apply_widget_keys: bool = True,
+) -> dict[str, Any]:
+    """Sync manual slot choices from `session_state` (`locked_slots`, `slot_pick_*`, `slot_still_*`) into `takes[take_key]['slots']`."""
+    tl_out = timeline
+    slots = tl_out.get("slots") or []
+    if not slots:
+        return tl_out
+
+    valid_locked = (
+        _prune_locked_slots_for_pool(session_state, allowed_file_ids)
+        if allowed_file_ids is not None
+        else _collect_manual_locked_slots(session_state, existing_tl=None, include_existing_tl_locks=False)
+    )
+    if valid_locked:
+        tl_out = _apply_preserved_locked_slot_overrides(
+            tl_out,
+            valid_locked,
+            assets_by_id,
+            allowed_file_ids=allowed_file_ids,
+        )
+
+    if apply_widget_keys:
+        if allowed_file_ids is not None:
+            _clear_stale_slot_widget_keys(session_state, allowed_file_ids=allowed_file_ids, clear_all=False)
+        locked_map = dict(session_state.get("locked_slots") or {})
+        for idx in range(len(tl_out.get("slots") or [])):
+            cur_slot = tl_out["slots"][idx]
+            cur_fid = str(cur_slot.get("v1_file_id") or "").strip()
+            pick_key = f"slot_pick_{take_key}_{idx}"
+            if pick_key in session_state:
+                picked_fid = str(session_state.get(pick_key) or "").strip()
+                if (
+                    picked_fid
+                    and picked_fid != cur_fid
+                    and picked_fid in assets_by_id
+                    and (allowed_file_ids is None or picked_fid in allowed_file_ids)
+                ):
+                    tl_out = override_slot_clip(tl_out, idx, assets_by_id[picked_fid])
+                    cur_slot = tl_out["slots"][idx]
+                    locked_map[idx] = dict(cur_slot)
+
+            still_key = f"slot_still_{take_key}_{idx}"
+            is_still = str(cur_slot.get("v1_media_type") or "").strip().lower() in ("image", "still", "photo")
+            if is_still and still_key in session_state:
+                picked_mp = str(session_state.get(still_key) or "").strip()
+                if picked_mp in STILL_MOTION_PROFILES and picked_mp != str(cur_slot.get("v1_still_motion") or ""):
+                    cur_slot["v1_still_motion"] = picked_mp
+                    cur_slot["locked"] = True
+                    locked_map[idx] = dict(cur_slot)
+        session_state["locked_slots"] = locked_map
+
+    takes_map = dict(session_state.get("takes") or {})
+    takes_map[take_key] = tl_out
+    session_state["takes"] = takes_map
+    return tl_out
+
+
+def _count_unique_timeline_clips(timeline: dict[str, Any] | None) -> int:
+    """Count unique `file_id`s across V1 slots and V3 flashes in a Director timeline."""
+    if not isinstance(timeline, dict):
+        return 0
+    ids: set[str] = set()
+    for s in timeline.get("slots") or []:
+        if isinstance(s, dict):
+            fid = str(s.get("v1_file_id") or s.get("file_id") or "").strip()
+            if fid:
+                ids.add(fid)
+    for vf in timeline.get("v3_flashes") or []:
+        if isinstance(vf, dict):
+            fid = str(vf.get("file_id") or "").strip()
+            if fid:
+                ids.add(fid)
+    return len(ids)
+
+
+def sync_active_director_take_for_export(
+    conn,
+    session_state: Any,
+    track: dict[str, Any],
+    *,
+    fallback_take_key: str = "A",
+    fallback_pool_choice: str = "",
+    fallback_scene_name: str = "",
+    exclude_muted: bool = True,
+    allow_cross_scene_stills: bool = False,
+    audio_start_sec: float | None = None,
+    audio_end_sec: float | None = None,
+    filtered_ids: set[str] | None = None,
+    assets_by_id: dict[str, dict[str, Any]] | None = None,
+    analyze_missing: bool = True,
+) -> tuple[dict[str, Any] | None, str, str, str, bool]:
+    """Ensure the active Director Take reflects the active scene/filter pool, live `settings_dict`, and manual slot edits.
+
+    - Discards `locked_slots` referencing `file_id`s outside the active scene/filter pool.
+    - Regenerates the active Take from strictly the active scene's filtered pool when the scene, pool membership,
+      audio range, or `settings_dict` changed (or when no Take exists yet for the selected scene).
+    - Syncs valid manual slot edits from `session_state` into `takes[active_take_key]['slots']` right before export.
+    Returns `(live_timeline, live_take_key, live_pool_choice, live_scene_name, regenerated)`.
+    """
+    settings = _settings_from_session_state(session_state)
+    track_id = str(track.get("track_id") or "")
+    track_dur = max(1.0, float(track.get("duration_sec") or 10.0))
+
+    raw_start = audio_start_sec if audio_start_sec is not None else float(session_state.get("dir_audio_start_sec") or 0.0)
+    raw_end = audio_end_sec if audio_end_sec is not None else float(session_state.get("dir_audio_end_sec") or track_dur)
+    live_start, live_end = resolve_audio_range(track, float(raw_start), float(raw_end))
+
+    live_pool_choice = str(
+        session_state.get("director_active_pool_choice")
+        or session_state.get("dir_pool_src")
+        or fallback_pool_choice
+        or "Volledige Vault"
+    ).strip()
+    if "director_exclude_muted" in session_state:
+        live_exclude_muted = bool(session_state.get("director_exclude_muted"))
+    elif "dir_exclude_muted" in session_state:
+        live_exclude_muted = bool(session_state.get("dir_exclude_muted"))
+    else:
+        live_exclude_muted = bool(exclude_muted)
+
+    if "director_allow_cross_scene_stills" in session_state:
+        live_allow_cross = bool(session_state.get("director_allow_cross_scene_stills"))
+    elif "dir_allow_cross_scene_stills" in session_state:
+        live_allow_cross = bool(session_state.get("dir_allow_cross_scene_stills"))
+    else:
+        live_allow_cross = bool(allow_cross_scene_stills)
+
+    # Resolve the exact live filtered asset pool for the currently selected scene/source
+    fresh_all = db.fetch_assets(conn)
+    fresh_scenes = db.list_scenes(conn)
+    fresh_assets_by_id = {a["file_id"]: a for a in fresh_all}
+    if assets_by_id:
+        for fid, a in assets_by_id.items():
+            fresh_assets_by_id.setdefault(fid, a)
+
+    live_scoped, live_scope_mode, live_scene_name = resolve_director_scope(
+        fresh_all, fresh_scenes, live_pool_choice, filtered_ids=filtered_ids
+    )
+    if not live_scene_name and fallback_scene_name and live_scope_mode == "scene":
+        live_scene_name = str(fallback_scene_name).strip()
+    live_pools = select_director_pools(
+        scoped_assets=live_scoped,
+        all_assets=fresh_all,
+        scope_mode=live_scope_mode,
+        exclude_muted=live_exclude_muted,
+        allow_cross_scene_stills=live_allow_cross,
+        target_scene_name=live_scene_name,
+    )
+    allowed_pool_ids = {
+        str(a.get("file_id") or "").strip()
+        for a in (*live_pools["active_pool"], *live_pools["strobe_stills"])
+        if str(a.get("file_id") or "").strip()
+    }
+    session_state["director_active_pool_choice"] = live_pool_choice
+    session_state["director_active_scope_mode"] = live_scope_mode
+    session_state["director_active_scene_name"] = live_scene_name
+
+    # Immediately purge stale locks referencing clips outside the active scene/filter pool
+    _prune_locked_slots_for_pool(session_state, allowed_pool_ids)
+
+    is_filtered_mode = live_scope_mode == "filtered" and filtered_ids is not None
+    current_cfg_sig = compute_director_config_signature(
+        track_id=track_id,
+        audio_start_sec=live_start,
+        audio_end_sec=live_end,
+        settings=settings,
+        pool_choice=live_pool_choice,
+        exclude_muted=live_exclude_muted,
+        allow_cross_scene_stills=live_allow_cross,
+        filtered_ids=filtered_ids if is_filtered_mode else None,
+    )
+
+    existing_tl, live_take_key, _, _ = resolve_active_director_take_from_state(
+        session_state,
+        fallback_take_key=fallback_take_key,
+        fallback_pool_choice=live_pool_choice,
+        fallback_scene_name=live_scene_name,
+        assets_by_id=fresh_assets_by_id,
+    )
+
+    # Check if the existing Take matches the currently selected scene/pool, clip membership, and settings
+    scene_changed = True
+    needs_regen = True
+    if existing_tl and (existing_tl.get("slots") or []):
+        tl_pool = str(existing_tl.get("pool_choice") or "").strip()
+        tl_scene = str(existing_tl.get("scene_name") or "").strip()
+        pool_matches = (tl_pool == live_pool_choice) if tl_pool else (live_scope_mode == "vault")
+        scene_matches = (tl_scene == live_scene_name) if live_scope_mode == "scene" else (not tl_scene or tl_scene == live_scene_name)
+
+        tl_slot_ids = {
+            str(s.get("v1_file_id") or s.get("file_id") or "").strip()
+            for s in (existing_tl.get("slots") or [])
+            if isinstance(s, dict)
+        }
+        tl_flash_ids = {
+            str(vf.get("file_id") or "").strip()
+            for vf in (existing_tl.get("v3_flashes") or [])
+            if isinstance(vf, dict)
+        }
+        clips_in_pool = bool(tl_slot_ids) and tl_slot_ids.issubset(allowed_pool_ids) and tl_flash_ids.issubset(allowed_pool_ids)
+        scene_changed = not (pool_matches and scene_matches and clips_in_pool)
+
+        if not scene_changed:
+            stored_sig = str(existing_tl.get("director_config_sig") or "").strip()
+            if stored_sig:
+                needs_regen = stored_sig != current_cfg_sig
+            else:
+                tl_track_id = str(existing_tl.get("track_id") or "")
+                tl_settings = existing_tl.get("settings")
+                tl_start = float(existing_tl.get("audio_start_sec") or 0.0)
+                tl_end = float(
+                    existing_tl.get("audio_end_sec")
+                    if existing_tl.get("audio_end_sec") is not None
+                    else track_dur
+                )
+                excl_ok = ("exclude_muted" not in existing_tl) or (bool(existing_tl.get("exclude_muted")) == live_exclude_muted)
+                cross_ok = (
+                    ("allow_cross_scene_stills" not in existing_tl)
+                    or (bool(existing_tl.get("allow_cross_scene_stills")) == live_allow_cross)
+                )
+                settings_ok = isinstance(tl_settings, dict) and tl_settings == settings.to_dict()
+                range_ok = abs(tl_start - live_start) <= 0.35 and abs(tl_end - live_end) <= 0.35
+                if tl_track_id == track_id and settings_ok and range_ok and excl_ok and cross_ok and not is_filtered_mode:
+                    needs_regen = False
+
+    if not needs_regen and existing_tl is not None:
+        synced_existing = sync_manual_slot_edits_into_take(
+            session_state,
+            existing_tl,
+            live_take_key,
+            fresh_assets_by_id,
+            allowed_file_ids=allowed_pool_ids,
+            apply_widget_keys=True,
+        )
+        synced_tl, synced_key, synced_pool, synced_scene = resolve_active_director_take_from_state(
+            session_state,
+            fallback_take_key=live_take_key,
+            fallback_pool_choice=live_pool_choice,
+            fallback_scene_name=live_scene_name,
+            assets_by_id=fresh_assets_by_id,
+        )
+        return synced_tl or synced_existing, synced_key, synced_pool or live_pool_choice, synced_scene or live_scene_name, False
+
+    if scene_changed:
+        _clear_stale_slot_widget_keys(session_state, clear_all=True)
+
+    merged_locked = _collect_manual_locked_slots(
+        session_state,
+        existing_tl=existing_tl,
+        allowed_file_ids=allowed_pool_ids,
+        include_existing_tl_locks=not scene_changed,
+    )
+    session_state["locked_slots"] = dict(merged_locked)
+
+    fresh_tl, regen_assets_by_id, regen_pools, _, fresh_scene_name = build_fresh_director_timeline(
+        conn,
+        live_pool_choice,
+        track,
+        settings,
+        exclude_muted=live_exclude_muted,
+        allow_cross_scene_stills=live_allow_cross,
+        audio_start_sec=live_start,
+        audio_end_sec=live_end,
+        filtered_ids=filtered_ids,
+        locked_slots=merged_locked or None,
+        analyze_missing=analyze_missing,
+    )
+    regen_allowed_ids = {
+        str(a.get("file_id") or "").strip()
+        for a in (*regen_pools["active_pool"], *regen_pools["strobe_stills"])
+        if str(a.get("file_id") or "").strip()
+    }
+    fresh_tl["director_config_sig"] = current_cfg_sig
+
+    existing_takes = session_state.get("takes") or {}
+    clean_takes = {
+        k: v
+        for k, v in existing_takes.items()
+        if isinstance(v, dict) and v.get("pool_choice") == live_pool_choice
+    }
+    clean_takes[live_take_key] = fresh_tl
+    session_state["takes"] = clean_takes
+    session_state["active_take_key"] = live_take_key
+    if fresh_scene_name:
+        session_state["director_active_scene_name"] = fresh_scene_name
+
+    # Sync any valid manual slot locks into the freshly generated Take right before export
+    sync_manual_slot_edits_into_take(
+        session_state,
+        fresh_tl,
+        live_take_key,
+        regen_assets_by_id,
+        allowed_file_ids=regen_allowed_ids,
+        apply_widget_keys=False,
+    )
+
+    synced_tl, synced_key, synced_pool, synced_scene = resolve_active_director_take_from_state(
+        session_state,
+        fallback_take_key=live_take_key,
+        fallback_pool_choice=live_pool_choice,
+        fallback_scene_name=fresh_scene_name or live_scene_name,
+        assets_by_id=regen_assets_by_id,
+    )
+    return synced_tl, synced_key, synced_pool, synced_scene, True
+
+
+def export_director_take_to_hyperframes(
+    timeline: dict[str, Any],
+    track: dict[str, Any] | None,
+    *,
+    project_name: str,
+    take_key: str = "A",
+    scenes: list[dict[str, Any]] | None = None,
+    conn: Any = None,
+    out_dir: Path | None = None,
+    width: int = 1920,
+    height: int = 1080,
+    strobe_style: str = "none",
+    strobe_intensity: float = 0.75,
+    beat_zoom: float = 1.06,
+    launch: bool = True,
+) -> dict[str, Any]:
+    """Export the active Director Take to a fresh timestamped HyperFrames studio folder (or explicit `out_dir`) and optionally launch Studio."""
+    clean_proj = (project_name or "AI_Music_Video_01").strip() or "AI_Music_Video_01"
+    export_name = f"{clean_proj}_Take_{take_key}"
+    audio_p = str(track.get("abs_path") or "").strip() if isinstance(track, dict) else ""
+    tl_bpm = track.get("bpm") if isinstance(track, dict) else None
+    tl_fps = int(round(float(timeline.get("fps") or 24)))
+    tl_start = timeline.get("audio_start_sec")
+    tl_end = timeline.get("audio_end_sec")
+
+    export_res = export_hyperframes_project(
+        timeline,
+        out_dir=Path(out_dir) if out_dir is not None else None,
+        vault_dir=config.VAULT_DIR,
+        scenes=scenes,
+        project_name=export_name,
+        width=int(width),
+        height=int(height),
+        fps=tl_fps,
+        audio_path=audio_p or None,
+        audio_start_sec=float(tl_start) if tl_start is not None else None,
+        audio_end_sec=float(tl_end) if tl_end is not None else None,
+        bpm=float(tl_bpm) if tl_bpm else None,
+        conn=conn,
+        strobe_style=strobe_style,
+        strobe_intensity=strobe_intensity,
+        beat_zoom=beat_zoom,
+    )
+    exported_dir = Path(export_res["out_dir"])
+    launch_ok = False
+    launch_msg = ""
+    if launch and (export_res.get("valid_clip_count", 0) > 0 or export_res.get("clip_count", 0) == 0):
+        launch_ok, launch_msg = launch_hyperframes_studio(
+            exported_dir,
+            cache_bust=export_res.get("export_version") or None,
+        )
+    return {
+        "export": export_res,
+        "launch_ok": launch_ok,
+        "launch_msg": launch_msg,
+        "take_key": take_key,
+        "project_name": export_name,
+        "strobe_style": export_res.get("strobe_style", strobe_style),
+        "export_version": export_res.get("export_version", ""),
+    }
 
 
 def render_tab_director(
@@ -1260,9 +1929,22 @@ def render_tab_director(
                     audio_end_sec=work_e,
                 )
                 fresh_assets_by_id = {a["file_id"]: a for a in fresh_all}
+                abc_cfg_sig = compute_director_config_signature(
+                    track_id=str(track.get("track_id") or ""),
+                    audio_start_sec=work_s,
+                    audio_end_sec=work_e,
+                    settings=settings,
+                    pool_choice=frag_pool_choice,
+                    exclude_muted=frag_excl_muted,
+                    allow_cross_scene_stills=frag_allow_cross,
+                    filtered_ids=filtered_ids if fresh_mode == "filtered" else None,
+                )
                 for tk_tl in takes_new.values():
                     tk_tl["scene_name"] = fresh_scene_name
                     tk_tl["pool_choice"] = frag_pool_choice
+                    tk_tl["exclude_muted"] = bool(frag_excl_muted)
+                    tk_tl["allow_cross_scene_stills"] = bool(frag_allow_cross)
+                    tk_tl["director_config_sig"] = abc_cfg_sig
                     if fresh_mode == "scene" and fresh_scene_name:
                         validate_timeline_scene_membership(
                             tk_tl,
@@ -1599,6 +2281,197 @@ def render_tab_director(
         else:
             st.warning("Grafiek vereist 'plotly'. Start via Open_Video-Vault.command of draai: ~/setup_ai_video_vault_mac.sh --reinstall-pip")
 
+        def _save_current_edit_project(
+            project_name_val: str,
+            tl_val: dict[str, Any],
+            takes_val: dict[str, Any],
+            settings_val: EditSettings,
+            settings_dict_val: dict[str, Any],
+        ) -> str:
+            clean_name = (project_name_val or "AI_Music_Video_01").strip() or "AI_Music_Video_01"
+            pid = safe_slug(clean_name)
+            db.save_edit_project(
+                conn,
+                {
+                    "project_id": pid,
+                    "name": clean_name,
+                    "track_id": track["track_id"],
+                    "fps": settings_val.fps,
+                    "settings": dict(settings_dict_val),
+                    "timeline": tl_val,
+                    "takes": dict(takes_val),
+                },
+            )
+            return clean_name
+
+        def _render_hyperframes_export_controls(cur_proj_name: str, has_existing_take: bool) -> None:
+            nonlocal timeline, active_key, tl_hash
+            active_scene_caption = f"Scène '{target_scene_name}'" if target_scene_name else pool_choice
+            if has_existing_take:
+                st.caption(
+                    f"⚡ **HyperFrames Studio ({active_scene_caption} · Take {active_key})** — kies optionele filter-/stroboscoopstijl "
+                    "(standaard pure EDL zonder extra filters) en bewerk direct de actuele Regisseur-montage."
+                )
+            else:
+                st.caption(
+                    f"⚡ **HyperFrames Studio ({active_scene_caption})** — nog geen Take voor deze scène; "
+                    "klik om direct een verse Take uit uitsluitend de clips van deze scène te genereren en in Studio te openen."
+                )
+            hf_col_style, hf_col1, hf_col2 = st.columns([1.6, 1.9, 1.5])
+            strobe_style_keys = list(STROBE_STYLES.keys())
+            default_hf_style = strobe_style_keys[0]
+            cur_hf_style = str(st.session_state.get("dir_hf_strobe_style") or default_hf_style)
+            if cur_hf_style not in strobe_style_keys:
+                cur_hf_style = default_hf_style
+                st.session_state["dir_hf_strobe_style"] = default_hf_style
+            hf_strobe_style = hf_col_style.selectbox(
+                "HyperFrames Filter- / Strobe-effect",
+                strobe_style_keys,
+                index=strobe_style_keys.index(cur_hf_style),
+                key="dir_hf_strobe_style",
+                format_func=lambda k: STROBE_STYLES[k]["label"],
+                label_visibility="collapsed",
+                help=(
+                    "Standaard 'Geen extra filters (puur EDL)': er worden geen automatische CSS-filters op clips toegepast. "
+                    "Kies optioneel een expliciet effect (of 'Alleen EDL Strobe-bursts'); live bij te sturen via "
+                    "--bpm, --strobe-intensity en --beat-zoom in het Variables-paneel."
+                ),
+            )
+            if hf_col1.button(
+                "⚡ Bewerken in HyperFrames Studio",
+                key="btn_director_export_hyperframes",
+                use_container_width=True,
+                help=(
+                    f"Gebruikt altijd uitsluitend de actuele gefilterde clips van {active_scene_caption}, "
+                    f"wist oude scènelocks buiten deze scène, synchroniseert live instellingen en handmatige slot-keuzes, "
+                    f"slaat het project automatisch op in SQLite (edit_projects) en exporteert daarna met "
+                    f"'{STROBE_STYLES[hf_strobe_style]['label']}' naar een verse map onder "
+                    f"{config.EXPORTS_DIR / (config.HYPERFRAMES_STUDIO_PREFIX + '<timestamp>')}."
+                ),
+            ):
+                try:
+                    live_tl, live_take_key, live_pool_choice, live_scene_name, was_regen = sync_active_director_take_for_export(
+                        conn,
+                        st.session_state,
+                        track,
+                        fallback_take_key=active_key,
+                        fallback_pool_choice=pool_choice,
+                        fallback_scene_name=target_scene_name,
+                        exclude_muted=excl_muted,
+                        allow_cross_scene_stills=allow_cross_scene_stills,
+                        audio_start_sec=work_s,
+                        audio_end_sec=work_e,
+                        filtered_ids=filtered_ids,
+                        assets_by_id=assets_by_id,
+                        analyze_missing=True,
+                    )
+                except ValueError as exc:
+                    st.warning(str(exc))
+                    live_tl = None
+                    was_regen = False
+                if not live_tl or not (live_tl.get("slots") or []):
+                    st.warning("Geen actuele slots gevonden in de huidige scène/Take om naar HyperFrames Studio te exporteren.")
+                else:
+                    timeline = live_tl
+                    active_key = live_take_key
+                    tl_hash = _compute_timeline_chart_hash(live_tl)
+                    unique_clip_count = _count_unique_timeline_clips(live_tl)
+                    exported_scene_label = (
+                        f"Scène '{live_scene_name}'"
+                        if live_scene_name
+                        else (live_pool_choice or "Volledige Vault")
+                    )
+                    st.session_state.pop("director_hf_last_result", None)
+                    st.session_state.pop("last_hyperframes_url", None)
+                    live_proj_name = str(st.session_state.get("project_name") or cur_proj_name or "AI_Music_Video_01")
+                    live_settings = _settings_from_session_state(st.session_state)
+                    live_s_dict = live_settings.to_dict()
+                    live_takes_to_save = dict(st.session_state.get("takes") or {})
+                    live_takes_to_save[live_take_key] = live_tl
+                    saved_proj_name = _save_current_edit_project(
+                        live_proj_name,
+                        live_tl,
+                        live_takes_to_save,
+                        live_settings,
+                        live_s_dict,
+                    )
+                    spinner_prefix = "🔄 Verse Take voor geselecteerde scène berekend · " if was_regen else ""
+                    with st.spinner(
+                        f"{spinner_prefix}💾 Project '{saved_proj_name}' opgeslagen · ⚡ {exported_scene_label} · Take {live_take_key} exporteren naar HyperFrames Studio..."
+                    ):
+                        hf_out = export_director_take_to_hyperframes(
+                            live_tl,
+                            track,
+                            project_name=saved_proj_name,
+                            take_key=live_take_key,
+                            scenes=scene_list,
+                            conn=conn,
+                            strobe_style=hf_strobe_style,
+                            launch=True,
+                        )
+                    hf_out["pool_choice"] = live_pool_choice
+                    hf_out["scene_name"] = live_scene_name
+                    hf_out["scene_label"] = exported_scene_label
+                    hf_out["unique_clip_count"] = unique_clip_count
+                    hf_out["timeline_hash"] = tl_hash
+                    st.session_state["director_hf_last_result"] = hf_out
+                    exp_r = hf_out["export"]
+                    st.session_state["last_hyperframes_dir"] = exp_r["out_dir"]
+                    if exp_r.get("valid_clip_count", 0) == 0 and exp_r.get("clip_count", 0) > 0:
+                        st.error(exp_r.get("error") or "Geen geldige bronbestanden gevonden voor HyperFrames-export.")
+                    else:
+                        if exp_r.get("warnings"):
+                            st.warning("HyperFrames-export waarschuwingen: " + " · ".join(exp_r["warnings"][:3]))
+                        style_lbl = STROBE_STYLES.get(
+                            str(exp_r.get("strobe_style") or hf_strobe_style),
+                            STROBE_STYLES["none"],
+                        )["label"]
+                        regen_note = " (vers herberekend)" if was_regen else ""
+                        if hf_out["launch_ok"]:
+                            st.session_state["last_hyperframes_url"] = str(hf_out["launch_msg"] or "")
+                            st.success(
+                                f"✅ **{exported_scene_label}** · Take {live_take_key}{regen_note} geëxporteerd: "
+                                f"**{unique_clip_count} unieke clips** ({exp_r['clip_count']} slots · {exp_r['total_duration_sec']:.1f}s · {style_lbl}) "
+                                f"naar `{exp_r['out_dir']}` — Studio: {hf_out['launch_msg']}"
+                            )
+                        else:
+                            st.warning(
+                                f"**{exported_scene_label}** · Take {live_take_key}{regen_note} geëxporteerd "
+                                f"(**{unique_clip_count} unieke clips** · {exp_r['clip_count']} slots · {style_lbl}) "
+                                f"naar `{exp_r['out_dir']}`, maar HyperFrames Studio kon niet starten: {hf_out['launch_msg']}"
+                            )
+
+            last_hf = st.session_state.get("director_hf_last_result")
+            is_fresh_hf_link = (
+                isinstance(last_hf, dict)
+                and last_hf.get("launch_ok")
+                and last_hf.get("launch_msg")
+                and str(last_hf.get("take_key") or "") == str(active_key)
+                and (not last_hf.get("timeline_hash") or last_hf.get("timeline_hash") == tl_hash)
+                and (not last_hf.get("pool_choice") or last_hf.get("pool_choice") == pool_choice)
+            )
+            if is_fresh_hf_link:
+                hf_url = str(last_hf["launch_msg"])
+                if hasattr(hf_col2, "link_button"):
+                    hf_col2.link_button(
+                        f"🌐 Open HyperFrames Studio (Take {last_hf.get('take_key', active_key)})",
+                        hf_url,
+                        use_container_width=True,
+                    )
+                else:
+                    hf_col2.markdown(f"🌐 [Open HyperFrames Studio]({hf_url})")
+                if last_hf.get("scene_label") and last_hf.get("unique_clip_count") is not None:
+                    hf_col2.caption(
+                        f"Laatste export: {last_hf['scene_label']} · {int(last_hf['unique_clip_count'])} unieke clips"
+                    )
+            else:
+                exports_rel = (
+                    config.EXPORTS_DIR.relative_to(config.VAULT_DIR)
+                    if config.VAULT_DIR in config.EXPORTS_DIR.parents
+                    else config.EXPORTS_DIR
+                )
+                hf_col2.caption(f"Doelmap: `{exports_rel}/{config.HYPERFRAMES_STUDIO_PREFIX}<timestamp>`")
+
         if not timeline:
             if saved_projects:
                 with st.expander("📂 Opgeslagen Project Laden"):
@@ -1625,7 +2498,11 @@ def render_tab_director(
                         _rerun_app()
             st.info(
                 "Sleep hierboven over de grafiek (of kies een muzieksectie) om het gouden audio-bereik te bepalen, "
-                "en klik daarna op **✨ Automate Everything (Bereken Tijdlijn)** in Blok 2!"
+                "en klik daarna op **✨ Automate Everything (Bereken Tijdlijn)** in Blok 2 — of exporteer direct naar HyperFrames Studio."
+            )
+            _render_hyperframes_export_controls(
+                str(st.session_state.get("project_name") or "AI_Music_Video_01"),
+                has_existing_take=False,
             )
             return
 
@@ -1653,20 +2530,8 @@ def render_tab_director(
             use_container_width=True,
             help="Slaat de huidige tijdlijn, alle gegenereerde A/B/C takes en instellingen op onder bovenstaande projectnaam.",
         ):
-            pid = safe_slug(proj_name)
-            db.save_edit_project(
-                conn,
-                {
-                    "project_id": pid,
-                    "name": proj_name,
-                    "track_id": track["track_id"],
-                    "fps": settings.fps,
-                    "settings": s_dict,
-                    "timeline": timeline,
-                    "takes": takes,
-                },
-            )
-            st.success(f"Project '{proj_name}' opgeslagen!")
+            saved_name = _save_current_edit_project(proj_name, timeline, takes, settings, s_dict)
+            st.success(f"Project '{saved_name}' opgeslagen!")
         if saved_projects:
             p_map = {p["project_id"]: f"{p['name']} ({p['updated_at'][:10]})" for p in saved_projects}
             sel_pid = ps2.selectbox(
@@ -1690,6 +2555,9 @@ def render_tab_director(
                 if loaded.get("track_id"):
                     st.session_state["active_track_id"] = loaded["track_id"]
                 _rerun_app()
+
+        # Direct export of active Take to HyperFrames Studio (explicit opt-in CSS filter/strobe selector)
+        _render_hyperframes_export_controls(proj_name, has_existing_take=True)
 
         # Clear up-to-date vs stale preview indicator directly above the video player
         preview_path = st.session_state.get("preview_video_path")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import time
 
 
 def resolve_paths() -> tuple[Path, Path]:
@@ -37,7 +38,19 @@ STILLS_DIR = VAULT_DIR / "02_stills_keyframes"
 CLIPS_DIR = VAULT_DIR / "03_video_clips" / "uncategorized_broll"
 AUDIO_STEMS_DIR = VAULT_DIR / "04_audio_stems"
 EXPORTS_DIR = VAULT_DIR / "05_exports"
-HYPERFRAMES_STUDIO_DIR = EXPORTS_DIR / "hyperframes_studio"
+HYPERFRAMES_STUDIO_PREFIX = "hf_studio_"
+HYPERFRAMES_STUDIO_DIR = EXPORTS_DIR / "hyperframes_studio"  # Legacy fallback alias
+
+
+def build_hyperframes_studio_dir(
+    timestamp: str | int | None = None,
+    exports_dir: Path | None = None,
+) -> Path:
+    """Return a unique HyperFrames Studio project folder (`05_exports/hf_studio_<timestamp>`)."""
+    base = Path(exports_dir).expanduser().resolve() if exports_dir is not None else EXPORTS_DIR
+    raw_stamp = str(timestamp).strip() if timestamp is not None and str(timestamp).strip() else str(int(time.time() * 1000))
+    safe_stamp = "".join(ch for ch in raw_stamp if ch.isalnum() or ch in ("-", "_")) or str(int(time.time() * 1000))
+    return base / f"{HYPERFRAMES_STUDIO_PREFIX}{safe_stamp}"
 
 # Primary music directory is Marc's real 04_audio_stems folder; also discover _music/ if present
 MUSIC_DIR = AUDIO_STEMS_DIR
@@ -67,7 +80,6 @@ def ensure_dirs() -> None:
         CLIPS_DIR,
         AUDIO_STEMS_DIR,
         EXPORTS_DIR,
-        HYPERFRAMES_STUDIO_DIR,
         PROJECTS_DIR,
         CACHE_DIR,
         SEGMENTS_CACHE_DIR,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 import re
 from typing import Any
 
@@ -111,8 +112,9 @@ def init_session_state(conn=None) -> None:
         "scene_preview_sig": "",
         "master_mp4_path": None,
         "last_fcpxml_path": None,
-        "last_hyperframes_dir": None,
+        "last_hyperframes_dir": str(config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()),
         "last_hyperframes_url": "",
+        "last_hyperframes_port": None,
         "project_name": "AI_Music_Video_01",
         "export_format_key": "yt_4k_24",
         "cols_per_row": 3,
@@ -186,3 +188,27 @@ def init_session_state(conn=None) -> None:
                 st.session_state["settings_dict"] = merged
         st.session_state["persisted_settings_snapshot"] = collect_persistable_settings()
         st.session_state["_hydrated"] = True
+
+    default_hf_dir = config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
+    catalog_dir = config.CATALOG_DIR.resolve()
+    vault_dir = config.VAULT_DIR.resolve()
+    raw_hf_dir = str(st.session_state.get("last_hyperframes_dir") or "").strip()
+    bad_hf_dir = not raw_hf_dir
+    if raw_hf_dir:
+        try:
+            resolved_hf = Path(raw_hf_dir).expanduser().resolve()
+            if (
+                resolved_hf in {catalog_dir, vault_dir}
+                or resolved_hf.name == "_catalog"
+                or catalog_dir in resolved_hf.parents
+                or resolved_hf in catalog_dir.parents
+            ):
+                bad_hf_dir = True
+        except OSError:
+            bad_hf_dir = True
+    if bad_hf_dir:
+        st.session_state["last_hyperframes_dir"] = str(default_hf_dir)
+        prev_url = str(st.session_state.get("last_hyperframes_url") or "")
+        if f"#project/{catalog_dir.name}" in prev_url or f"#project/{vault_dir.name}" in prev_url:
+            st.session_state["last_hyperframes_url"] = ""
+            st.session_state["last_hyperframes_port"] = None

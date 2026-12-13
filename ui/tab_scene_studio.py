@@ -1,4 +1,4 @@
-"""Scene Studio NLE tab UI (drag-and-drop scene/clip studio, preview queue, MP4 preview, and HyperFrames controls)."""
+"""Scene Studio NLE tab UI (drag-and-drop scene/clip studio, preview queue, and MP4 preview)."""
 from __future__ import annotations
 
 import hashlib
@@ -11,12 +11,6 @@ import streamlit as st
 import config
 import db
 from drag_sorter import render_hyperframes_nle_studio
-from hyperframes_bridge import (
-    detect_hyperframes_runtime,
-    export_hyperframes_project,
-    launch_hyperframes_studio,
-    render_with_hyperframes_cli,
-)
 from media_server import get_media_url
 from preview_renderer import (
     render_storyboard_preview,
@@ -26,29 +20,8 @@ from still_motion import STILL_MOTION_PROFILES
 from ui.state import (
     PREVIEW_RESOLUTIONS,
     cleanup_old_previews,
-    safe_slug,
 )
 from video_analyzer import get_or_create_thumbnail_b64
-
-
-def _render_hyperframes_export_warnings(res_hf: dict[str, Any]) -> None:
-    """Display source-validation warnings/missing files returned by `export_hyperframes_project()`."""
-    warnings = list(res_hf.get("warnings") or [])
-    missing_files = list(res_hf.get("missing_files") or [])
-    err_msg = str(res_hf.get("error") or "").strip()
-    if not warnings and not missing_files and not err_msg:
-        return
-    header = err_msg or f"{len(missing_files)} ontbrekend(e) bronbestand(en) bij HyperFrames-export."
-    detail_lines = warnings[:5] or [
-        f"Clip #{int(m.get('index', 0)) + 1} ({m.get('filename') or m.get('file_id')}): "
-        f"{m.get('expected_path') or m.get('rel_path') or ''}"
-        for m in missing_files[:5]
-    ]
-    extra = max(len(warnings), len(missing_files)) - len(detail_lines)
-    body = "\n".join(f"- {line}" for line in detail_lines)
-    if extra > 0:
-        body += f"\n- … en nog {extra} extra waarschuwing(en)"
-    st.warning(f"⚠️ {header}\n{body}" if body else f"⚠️ {header}")
 
 
 def build_board_payload(
@@ -245,7 +218,6 @@ def render_tab_scene_studio(
     cur_clip_sec = float(st.session_state.get("sc_preview_clip_sec", st.session_state.get("preview_clip_sec", 1.8)))
     cur_still_sec = float(st.session_state.get("sc_preview_still_sec", st.session_state.get("preview_still_sec", 1.8)))
     cur_max_stills = int(st.session_state.get("preview_max_stills", 0))
-    hf_rt = detect_hyperframes_runtime()
 
     nle_ev = render_hyperframes_nle_studio(
         scenes_payload,
@@ -256,7 +228,7 @@ def render_tab_scene_studio(
         clip_sec=cur_clip_sec,
         still_sec=cur_still_sec,
         max_stills=cur_max_stills,
-        hyperframes_ready=bool(hf_rt.get("ready")),
+        hyperframes_ready=False,
         key="scene_nle_studio",
     )
     if nle_ev and nle_ev.get("event_id") and nle_ev.get("event_id") != st.session_state.get("_last_drag_event_id"):
@@ -352,7 +324,7 @@ def render_tab_scene_studio(
             st.toast(f"✅ Scène '{final_name}' opgeslagen!")
             st.rerun()
 
-    # --- COMPACT RENDER, STILLS & HYPERFRAMES BAR ---
+    # --- COMPACT RENDER & STILLS BAR ---
     with st.container(border=True):
         active_sc = st.session_state.get("active_scene_name") or ""
         scope_opts, scope_map, _ = _build_scope_options(active_sc)
@@ -360,7 +332,7 @@ def render_tab_scene_studio(
         if force_active or st.session_state.get("sc_preview_scope") not in scope_opts:
             st.session_state["sc_preview_scope"] = scope_opts[0]
 
-        st.caption("⚙️ **Render, Stills & HyperFrames Project**")
+        st.caption("⚙️ **MP4 Preview & Stills-Instellingen**")
         pr1, pr2, pr3, pr4 = st.columns([1.8, 1.3, 1.0, 1.0])
         chosen_scope = pr1.selectbox(
             "Preview Bereik (✨ = actieve scène)",
@@ -520,7 +492,7 @@ def render_tab_scene_studio(
         )
         preview_sig = hashlib.sha1(sig_str.encode("utf-8")).hexdigest()[:12]
 
-        ab1, ab2, ab3 = st.columns(3)
+        ab1, ab2 = st.columns([2.2, 2.0])
         if ab1.button(
             f"▶ Render MP4 Preview ({len(preview_pool[:48])} clips · ~{est_sec:.1f}s)",
             key="btn_preview_this_scene",
@@ -565,83 +537,10 @@ def render_tab_scene_studio(
                 st.session_state["scene_preview_sig"] = fresh_sig
                 st.rerun()
 
-        safe_sc_slug = safe_slug(scope_sc_name or active_sc or "vault")
-        sc_hf_dir = config.HYPERFRAMES_STUDIO_DIR
-
-        if ab2.button(
-            "⚡ Open in HyperFrames Studio",
-            key="btn_open_hf_studio",
-            disabled=(len(preview_pool) == 0),
-            use_container_width=True,
-        ):
-            res_hf = export_hyperframes_project(
-                preview_pool[:48],
-                sc_hf_dir,
-                vault_dir=config.VAULT_DIR,
-                scenes=scenes,
-                project_name=f"{safe_sc_slug}_studio",
-                width=res_wh[0],
-                height=res_wh[1],
-                fps=24,
-                clip_sec=clip_sec,
-                still_sec=still_sec,
-                still_motion_override=(None if still_motion == "auto" else still_motion),
-            )
-            st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
-            _render_hyperframes_export_warnings(res_hf)
-            launch_res = launch_hyperframes_studio(Path(res_hf["out_dir"]), return_dict=True)
-            if launch_res.get("ok"):
-                url_hf = str(launch_res.get("url") or launch_res.get("message") or "").strip()
-                port_hf = launch_res.get("port")
-                st.session_state["last_hyperframes_url"] = url_hf
-                st.session_state["last_hyperframes_port"] = port_hf
-                port_suffix = f" (poort {port_hf})" if port_hf else ""
-                st.success(f"HyperFrames Studio draait op: {url_hf}{port_suffix}")
-            else:
-                st.info(str(launch_res.get("message") or "Kon HyperFrames Studio niet starten."))
-
-        if ab3.button(
-            "🎬 Render via HyperFrames CLI",
-            key="btn_render_hf_cli",
-            disabled=(len(preview_pool) == 0),
-            use_container_width=True,
-        ):
-            res_hf = export_hyperframes_project(
-                preview_pool[:48],
-                sc_hf_dir,
-                vault_dir=config.VAULT_DIR,
-                scenes=scenes,
-                project_name=f"{safe_sc_slug}_studio",
-                width=res_wh[0],
-                height=res_wh[1],
-                fps=24,
-                clip_sec=clip_sec,
-                still_sec=still_sec,
-                still_motion_override=(None if still_motion == "auto" else still_motion),
-            )
-            st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
-            _render_hyperframes_export_warnings(res_hf)
-            out_hf_mp4 = config.EXPORTS_DIR / f"scene_{safe_sc_slug}_hf.mp4"
-            with st.spinner("Deterministische HyperFrames render draaien..."):
-                ok_r, msg_r = render_with_hyperframes_cli(Path(res_hf["out_dir"]), out_hf_mp4)
-            if ok_r:
-                st.session_state["scene_preview_path"] = msg_r
-                st.session_state["scene_preview_sig"] = preview_sig
-                st.success(f"HyperFrames render klaar: `{msg_r}`")
-            else:
-                st.info(msg_r)
-
-        if not hf_rt.get("ready"):
-            st.caption(
-                "ℹ️ HyperFrames Studio/CLI gebruikt Node.js 22+ — draai eenmalig 'brew install node' "
-                "(of ./install_to_mac_vault.sh). '▶ Render MP4 Preview' werkt altijd direct zonder Node."
-            )
-
-        hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
-        hf_port = st.session_state.get("last_hyperframes_port")
-        if hf_url:
-            port_lbl = f" (poort {hf_port})" if hf_port else ""
-            st.caption(f"⚡ Actieve HyperFrames Studio URL{port_lbl}: {hf_url}")
+        ab2.caption(
+            "⚡ **HyperFrames Studio** werkt vanuit de gemonteerde tijdlijn in **🌀 Montage-Regisseur** "
+            "(of **🎬 Export**), zodat Scène-Studio je Regisseur-montage nooit overschrijft."
+        )
 
         prev_path = st.session_state.get("scene_preview_path")
         if prev_path and Path(prev_path).exists() and st.session_state.get("scene_preview_sig") == preview_sig:

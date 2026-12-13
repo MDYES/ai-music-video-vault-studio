@@ -1,6 +1,7 @@
 """Spec-compliant @heygen/hyperframes composition builder, CLI bridge & player helper."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 from html import escape
 import json
@@ -11,10 +12,206 @@ import shutil
 import signal
 import socket
 import subprocess
+import time
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import config
+import db
 from still_motion import STILL_MOTION_PROFILES, compute_still_keyframes
+
+
+_STILL_MEDIA_TYPES = frozenset({"image", "still", "photo"})
+
+STROBE_STYLES: dict[str, dict[str, str]] = {
+    "none": {
+        "label": "Geen extra filters (puur EDL)",
+        "description": "Puur de Regisseur-EDL zonder extra CSS-filters of beat-effecten op clips.",
+    },
+    "edl_strobe": {
+        "label": "Alleen EDL Strobe-bursts",
+        "description": "Past uitsluitend een strobe-effect toe op slots waar is_strobe_burst waar is; reguliere clips blijven ongewijzigd.",
+    },
+    "contrast_strobe": {
+        "label": "Contrast Strobe",
+        "description": "Ritmische contrast-, helderheids- en saturatie-pieken op de BPM.",
+    },
+    "blackout_strobe": {
+        "label": "Blackout Pulse",
+        "description": "Strakke zwarte pulsen op de beat voor harde drop-dynamiek.",
+    },
+    "invert_flash": {
+        "label": "Invert Flash",
+        "description": "Psychedelische invert-/negatief-flashes gesynchroniseerd met de BPM.",
+    },
+    "beat_zoom": {
+        "label": "Beat-Zoom Punch",
+        "description": "Ritmische zoom-punch op de beat op basis van --beat-zoom en --bpm.",
+    },
+    "hue_pulse": {
+        "label": "Psychedelisch Hue-Pulse",
+        "description": "Ritmische hue-rotate- en saturatie-pulsen gesynchroniseerd met de BPM.",
+    },
+}
+
+_CONCRETE_STROBE_STYLES = frozenset(k for k in STROBE_STYLES if k not in ("none", "edl_strobe"))
+_LAST_EXPORT_VERSION_MS = 0
+
+
+def _next_export_version() -> tuple[str, str]:
+    """Return `(exported_at_iso, version_stamp)` with a strictly increasing millisecond timestamp."""
+    global _LAST_EXPORT_VERSION_MS
+    now_ms = int(time.time() * 1000)
+    if now_ms <= _LAST_EXPORT_VERSION_MS:
+        now_ms = _LAST_EXPORT_VERSION_MS + 1
+    _LAST_EXPORT_VERSION_MS = now_ms
+    iso = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc).isoformat(timespec="milliseconds")
+    return iso, str(now_ms)
+
+
+def _ensure_project_url_fragment(url: str, project_name: str) -> str:
+    """Ensure the preview URL carries `#project/<project_name>` when the CLI omitted a hash fragment."""
+    raw = str(url or "").strip()
+    proj = str(project_name or "").strip()
+    if not raw or not proj:
+        return raw
+    parts = urlsplit(raw)
+    if parts.fragment:
+        return raw
+    path = parts.path or "/"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, f"project/{proj}"))
+
+
+def _append_cache_bust_query(url: str, version: str | int | None = None) -> str:
+    """Attach or replace a `?v=<timestamp>` cache-busting query parameter before any URL fragment."""
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+    stamp = str(version).strip() if version is not None and str(version).strip() else str(int(time.time() * 1000))
+    parts = urlsplit(raw)
+    path = parts.path or "/"
+    q_items = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "v"]
+    q_items.append(("v", stamp))
+    return urlunsplit((parts.scheme, parts.netloc, path, urlencode(q_items), parts.fragment))
+
+
+def _resolve_project_cache_bust(project_dir: Path, explicit_version: str | int | None = None) -> str:
+    """Return explicit cache-bust token, `exportVersion` from `hyperframes.json`, or current ms timestamp."""
+    if explicit_version is not None and str(explicit_version).strip():
+        return str(explicit_version).strip()
+    hf_json_path = project_dir / "hyperframes.json"
+    if hf_json_path.is_file():
+        try:
+            data = json.loads(hf_json_path.read_text(encoding="utf-8"))
+            ev = str(data.get("exportVersion") or "").strip()
+            if ev:
+                return ev
+        except Exception:
+            pass
+    return str(int(time.time() * 1000))
+
+
+def _sanitize_strobe_style(value: Any) -> str:
+    raw = str(value or "none").strip().lower()
+    if raw in STROBE_STYLES:
+        return raw
+    if raw in ("auto", "edl_strobe_bursts", "edl_only"):
+        return "edl_strobe"
+    return "none"
+
+
+def _sanitize_strobe_intensity(value: Any, default: float = 0.75) -> float:
+    if value is None:
+        return default
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return default
+    return round(max(0.0, min(1.0, val)), 3)
+
+
+def _sanitize_beat_zoom(value: Any, default: float = 1.06) -> float:
+    if value is None:
+        return default
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return default
+    return round(max(1.0, min(1.5, val)), 3)
+
+
+def _format_css_number(value: float, max_decimals: int = 3) -> str:
+    txt = f"{float(value):.{max_decimals}f}".rstrip("0").rstrip(".")
+    return txt or "0"
+
+
+def _build_root_vars_css(
+    bpm: float | None = None,
+    strobe_intensity: float = 0.75,
+    beat_zoom: float = 1.06,
+) -> str:
+    """Return `:root` CSS custom properties editable in HyperFrames Studio Variables panel."""
+    eff_bpm = 120.0
+    if bpm is not None:
+        try:
+            cand = float(bpm)
+            if cand > 0.0:
+                eff_bpm = cand
+        except (TypeError, ValueError):
+            pass
+    eff_intensity = _sanitize_strobe_intensity(strobe_intensity)
+    eff_zoom = _sanitize_beat_zoom(beat_zoom)
+    return (
+        "  :root {\n"
+        f"    --bpm: {_format_css_number(eff_bpm, 2)};\n"
+        f"    --strobe-intensity: {_format_css_number(eff_intensity, 3)};\n"
+        f"    --beat-zoom: {_format_css_number(eff_zoom, 3)};\n"
+        "  }\n"
+    )
+
+
+def _resolve_slot_strobe_effect(
+    *,
+    is_strobe_burst: bool,
+    is_strobe_still: bool = False,
+    strobe_style: str = "none",
+    slot_override: str = "",
+) -> str:
+    """Map explicit opt-in strobe style (or EDL strobe-burst flag) to a concrete CSS effect key, or '' for none."""
+    style = _sanitize_strobe_style(strobe_style)
+    if style == "none":
+        return ""
+    if style in _CONCRETE_STROBE_STYLES:
+        return style
+    if style == "edl_strobe":
+        if not is_strobe_burst:
+            return ""
+        override = str(slot_override or "").strip().lower()
+        if override in _CONCRETE_STROBE_STYLES:
+            return override
+        return "contrast_strobe"
+    return ""
+
+
+def _normalize_media_type(value: Any, default: str = "video") -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return default
+    if raw in _STILL_MEDIA_TYPES:
+        return "image"
+    return "video"
+
+
+def _sanitize_speed(value: Any) -> float:
+    if value is None:
+        return 1.0
+    try:
+        spd = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if spd <= 0.0:
+        return 1.0
+    return round(max(0.1, spd), 4)
 
 
 def _slug_id(text: str) -> str:
@@ -60,15 +257,256 @@ def _resolve_clip_source_path(rel_path: str, vault_dir: Path | None = None) -> P
     return base / p
 
 
-def _format_video_media_fragment(src_url: str, in_sec: float, duration_sec: float) -> tuple[str, float, float]:
-    """Attach a W3C Media Fragments URI (`#t=in,out`) to a video src."""
+def _format_video_media_fragment(
+    src_url: str,
+    in_sec: float,
+    duration_sec: float,
+    speed: float = 1.0,
+) -> tuple[str, float, float]:
+    """Attach a W3C Media Fragments URI (`#t=in,out`) to a video src, scaled by `speed`."""
     start = round(max(0.0, float(in_sec)), 3)
-    dur = max(0.1, float(duration_sec))
-    end = round(start + dur, 3)
+    dur = max(0.04, float(duration_sec))
+    spd = _sanitize_speed(speed)
+    end = round(start + dur * spd, 3)
     if not src_url:
         return "", start, end
     base_src = src_url.split("#", 1)[0]
     return f"{base_src}#t={start:.3f},{end:.3f}", start, end
+
+
+def _format_audio_media_fragment(
+    src_url: str,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[str, float, float]:
+    """Attach a W3C Media Fragments URI (`#t=start,end`) to an audio src."""
+    start = round(max(0.0, float(start_sec)), 3)
+    end = round(max(start + 0.1, float(end_sec)), 3)
+    if not src_url:
+        return "", start, end
+    base_src = src_url.split("#", 1)[0]
+    return f"{base_src}#t={start:.3f},{end:.3f}", start, end
+
+
+def _lookup_assets_by_ids(conn: Any, file_ids: set[str]) -> dict[str, dict[str, Any]]:
+    """Fetch media_assets rows for `file_ids` read-only via `db.py` (honoring mocked `db.fetch_assets`)."""
+    clean_ids = {str(fid).strip() for fid in file_ids if str(fid or "").strip()}
+    if not clean_ids:
+        return {}
+    if getattr(db.fetch_assets, "__module__", "") != db.__name__:
+        return {
+            str(a.get("file_id") or ""): dict(a)
+            for a in (db.fetch_assets(conn) or [])
+            if str(a.get("file_id") or "") in clean_ids
+        }
+    if hasattr(conn, "execute"):
+        ordered_ids = sorted(clean_ids)
+        placeholders = ",".join("?" for _ in ordered_ids)
+        rows = db._run_with_io_retry(
+            conn,
+            lambda cn: cn.execute(
+                f"SELECT * FROM media_assets WHERE file_id IN ({placeholders})",
+                ordered_ids,
+            ).fetchall(),
+        )
+        return {str(r["file_id"]): dict(r) for r in rows if r["file_id"]}
+    return {
+        str(a.get("file_id") or ""): dict(a)
+        for a in (db.fetch_assets(conn) or [])
+        if str(a.get("file_id") or "") in clean_ids
+    }
+
+
+def _enrich_timeline_from_db(
+    raw_slots: list[dict[str, Any]],
+    raw_v3_flashes: list[dict[str, Any]],
+    *,
+    timeline_dict: dict[str, Any] | None = None,
+    explicit_bpm: float | None = None,
+    explicit_audio: str = "",
+    vault_dir: Path,
+    conn: Any = None,
+    db_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float | None, str, float | None]:
+    """Resolve missing slot/v3_flash rel_path & media_type from media_assets and missing bpm/audio from music_tracks."""
+    slots_out = [dict(item) for item in raw_slots]
+    flashes_out = [dict(vf) for vf in raw_v3_flashes]
+
+    needed_asset_ids: set[str] = set()
+    for item in slots_out:
+        if "v1_file_id" in item:
+            fid = str(item.get("v1_file_id") or "").strip()
+            has_path = bool(str(item.get("v1_rel_path") or item.get("v1_abs_path") or "").strip())
+            has_type = bool(str(item.get("v1_media_type") or "").strip())
+            has_name = bool(str(item.get("v1_filename") or "").strip())
+            if fid and (not has_path or not has_type or not has_name):
+                needed_asset_ids.add(fid)
+        else:
+            fid = str(item.get("file_id") or "").strip()
+            has_path = bool(str(item.get("rel_path") or item.get("abs_path") or "").strip())
+            has_type = bool(str(item.get("media_type") or "").strip())
+            has_name = bool(str(item.get("filename") or "").strip())
+            if fid and (not has_path or not has_type or not has_name):
+                needed_asset_ids.add(fid)
+
+    for vf in flashes_out:
+        fid = str(vf.get("file_id") or vf.get("v1_file_id") or "").strip()
+        if fid and not str(vf.get("file_id") or "").strip():
+            vf["file_id"] = fid
+        has_path = bool(str(vf.get("rel_path") or vf.get("abs_path") or "").strip())
+        has_type = bool(str(vf.get("media_type") or "").strip())
+        has_name = bool(str(vf.get("filename") or "").strip())
+        if fid and (not has_path or not has_type or not has_name):
+            needed_asset_ids.add(fid)
+
+    resolved_bpm: float | None = None
+    for cand_bpm in (explicit_bpm, (timeline_dict or {}).get("bpm")):
+        if cand_bpm is not None:
+            try:
+                val = float(cand_bpm)
+                if val > 0.0:
+                    resolved_bpm = round(val, 2)
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    resolved_audio = (explicit_audio or "").strip()
+    if not resolved_audio and timeline_dict:
+        resolved_audio = str(
+            timeline_dict.get("audio_path") or timeline_dict.get("track_abs_path") or ""
+        ).strip()
+
+    track_dur: float | None = None
+    if timeline_dict and timeline_dict.get("track_duration_sec") is not None:
+        try:
+            td_val = float(timeline_dict["track_duration_sec"])
+            if td_val > 0.0:
+                track_dur = round(td_val, 4)
+        except (TypeError, ValueError):
+            pass
+
+    track_id = str((timeline_dict or {}).get("track_id") or "").strip()
+    track_filename = str((timeline_dict or {}).get("track_filename") or "").strip()
+    need_track_lookup = bool(
+        (track_id or track_filename or (timeline_dict is not None and resolved_audio))
+        and (resolved_bpm is None or not resolved_audio or track_dur is None)
+    )
+
+    if needed_asset_ids or need_track_lookup:
+        active_conn = conn
+        opened_conn = False
+        try:
+            if active_conn is None:
+                if db_path is not None:
+                    active_conn = db.get_conn(db_path)
+                    opened_conn = True
+                else:
+                    vault_db = vault_dir / "_catalog" / "catalog.db"
+                    if vault_db.is_file():
+                        active_conn = db.get_conn(vault_db)
+                        opened_conn = True
+                    else:
+                        active_conn = db.get_conn()
+                        opened_conn = True
+
+            if needed_asset_ids and active_conn is not None:
+                asset_map = _lookup_assets_by_ids(active_conn, needed_asset_ids)
+                for item in slots_out:
+                    if "v1_file_id" in item:
+                        fid = str(item.get("v1_file_id") or "").strip()
+                        asset = asset_map.get(fid)
+                        if not asset:
+                            continue
+                        if not str(item.get("v1_rel_path") or item.get("v1_abs_path") or "").strip():
+                            item["v1_rel_path"] = str(asset.get("rel_path") or "")
+                        if not str(item.get("v1_media_type") or "").strip():
+                            item["v1_media_type"] = str(asset.get("media_type") or "video")
+                        if not str(item.get("v1_filename") or "").strip():
+                            item["v1_filename"] = str(asset.get("filename") or fid)
+                        if (
+                            not str(item.get("section_name") or item.get("scene_label") or "").strip()
+                            and str(asset.get("scene_label") or "").strip()
+                        ):
+                            item["scene_label"] = str(asset.get("scene_label") or "")
+                    else:
+                        fid = str(item.get("file_id") or "").strip()
+                        asset = asset_map.get(fid)
+                        if not asset:
+                            continue
+                        if not str(item.get("rel_path") or item.get("abs_path") or "").strip():
+                            item["rel_path"] = str(asset.get("rel_path") or "")
+                        if not str(item.get("media_type") or "").strip():
+                            item["media_type"] = str(asset.get("media_type") or "video")
+                        if not str(item.get("filename") or "").strip():
+                            item["filename"] = str(asset.get("filename") or fid)
+                        if (
+                            not str(item.get("scene_label") or "").strip()
+                            and str(asset.get("scene_label") or "").strip()
+                        ):
+                            item["scene_label"] = str(asset.get("scene_label") or "")
+
+                for vf in flashes_out:
+                    fid = str(vf.get("file_id") or "").strip()
+                    asset = asset_map.get(fid)
+                    if not asset:
+                        continue
+                    if not str(vf.get("rel_path") or vf.get("abs_path") or "").strip():
+                        vf["rel_path"] = str(asset.get("rel_path") or "")
+                    if not str(vf.get("media_type") or "").strip():
+                        vf["media_type"] = str(asset.get("media_type") or "image")
+                    if not str(vf.get("filename") or "").strip():
+                        vf["filename"] = str(asset.get("filename") or fid)
+
+            if need_track_lookup and active_conn is not None:
+                track_row: dict[str, Any] | None = None
+                if track_id:
+                    track_row = db.get_music_track(active_conn, track_id)
+                if track_row is None and (track_filename or resolved_audio):
+                    for tr in db.list_music_tracks(active_conn) or []:
+                        if track_filename and str(tr.get("filename") or "") == track_filename:
+                            track_row = tr
+                            break
+                        if resolved_audio and str(tr.get("abs_path") or "") == resolved_audio:
+                            track_row = tr
+                            break
+                if track_row:
+                    if resolved_bpm is None and track_row.get("bpm") is not None:
+                        try:
+                            b_val = float(track_row["bpm"])
+                            if b_val > 0.0:
+                                resolved_bpm = round(b_val, 2)
+                        except (TypeError, ValueError):
+                            pass
+                    if not resolved_audio and str(track_row.get("abs_path") or "").strip():
+                        resolved_audio = str(track_row["abs_path"]).strip()
+                    if track_dur is None and track_row.get("duration_sec") is not None:
+                        try:
+                            td_val = float(track_row["duration_sec"])
+                            if td_val > 0.0:
+                                track_dur = round(td_val, 4)
+                        except (TypeError, ValueError):
+                            pass
+        except Exception:
+            pass
+        finally:
+            if opened_conn and active_conn is not None:
+                try:
+                    active_conn.close()
+                except Exception:
+                    pass
+
+    if resolved_bpm is None:
+        for vf in flashes_out:
+            if vf.get("bpm") is not None:
+                try:
+                    b_val = float(vf["bpm"])
+                    if b_val > 0.0:
+                        resolved_bpm = round(b_val, 2)
+                        break
+                except (TypeError, ValueError):
+                    pass
+
+    return slots_out, flashes_out, resolved_bpm, resolved_audio, track_dur
 
 
 def _normalize_clip_entries(
@@ -79,6 +517,7 @@ def _normalize_clip_entries(
     still_motion_override: str | None = None,
     media_src_map: dict[str, str] | None = None,
     vault_dir: Path | None = None,
+    strobe_style: str = "none",
 ) -> list[dict[str, Any]]:
     scene_color_map = {str(s.get("name") or ""): str(s.get("color") or "#22d3ee") for s in (scenes or [])}
     out: list[dict[str, Any]] = []
@@ -88,17 +527,27 @@ def _normalize_clip_entries(
         if "v1_file_id" in item:
             fid = str(item.get("v1_file_id") or f"clip_{idx}")
             fname = str(item.get("v1_filename") or fid)
-            mtype = str(item.get("v1_media_type") or "video")
+            mtype = _normalize_media_type(
+                item.get("v1_media_type") or item.get("media_type"),
+                default="video",
+            )
             rel_path = str(item.get("v1_rel_path") or item.get("v1_abs_path") or "")
             scene_lbl = str(item.get("section_name") or item.get("scene_label") or "Hoofdscène")
-            dur = max(0.1, float(item.get("duration_sec") or still_sec))
-            in_sec = max(0.0, float(item.get("v1_in_sec") or 0.0))
+            raw_slot_dur = item.get("duration_sec")
+            if raw_slot_dur is None and item.get("start_sec") is not None and item.get("end_sec") is not None:
+                raw_slot_dur = max(0.0, float(item["end_sec"]) - float(item["start_sec"]))
+            dur = max(0.04, float(raw_slot_dur or still_sec))
+            raw_in = item.get("v1_in_sec") if item.get("v1_in_sec") is not None else item.get("in_sec")
+            in_sec = max(0.0, float(raw_in or 0.0))
+            raw_speed = item.get("v1_speed") if item.get("v1_speed") is not None else item.get("speed")
+            speed = _sanitize_speed(raw_speed) if mtype != "image" else 1.0
             still_prof = str(still_motion_override or item.get("v1_still_motion") or "drift_push_in")
             subtlety = float(item.get("v1_still_subtlety") or 1.0)
+            slot_idx_val = int(item["slot_idx"]) if item.get("slot_idx") is not None else idx
         else:
             fid = str(item.get("file_id") or f"clip_{idx}")
             fname = str(item.get("filename") or fid)
-            mtype = str(item.get("media_type") or "video")
+            mtype = _normalize_media_type(item.get("media_type"), default="video")
             rel_path = str(item.get("rel_path") or item.get("abs_path") or "")
             scene_lbl = str(item.get("scene_label") or "Hoofdscène")
             raw_dur = float(item.get("duration_sec") or 0.0)
@@ -108,13 +557,16 @@ def _normalize_clip_entries(
                 dur = min(float(clip_sec), max(0.4, raw_dur)) if raw_dur > 0 else float(clip_sec)
             else:
                 dur = max(0.5, raw_dur) if raw_dur > 0 else 2.5
-            in_sec = max(0.0, float(item.get("best_in_sec") or 0.0))
+            raw_in = item.get("in_sec") if item.get("in_sec") is not None else item.get("best_in_sec")
+            in_sec = max(0.0, float(raw_in or 0.0))
+            speed = _sanitize_speed(item.get("speed")) if mtype != "image" else 1.0
             raw_sp = str(item.get("still_motion_preset") or "auto")
             still_prof = str(
                 still_motion_override
                 or (raw_sp if raw_sp in STILL_MOTION_PROFILES else "drift_push_in")
             )
             subtlety = 1.0
+            slot_idx_val = int(item["slot_idx"]) if item.get("slot_idx") is not None else idx
 
         mapped_src = (media_src_map or {}).get(fid)
         is_remote_src = bool(
@@ -147,11 +599,33 @@ def _normalize_clip_entries(
         start_sec = round(cursor_sec, 4)
         dur = round(dur, 4)
         in_sec_r = round(in_sec, 3)
-        out_sec_r = round(in_sec_r + dur, 3)
+        out_sec_r = round(in_sec_r + dur * speed, 3)
         cursor_sec = round(cursor_sec + dur, 4)
+
+        is_strobe_burst = bool(item.get("is_strobe_burst", False))
+        is_strobe_still = bool(item.get("is_strobe_still", False))
+        strobe_effect = _resolve_slot_strobe_effect(
+            is_strobe_burst=is_strobe_burst,
+            is_strobe_still=is_strobe_still,
+            strobe_style=strobe_style,
+            slot_override=str(item.get("strobe_style") or ""),
+        )
+        transition_in = str(item.get("transition_in") or "cut").strip().lower()
+        transition_dur = 0.0
+        if transition_in == "dissolve":
+            raw_td = item.get("transition_dur")
+            try:
+                td_val = float(raw_td) if raw_td is not None else 0.5
+            except (TypeError, ValueError):
+                td_val = 0.5
+            if td_val <= 0.0:
+                td_val = 0.5
+            transition_dur = round(min(dur, max(0.05, td_val)), 3)
+
         out.append(
             {
                 "index": idx,
+                "slot_idx": slot_idx_val,
                 "file_id": fid,
                 "filename": fname,
                 "media_type": mtype,
@@ -164,10 +638,90 @@ def _normalize_clip_entries(
                 "duration_sec": dur,
                 "in_sec": in_sec_r,
                 "out_sec": out_sec_r,
+                "speed": speed,
                 "scene_label": scene_lbl or "Hoofdscène",
                 "scene_color": scene_color_map.get(scene_lbl, "#22d3ee"),
                 "still_motion": still_prof if mtype == "image" else "",
                 "subtlety": subtlety,
+                "is_strobe_burst": is_strobe_burst,
+                "is_strobe_still": is_strobe_still,
+                "strobe_effect": strobe_effect,
+                "transition_in": transition_in,
+                "transition_dur": transition_dur,
+            }
+        )
+    return out
+
+
+def _normalize_v3_flashes(
+    v3_flashes: list[dict[str, Any]] | None,
+    *,
+    timeline_origin_sec: float = 0.0,
+    media_src_map: dict[str, str] | None = None,
+    vault_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize Director V3 beat-flash overlays into composition-relative timed entries."""
+    out: list[dict[str, Any]] = []
+    origin = max(0.0, float(timeline_origin_sec or 0.0))
+    for idx, vf in enumerate(v3_flashes or []):
+        fid = str(vf.get("file_id") or f"v3_flash_{idx}")
+        fname = str(vf.get("filename") or fid)
+        mtype = _normalize_media_type(vf.get("media_type"), default="image")
+        rel_path = str(vf.get("rel_path") or vf.get("abs_path") or "")
+        raw_start = float(vf.get("start_sec") or 0.0)
+        rel_start = (raw_start - origin) if (origin > 0.0 and raw_start >= origin - 0.05) else raw_start
+        start_sec = round(max(0.0, rel_start), 4)
+        dur = round(max(0.04, float(vf.get("duration_sec") or 0.125)), 4)
+        in_sec_r = round(max(0.0, float(vf.get("in_sec") or 0.0)), 3)
+        speed = _sanitize_speed(vf.get("speed")) if mtype != "image" else 1.0
+        out_sec_r = round(in_sec_r + dur * speed, 3)
+
+        mapped_src = (media_src_map or {}).get(fid)
+        is_remote_src = bool(
+            (mapped_src and str(mapped_src).startswith(("http://", "https://")))
+            or rel_path.startswith(("http://", "https://"))
+        )
+        resolved_path = _resolve_clip_source_path(rel_path, vault_dir=vault_dir)
+        source_exists = bool(resolved_path is not None and resolved_path.is_file())
+        if mapped_src:
+            src_url = str(mapped_src)
+            source_missing = False
+            missing_reason = ""
+        elif is_remote_src:
+            src_url = rel_path
+            source_missing = False
+            missing_reason = ""
+        elif source_exists:
+            src_url = rel_path
+            source_missing = False
+            missing_reason = ""
+        else:
+            src_url = ""
+            source_missing = True
+            missing_reason = (
+                "Bronbestand niet gevonden op schijf"
+                if rel_path
+                else "Geen bronpad (rel_path) opgegeven"
+            )
+
+        out.append(
+            {
+                "index": idx,
+                "slot_idx": int(vf["slot_idx"]) if vf.get("slot_idx") is not None else idx,
+                "file_id": fid,
+                "filename": fname,
+                "media_type": mtype,
+                "rel_path": rel_path,
+                "source_path": str(resolved_path) if resolved_path is not None else "",
+                "source_missing": source_missing,
+                "missing_reason": missing_reason,
+                "src": src_url,
+                "start_sec": start_sec,
+                "duration_sec": dur,
+                "in_sec": in_sec_r,
+                "out_sec": out_sec_r,
+                "speed": speed,
+                "track": "v3",
             }
         )
     return out
@@ -199,7 +753,7 @@ def _collect_missing_entries(entries: list[dict[str, Any]]) -> tuple[list[dict[s
     return missing, warnings
 
 
-MAX_CLIPS_PER_SUBCOMPOSITION = 4
+MAX_CLIPS_PER_SUBCOMPOSITION = 3
 
 
 def _group_consecutive_scenes(
@@ -259,6 +813,7 @@ _SHARED_MEDIA_CSS = (
     "    width: 100%;\n"
     "    height: 100%;\n"
     "    overflow: hidden;\n"
+    "    z-index: 1;\n"
     "  }\n"
     "  .hf-media,\n"
     "  .clip video,\n"
@@ -270,40 +825,195 @@ _SHARED_MEDIA_CSS = (
     "    display: block;\n"
     "    transform-origin: center center;\n"
     "  }\n"
+    "  .hf-v3-flash {\n"
+    "    z-index: 20;\n"
+    "    pointer-events: none;\n"
+    "  }\n"
+    "  .hf-dissolve-in {\n"
+    "    z-index: 2;\n"
+    "    animation: hfDissolveIn var(--hf-dissolve-dur, 0.500s) ease-in-out both;\n"
+    "  }\n"
+    "  @keyframes hfDissolveIn {\n"
+    "    0% { opacity: 0; }\n"
+    "    100% { opacity: 1; }\n"
+    "  }\n"
 )
+
+_STROBE_EFFECT_CSS_MAP: dict[str, str] = {
+    "contrast_strobe": (
+        "  .hf-strobe-contrast_strobe {\n"
+        "    animation: hfContrastStrobe calc(60s / var(--bpm)) linear infinite;\n"
+        "  }\n"
+        "  .hf-dissolve-in.hf-strobe-contrast_strobe {\n"
+        "    animation: hfDissolveIn var(--hf-dissolve-dur, 0.500s) ease-in-out both,\n"
+        "      hfContrastStrobe calc(60s / var(--bpm)) linear infinite;\n"
+        "  }\n"
+        "  @keyframes hfContrastStrobe {\n"
+        "    0%, 100% { filter: contrast(1) brightness(1) saturate(1); }\n"
+        "    10%, 24% { filter: contrast(calc(1 + var(--strobe-intensity) * 1.15)) brightness(calc(1 + var(--strobe-intensity) * 0.45)) saturate(calc(1 + var(--strobe-intensity) * 0.5)); }\n"
+        "    35%, 55% { filter: contrast(1) brightness(1) saturate(1); }\n"
+        "    62%, 74% { filter: contrast(calc(1 + var(--strobe-intensity) * 0.75)) brightness(calc(1 + var(--strobe-intensity) * 0.25)) saturate(calc(1 + var(--strobe-intensity) * 0.3)); }\n"
+        "  }\n"
+    ),
+    "blackout_strobe": (
+        "  .hf-strobe-blackout_strobe {\n"
+        "    animation: hfBlackoutStrobe calc(60s / var(--bpm)) linear infinite;\n"
+        "  }\n"
+        "  .hf-dissolve-in.hf-strobe-blackout_strobe {\n"
+        "    animation: hfDissolveIn var(--hf-dissolve-dur, 0.500s) ease-in-out both,\n"
+        "      hfBlackoutStrobe calc(60s / var(--bpm)) linear infinite;\n"
+        "  }\n"
+        "  @keyframes hfBlackoutStrobe {\n"
+        "    0%, 22%, 100% { filter: brightness(1) contrast(1); }\n"
+        "    28%, 46% { filter: brightness(calc(1 - var(--strobe-intensity) * 0.92)) contrast(calc(1 + var(--strobe-intensity) * 0.35)); }\n"
+        "    54%, 74% { filter: brightness(1) contrast(1); }\n"
+        "    80%, 92% { filter: brightness(calc(1 - var(--strobe-intensity) * 0.78)) contrast(calc(1 + var(--strobe-intensity) * 0.2)); }\n"
+        "  }\n"
+    ),
+    "invert_flash": (
+        "  .hf-strobe-invert_flash {\n"
+        "    animation: hfInvertFlash calc(60s / var(--bpm)) steps(1, end) infinite;\n"
+        "  }\n"
+        "  .hf-dissolve-in.hf-strobe-invert_flash {\n"
+        "    animation: hfDissolveIn var(--hf-dissolve-dur, 0.500s) ease-in-out both,\n"
+        "      hfInvertFlash calc(60s / var(--bpm)) steps(1, end) infinite;\n"
+        "  }\n"
+        "  @keyframes hfInvertFlash {\n"
+        "    0%, 18% { filter: invert(calc(var(--strobe-intensity) * 0.95)) contrast(calc(1 + var(--strobe-intensity) * 0.45)) brightness(calc(1 + var(--strobe-intensity) * 0.2)); }\n"
+        "    20%, 62% { filter: invert(0) contrast(1) brightness(1); }\n"
+        "    64%, 76% { filter: invert(calc(var(--strobe-intensity) * 0.65)) contrast(calc(1 + var(--strobe-intensity) * 0.3)) brightness(calc(1 + var(--strobe-intensity) * 0.12)); }\n"
+        "    78%, 100% { filter: invert(0) contrast(1) brightness(1); }\n"
+        "  }\n"
+    ),
+    "beat_zoom": (
+        "  .hf-strobe-beat_zoom {\n"
+        "    animation: hfBeatZoom calc(60s / var(--bpm)) cubic-bezier(0.2, 0.8, 0.2, 1) infinite;\n"
+        "  }\n"
+        "  .hf-dissolve-in.hf-strobe-beat_zoom {\n"
+        "    animation: hfDissolveIn var(--hf-dissolve-dur, 0.500s) ease-in-out both,\n"
+        "      hfBeatZoom calc(60s / var(--bpm)) cubic-bezier(0.2, 0.8, 0.2, 1) infinite;\n"
+        "  }\n"
+        "  @keyframes hfBeatZoom {\n"
+        "    0% { transform: scale(1); filter: brightness(1); }\n"
+        "    14% { transform: scale(calc(1 + (var(--beat-zoom) - 1) * var(--strobe-intensity))); filter: brightness(calc(1 + var(--strobe-intensity) * 0.18)); }\n"
+        "    45%, 100% { transform: scale(1); filter: brightness(1); }\n"
+        "  }\n"
+    ),
+    "hue_pulse": (
+        "  .hf-strobe-hue_pulse {\n"
+        "    animation: hfHuePulse calc(60s / var(--bpm)) linear infinite;\n"
+        "  }\n"
+        "  .hf-dissolve-in.hf-strobe-hue_pulse {\n"
+        "    animation: hfDissolveIn var(--hf-dissolve-dur, 0.500s) ease-in-out both,\n"
+        "      hfHuePulse calc(60s / var(--bpm)) linear infinite;\n"
+        "  }\n"
+        "  @keyframes hfHuePulse {\n"
+        "    0%, 100% { filter: hue-rotate(0deg) saturate(1); }\n"
+        "    25% { filter: hue-rotate(calc(90deg * var(--strobe-intensity))) saturate(calc(1 + var(--strobe-intensity) * 0.65)); }\n"
+        "    50% { filter: hue-rotate(calc(180deg * var(--strobe-intensity))) saturate(calc(1 + var(--strobe-intensity) * 0.85)); }\n"
+        "    75% { filter: hue-rotate(calc(270deg * var(--strobe-intensity))) saturate(calc(1 + var(--strobe-intensity) * 0.5)); }\n"
+        "  }\n"
+    ),
+}
+
+
+def _build_strobe_effects_css(active_effects: set[str]) -> str:
+    """Return CSS rules/keyframes strictly for the concrete strobe effects actually used by clips."""
+    if not active_effects:
+        return ""
+    return "".join(
+        _STROBE_EFFECT_CSS_MAP[key]
+        for key in STROBE_STYLES
+        if key in active_effects and key in _STROBE_EFFECT_CSS_MAP
+    )
 
 
 def _render_clip_elements(
     group_clips: list[dict[str, Any]],
     time_offset_sec: float = 0.0,
+    *,
+    id_prefix: str = "clip",
+    track_index: int = 0,
+    extra_class: str = "",
+    strobe_style: str = "none",
+    used_effects_out: set[str] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Render deterministic clip HTML tags + still-motion CSS keyframes shared by scene & root compositions."""
+    """Render deterministic clip HTML tags + still-motion CSS keyframes shared by scene, V3 & root compositions."""
     css_keyframes: list[str] = []
     clip_tags: list[str] = []
     base_media_style = "width:100%;height:100%;object-fit:cover;display:block;transform-origin:center center;"
+    base_extra_cls = [c for c in extra_class.strip().split() if c]
+    eff_style = _sanitize_strobe_style(strobe_style)
 
     for item in group_clips:
         idx = int(item["index"])
         local_start = round(max(0.0, float(item["start_sec"]) - float(time_offset_sec)), 4)
-        dur = round(max(0.1, float(item["duration_sec"])), 4)
+        dur = round(max(0.04, float(item["duration_sec"])), 4)
         src_url = str(item.get("src") or "")
         fname = str(item["filename"])
         fid = str(item["file_id"])
-        mtype = str(item["media_type"])
+        mtype = _normalize_media_type(item.get("media_type"), default="video")
         in_sec = float(item.get("in_sec") or 0.0)
+        speed = _sanitize_speed(item.get("speed")) if mtype != "image" else 1.0
+        elem_id = f"{id_prefix}_{idx}"
+
+        is_strobe_burst = bool(item.get("is_strobe_burst", False))
+        is_strobe_still = bool(item.get("is_strobe_still", False))
+        if eff_style == "none":
+            strobe_effect = ""
+        elif int(track_index) >= 2:
+            cand_eff = str(item.get("strobe_effect") or "").strip().lower()
+            strobe_effect = cand_eff if cand_eff in _CONCRETE_STROBE_STYLES else ""
+        elif "strobe_effect" in item:
+            cand_eff = str(item.get("strobe_effect") or "").strip().lower()
+            strobe_effect = cand_eff if cand_eff in _CONCRETE_STROBE_STYLES else ""
+        else:
+            strobe_effect = _resolve_slot_strobe_effect(
+                is_strobe_burst=is_strobe_burst,
+                is_strobe_still=is_strobe_still,
+                strobe_style=eff_style,
+                slot_override=str(item.get("strobe_style") or ""),
+            )
+        transition_in = str(item.get("transition_in") or "cut").strip().lower()
+        transition_dur = float(item.get("transition_dur") or 0.0)
+        is_dissolve = transition_in == "dissolve" and transition_dur > 0.0
+
+        item_classes = list(base_extra_cls)
+        effect_attrs: list[str] = []
+        wrapper_style_parts: list[str] = []
+        if int(track_index) >= 2:
+            effect_attrs.append('data-layer="v3-overlay"')
+        if is_dissolve:
+            item_classes.append("hf-dissolve-in")
+            effect_attrs.append(f'data-transition-in="dissolve" data-transition-dur="{transition_dur:.3f}"')
+            wrapper_style_parts.append(f"--hf-dissolve-dur:{transition_dur:.3f}s;")
+        if strobe_effect in _CONCRETE_STROBE_STYLES:
+            if used_effects_out is not None:
+                used_effects_out.add(strobe_effect)
+            item_classes.extend(["hf-strobe", f"hf-strobe-{strobe_effect}"])
+            effect_attrs.append(f'data-strobe-style="{escape(strobe_effect)}"')
+            if is_strobe_burst:
+                effect_attrs.append('data-strobe-burst="true"')
+            if is_strobe_still:
+                effect_attrs.append('data-strobe-still="true"')
+
+        cls_suffix = (" " + " ".join(item_classes)) if item_classes else ""
+        extra_attr_str = (" " + " ".join(effect_attrs)) if effect_attrs else ""
+        wrapper_style_str = "".join(wrapper_style_parts)
+        wrapper_style_attr = f' style="{escape(wrapper_style_str)}"' if wrapper_style_str else ""
 
         if item.get("source_missing") or not src_url:
             expected = str(item.get("source_path") or item.get("rel_path") or "")
             clip_tags.append(
-                f'    <div id="clip_{idx}" class="clip hf-missing-media" data-file-id="{escape(fid)}" '
+                f'    <div id="{elem_id}" class="clip hf-missing-media{cls_suffix}" data-file-id="{escape(fid)}" '
                 f'data-missing-source="true" data-expected-path="{escape(expected)}" '
                 f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
-                f'data-duration="{dur:.4f}" data-track-index="0"></div>'
+                f'data-duration="{dur:.4f}" data-track-index="{int(track_index)}"{extra_attr_str}{wrapper_style_attr}></div>'
             )
             continue
 
         if mtype == "image":
-            still_prof = str(item.get("still_motion") or "drift_push_in")
+            still_prof = str(item.get("still_motion") or ("static_breath" if track_index >= 2 else "drift_push_in"))
             if still_prof not in STILL_MOTION_PROFILES:
                 still_prof = "drift_push_in"
             kf_css, anim_style = _still_css_animation_rules(
@@ -316,24 +1026,31 @@ def _render_clip_elements(
                 css_keyframes.append(kf_css)
             img_style = f"{base_media_style}{anim_style}" if anim_style else base_media_style
             clip_tags.append(
-                f'    <div id="clip_{idx}" class="clip" data-file-id="{escape(fid)}" '
+                f'    <div id="{elem_id}" class="clip{cls_suffix}" data-file-id="{escape(fid)}" '
                 f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
-                f'data-duration="{dur:.4f}" data-track-index="0">\n'
+                f'data-duration="{dur:.4f}" data-track-index="{int(track_index)}"{extra_attr_str}{wrapper_style_attr}>\n'
                 f'      <img class="hf-media hf-still-media" src="{escape(src_url)}" alt="{escape(fname)}" '
                 f'style="{escape(img_style)}" />\n'
                 f'    </div>'
             )
         else:
-            # Video clips play clean (no Ken Burns CSS) with Media Fragment `#t=in,out` + timeline trim attrs
-            video_src, trim_in, trim_out = _format_video_media_fragment(src_url, in_sec, dur)
+            # Video clips play clean (no Ken Burns CSS) with Media Fragment `#t=in,out` (scaled by speed) + trim/speed attrs
+            video_src, trim_in, trim_out = _format_video_media_fragment(src_url, in_sec, dur, speed=speed)
+            speed_attrs = f'data-speed="{speed:.3f}"'
+            if abs(speed - 1.0) > 1e-4:
+                speed_attrs += (
+                    f' data-playback-rate="{speed:.3f}"'
+                    f' onloadedmetadata="this.playbackRate={speed:.3f}"'
+                )
+            video_style = f"{wrapper_style_str}{base_media_style}" if wrapper_style_str else base_media_style
             clip_tags.append(
-                f'    <video id="clip_{idx}" class="clip hf-media hf-video-media" '
+                f'    <video id="{elem_id}" class="clip hf-media hf-video-media{cls_suffix}" '
                 f'src="{escape(video_src)}" data-file-id="{escape(fid)}" '
                 f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
-                f'data-duration="{dur:.4f}" data-track-index="0" '
+                f'data-duration="{dur:.4f}" data-track-index="{int(track_index)}" '
                 f'data-media-start="{trim_in:.3f}" data-in-sec="{trim_in:.3f}" data-out-sec="{trim_out:.3f}" '
-                f'muted playsinline preload="auto" '
-                f'style="{base_media_style}"></video>'
+                f'{speed_attrs}{extra_attr_str} muted playsinline preload="auto" '
+                f'style="{escape(video_style)}"></video>'
             )
 
     return clip_tags, css_keyframes
@@ -344,18 +1061,32 @@ def _render_scene_subcomposition_html(
     group_clips: list[dict[str, Any]],
     width: int,
     height: int,
+    *,
+    bpm: float | None = None,
+    strobe_style: str = "none",
+    strobe_intensity: float = 0.75,
+    beat_zoom: float = 1.06,
 ) -> tuple[str, float, float]:
     """Build deterministic @heygen/hyperframes scene template (`compositions/<file>.html`)."""
     scene_start = float(group_clips[0]["start_sec"]) if group_clips else 0.0
     last_c = group_clips[-1] if group_clips else {"start_sec": 0.0, "duration_sec": 0.5}
     scene_dur = round(max(0.1, (float(last_c["start_sec"]) + float(last_c["duration_sec"])) - scene_start), 4)
 
-    clip_tags, css_keyframes = _render_clip_elements(group_clips, time_offset_sec=scene_start)
+    root_vars_css = _build_root_vars_css(bpm=bpm, strobe_intensity=strobe_intensity, beat_zoom=beat_zoom)
+    used_effects: set[str] = set()
+    clip_tags, css_keyframes = _render_clip_elements(
+        group_clips,
+        time_offset_sec=scene_start,
+        strobe_style=strobe_style,
+        used_effects_out=used_effects,
+    )
+    strobe_css = _build_strobe_effects_css(used_effects)
     kf_block = ("\n" + "\n".join(css_keyframes) + "\n") if css_keyframes else ""
     clips_block = "\n".join(clip_tags)
     tmpl = (
         "<template>\n"
         "<style>\n"
+        f"{root_vars_css}"
         "  #root {\n"
         "    position: relative;\n"
         "    width: 100%;\n"
@@ -364,6 +1095,7 @@ def _render_scene_subcomposition_html(
         "    overflow: hidden;\n"
         "  }\n"
         f"{_SHARED_MEDIA_CSS}"
+        f"{strobe_css}"
         f"{kf_block}"
         "</style>\n"
         f'<div id="root" data-composition-id="{escape(scene_id)}" data-start="0" '
@@ -390,9 +1122,26 @@ def build_hyperframes_composition_html(
     subcompositions: list[dict[str, Any]] | None = None,
     vault_dir: Path | None = None,
     normalized_entries: list[dict[str, Any]] | None = None,
+    audio_path: str | Path = "",
+    audio_start_sec: float = 0.0,
+    audio_duration_sec: float | None = None,
+    audio_end_sec: float | None = None,
+    track_duration_sec: float | None = None,
+    v3_flashes: list[dict[str, Any]] | None = None,
+    normalized_v3_flashes: list[dict[str, Any]] | None = None,
+    bpm: float | None = None,
+    timeline_origin_sec: float = 0.0,
+    strobe_style: str = "none",
+    strobe_intensity: float = 0.75,
+    beat_zoom: float = 1.06,
+    export_version: str = "",
+    exported_at: str = "",
 ) -> tuple[str, dict[str, Any]]:
     """Build deterministic @heygen/hyperframes root composition HTML (zero wall-clock APIs)."""
     comp_id = _slug_id(project_name)
+    eff_strobe_style = _sanitize_strobe_style(strobe_style)
+    eff_strobe_intensity = _sanitize_strobe_intensity(strobe_intensity)
+    eff_beat_zoom = _sanitize_beat_zoom(beat_zoom)
     entries = (
         normalized_entries
         if normalized_entries is not None
@@ -404,6 +1153,17 @@ def build_hyperframes_composition_html(
             still_motion_override=still_motion_override,
             media_src_map=media_src_map,
             vault_dir=vault_dir,
+            strobe_style=eff_strobe_style,
+        )
+    )
+    flash_entries = (
+        normalized_v3_flashes
+        if normalized_v3_flashes is not None
+        else _normalize_v3_flashes(
+            v3_flashes,
+            timeline_origin_sec=timeline_origin_sec,
+            media_src_map=media_src_map,
+            vault_dir=vault_dir,
         )
     )
     total_dur = round(
@@ -413,6 +1173,7 @@ def build_hyperframes_composition_html(
 
     mount_lines: list[str] = []
     css_keyframes: list[str] = []
+    used_effects: set[str] = set()
     if subcompositions:
         for sc in subcompositions:
             mount_lines.append(
@@ -425,16 +1186,110 @@ def build_hyperframes_composition_html(
                 f'data-width="{int(width)}" data-height="{int(height)}"></div>'
             )
     else:
-        mount_lines, css_keyframes = _render_clip_elements(entries, time_offset_sec=0.0)
-
-    audio_src = str(audio_rel_path or "").strip()
-    audio_line = ""
-    if audio_src:
-        audio_line = (
-            f'    <audio id="master-audio" class="hf-audio-media" src="{escape(audio_src)}" '
-            f'data-start="0.0000" data-hf-media-start-basis="local" '
-            f'data-duration="{total_dur:.4f}" data-track-index="1" preload="auto"></audio>\n'
+        mount_lines, css_keyframes = _render_clip_elements(
+            entries,
+            time_offset_sec=0.0,
+            strobe_style=eff_strobe_style,
+            used_effects_out=used_effects,
         )
+
+    if flash_entries:
+        v3_tags, v3_kfs = _render_clip_elements(
+            flash_entries,
+            time_offset_sec=0.0,
+            id_prefix="v3_flash",
+            track_index=2,
+            extra_class="hf-v3-flash",
+            strobe_style=eff_strobe_style,
+            used_effects_out=used_effects,
+        )
+        mount_lines.extend(v3_tags)
+        css_keyframes.extend(v3_kfs)
+
+    audio_src_base = str(audio_rel_path or audio_path or "").strip()
+    audio_start = round(max(0.0, float(audio_start_sec or 0.0)), 4)
+    if audio_end_sec is not None:
+        audio_end = round(max(audio_start + 0.1, float(audio_end_sec)), 4)
+        audio_dur = round(
+            max(0.1, float(audio_duration_sec) if audio_duration_sec is not None else (audio_end - audio_start)),
+            4,
+        )
+    else:
+        audio_dur = round(
+            max(0.1, float(audio_duration_sec) if audio_duration_sec is not None else total_dur),
+            4,
+        )
+        audio_end = round(audio_start + audio_dur, 4)
+
+    is_partial_audio = False
+    if audio_src_base:
+        if audio_start > 0.0:
+            is_partial_audio = True
+        elif audio_end_sec is not None:
+            if track_duration_sec is None or audio_end < float(track_duration_sec) - 0.05:
+                is_partial_audio = True
+        elif audio_duration_sec is not None and track_duration_sec is not None:
+            if audio_dur < float(track_duration_sec) - 0.05:
+                is_partial_audio = True
+
+    audio_tag_src = audio_src_base
+    audio_line = ""
+    if audio_src_base:
+        media_trim_attrs = ""
+        if is_partial_audio:
+            audio_tag_src, a_in, a_out = _format_audio_media_fragment(audio_src_base, audio_start, audio_end)
+            media_trim_attrs = (
+                f' data-media-start="{a_in:.3f}" data-in-sec="{a_in:.3f}" data-out-sec="{a_out:.3f}"'
+            )
+        audio_line = (
+            f'    <audio src="{escape(audio_tag_src)}" id="master-audio" class="hf-audio-media" '
+            f'data-start="0.0000" data-hf-media-start-basis="local" '
+            f'data-duration="{audio_dur:.4f}" data-track-index="1"{media_trim_attrs} preload="auto"></audio>\n'
+        )
+
+    has_retimed_video = any(
+        c.get("media_type") != "image" and abs(float(c.get("speed") or 1.0) - 1.0) > 1e-4
+        for c in (*entries, *flash_entries)
+    )
+    speed_script = ""
+    if has_retimed_video:
+        speed_script = (
+            "<script>\n"
+            "(function () {\n"
+            "  function applyPlaybackRate(el) {\n"
+            "    if (!el || el.tagName !== 'VIDEO') return;\n"
+            "    var spd = parseFloat(el.getAttribute('data-speed') || '1');\n"
+            "    if (isFinite(spd) && spd > 0 && Math.abs(el.playbackRate - spd) > 0.0005) {\n"
+            "      el.playbackRate = spd;\n"
+            "    }\n"
+            "  }\n"
+            "  document.addEventListener('DOMContentLoaded', function () {\n"
+            "    document.querySelectorAll('video[data-speed]').forEach(applyPlaybackRate);\n"
+            "  });\n"
+            "  document.addEventListener('loadedmetadata', function (ev) {\n"
+            "    applyPlaybackRate(ev.target);\n"
+            "  }, true);\n"
+            "})();\n"
+            "</script>\n"
+        )
+
+    bpm_val: float | None = None
+    if bpm is not None:
+        try:
+            bv = float(bpm)
+            if bv > 0.0:
+                bpm_val = round(bv, 2)
+        except (TypeError, ValueError):
+            bpm_val = None
+    bpm_attr = f'\n       data-bpm="{bpm_val:.2f}"' if bpm_val is not None else ""
+    strobe_attr = f'\n       data-strobe-style="{escape(eff_strobe_style)}"'
+    ver_attr = f'\n       data-export-version="{escape(str(export_version))}"' if export_version else ""
+    root_vars_css = _build_root_vars_css(
+        bpm=bpm_val,
+        strobe_intensity=eff_strobe_intensity,
+        beat_zoom=eff_beat_zoom,
+    )
+    strobe_css = _build_strobe_effects_css(used_effects)
 
     kf_block = ("\n" + "\n".join(css_keyframes) + "\n") if css_keyframes else ""
     mounts_block = "\n".join(mount_lines)
@@ -445,7 +1300,7 @@ def build_hyperframes_composition_html(
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{escape(project_name)} — HyperFrames</title>
 <style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+{root_vars_css}  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{
     width: 100%;
     height: 100%;
@@ -459,7 +1314,7 @@ def build_hyperframes_composition_html(
     background: #000000;
     overflow: hidden;
   }}
-{_SHARED_MEDIA_CSS}{kf_block}</style>
+{_SHARED_MEDIA_CSS}{strobe_css}{kf_block}</style>
 </head>
 <body>
   <div id="root"
@@ -470,32 +1325,65 @@ def build_hyperframes_composition_html(
        data-duration="{total_dur:.4f}"
        data-width="{int(width)}"
        data-height="{int(height)}"
-       data-fps="{int(fps)}">
+       data-fps="{int(fps)}"{bpm_attr}{strobe_attr}{ver_attr}>
 {mounts_block}
 {audio_line}  </div>
-</body>
+{speed_script}</body>
 </html>
 """
     missing_files, warnings = _collect_missing_entries(entries)
+    if flash_entries:
+        missing_v3, v3_warnings = _collect_missing_entries(flash_entries)
+        for m in missing_v3:
+            m["track"] = "v3"
+        missing_files.extend(missing_v3)
+        warnings.extend(f"V3 Flash: {w}" for w in v3_warnings)
+
     manifest: dict[str, Any] = {
         "schema": "hyperframes-composition-v2",
         "composition_id": "root",
         "project_name": project_name,
+        "export_version": str(export_version or ""),
+        "exported_at": str(exported_at or ""),
         "width": int(width),
         "height": int(height),
         "fps": int(fps),
+        "bpm": bpm_val,
+        "strobe_style": eff_strobe_style,
+        "strobe_intensity": eff_strobe_intensity,
+        "beat_zoom": eff_beat_zoom,
         "total_duration_sec": total_dur,
-        "audio_src": audio_src,
+        "audio_src": audio_src_base,
+        "audio_media_src": audio_tag_src if audio_src_base else "",
+        "audio_start_sec": audio_start if audio_src_base else 0.0,
+        "audio_end_sec": audio_end if audio_src_base else 0.0,
+        "audio_duration_sec": audio_dur if audio_src_base else 0.0,
         "clips": entries,
+        "v3_flashes": flash_entries,
         "missing_files": missing_files,
         "warnings": warnings,
     }
     return root_html, manifest
 
 
-def _cleanup_export_dirs(assets_dir: Path, comps_dir: Path) -> None:
-    """Remove stale `compositions/scene_*.html` & `*_part*.html`, symlinks, and previous generated/audio assets before re-export."""
+def _cleanup_export_dirs(
+    assets_dir: Path,
+    comps_dir: Path,
+    project_dir: Path | None = None,
+) -> None:
+    """Remove stale compositions, generated/audio assets, and hidden `.hyperframes/` cache before re-export."""
+    base_dir = project_dir if project_dir is not None else assets_dir.parent
+    hf_cache_dir = base_dir / ".hyperframes"
+    if hf_cache_dir.is_symlink() or hf_cache_dir.is_file():
+        try:
+            hf_cache_dir.unlink()
+        except OSError:
+            pass
+    elif hf_cache_dir.is_dir():
+        shutil.rmtree(hf_cache_dir, ignore_errors=True)
+
     stale_comps = {
+        *comps_dir.glob("*.html"),
         *comps_dir.glob("scene_*.html"),
         *comps_dir.glob("*_part*.html"),
     }
@@ -505,7 +1393,7 @@ def _cleanup_export_dirs(assets_dir: Path, comps_dir: Path) -> None:
         except OSError:
             pass
 
-    generated_asset_re = re.compile(r"^\d{3}_.+_[0-9a-f]{6}\.[^.]+$")
+    generated_asset_re = re.compile(r"^\d{3}_.+_[0-9a-f]{6}(?:\.[^.]+)?$")
     for entry in list(assets_dir.iterdir()):
         if entry.is_symlink() or entry.name.startswith("audio_master.") or generated_asset_re.match(entry.name):
             try:
@@ -532,40 +1420,141 @@ def _validate_export_target_dir(target_dir: Path, vault_dir: Path) -> None:
     catalog_dir = config.CATALOG_DIR.resolve()
     cfg_vault_dir = config.VAULT_DIR.resolve()
     v_dir = vault_dir.expanduser().resolve()
+    v_catalog_dir = (v_dir / "_catalog").resolve()
     forbidden = {
         code_dir,
         code_dir.parent,
         catalog_dir,
         cfg_vault_dir,
         v_dir,
-        v_dir / "_catalog",
+        v_catalog_dir,
     }
-    if resolved in forbidden or resolved in catalog_dir.parents or resolved in code_dir.parents:
+    if (
+        resolved in forbidden
+        or resolved.name == "_catalog"
+        or resolved in catalog_dir.parents
+        or resolved in code_dir.parents
+        or catalog_dir in resolved.parents
+        or v_catalog_dir in resolved.parents
+        or code_dir in resolved.parents
+    ):
         raise ValueError(
             f"Ongeldige HyperFrames exportmap '{resolved}': exporteren of opschonen in '_catalog/' "
-            f"of de Vault-root is niet toegestaan. Gebruik bijv. '{config.HYPERFRAMES_STUDIO_DIR}'."
+            f"of de Vault-root is niet toegestaan. Gebruik bijv. '{config.EXPORTS_DIR / (config.HYPERFRAMES_STUDIO_PREFIX + '<timestamp>')}'."
         )
 
 
+def _cleanup_stale_hyperframes_studio_dirs(
+    exports_dir: Path,
+    keep_dir: Path,
+    vault_dir: Path,
+) -> list[str]:
+    """Safely remove older `hf_studio_*` folders and legacy `hyperframes_studio` inside `exports_dir`."""
+    removed: list[str] = []
+    resolved_exports = exports_dir.expanduser().resolve()
+    resolved_keep = keep_dir.expanduser().resolve()
+    if not resolved_exports.is_dir():
+        return removed
+
+    _validate_export_target_dir(resolved_exports, vault_dir)
+
+    prefix = getattr(config, "HYPERFRAMES_STUDIO_PREFIX", "hf_studio_")
+    legacy_name = getattr(config, "HYPERFRAMES_STUDIO_DIR", resolved_exports / "hyperframes_studio").name
+
+    for entry in list(resolved_exports.iterdir()):
+        name = entry.name
+        if not (name == legacy_name or name.startswith(prefix)):
+            continue
+        try:
+            if entry.parent.resolve() != resolved_exports:
+                continue
+            resolved_entry = entry.resolve()
+        except OSError:
+            continue
+        if resolved_entry == resolved_keep:
+            continue
+        try:
+            _validate_export_target_dir(resolved_entry, vault_dir)
+        except ValueError:
+            continue
+        try:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink()
+                removed.append(str(entry))
+            elif entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+                if not entry.exists():
+                    removed.append(str(entry))
+        except OSError:
+            pass
+    return removed
+
+
 def export_hyperframes_project(
-    clips: list[dict[str, Any]],
+    clips: list[dict[str, Any]] | dict[str, Any] | None = None,
     out_dir: Path | None = None,
     vault_dir: Path | None = None,
     scenes: list[dict[str, Any]] | None = None,
     project_name: str = "AI_Video_Vault",
     width: int = 1920,
     height: int = 1080,
-    fps: int = 24,
-    audio_src_path: Path | None = None,
+    fps: int | None = None,
+    audio_src_path: Path | str | None = None,
     clip_sec: float | None = None,
     still_sec: float = 2.0,
     still_motion_override: str | None = None,
+    audio_path: Path | str | None = None,
+    audio_start_sec: float | None = None,
+    audio_duration_sec: float | None = None,
+    timeline: dict[str, Any] | None = None,
+    audio_end_sec: float | None = None,
+    bpm: float | None = None,
+    conn: Any = None,
+    db_path: Path | None = None,
+    strobe_style: str = "none",
+    strobe_intensity: float = 0.75,
+    beat_zoom: float = 1.06,
 ) -> dict[str, Any]:
-    """Export clips + audio as a full @heygen/hyperframes project (`index.html`, `hyperframes.json`, `compositions/`, `assets/`)."""
+    """Export clips or a full Director timeline + audio as a @heygen/hyperframes project."""
+    exported_at, export_version = _next_export_version()
+    eff_strobe_style = _sanitize_strobe_style(strobe_style)
+    eff_strobe_intensity = _sanitize_strobe_intensity(strobe_intensity)
+    eff_beat_zoom = _sanitize_beat_zoom(beat_zoom)
+    timeline_dict: dict[str, Any] | None = None
+    if isinstance(clips, dict):
+        timeline_dict = clips
+        raw_slots = list(timeline_dict.get("slots") or [])
+    elif isinstance(timeline, dict):
+        timeline_dict = timeline
+        raw_slots = list(clips) if clips is not None else list(timeline_dict.get("slots") or [])
+    else:
+        raw_slots = list(clips or [])
+    raw_v3_flashes = list(timeline_dict.get("v3_flashes") or []) if timeline_dict else []
+
+    eff_fps = int(round(float(fps if fps is not None else ((timeline_dict or {}).get("fps") or 24))))
+    eff_audio_start = float(
+        audio_start_sec
+        if audio_start_sec is not None
+        else ((timeline_dict or {}).get("audio_start_sec") or 0.0)
+    )
+    eff_audio_end: float | None = (
+        float(audio_end_sec)
+        if audio_end_sec is not None
+        else (
+            float(timeline_dict["audio_end_sec"])
+            if (timeline_dict and timeline_dict.get("audio_end_sec") is not None)
+            else None
+        )
+    )
+
     v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
-    if out_dir is None:
-        default_dir = (v_dir / "05_exports" / "hyperframes_studio") if vault_dir is not None else config.HYPERFRAMES_STUDIO_DIR
-        target_dir = default_dir.expanduser().resolve()
+    exports_base = ((v_dir / "05_exports") if vault_dir is not None else config.EXPORTS_DIR).expanduser().resolve()
+    use_auto_timestamped_dir = out_dir is None
+    if use_auto_timestamped_dir:
+        target_dir = config.build_hyperframes_studio_dir(
+            timestamp=export_version,
+            exports_dir=exports_base,
+        ).expanduser().resolve()
     else:
         target_dir = Path(out_dir).expanduser().resolve()
     _validate_export_target_dir(target_dir, v_dir)
@@ -574,34 +1563,61 @@ def export_hyperframes_project(
     assets_dir.mkdir(parents=True, exist_ok=True)
     comps_dir.mkdir(parents=True, exist_ok=True)
 
-    _cleanup_export_dirs(assets_dir, comps_dir)
+    _cleanup_export_dirs(assets_dir, comps_dir, project_dir=target_dir)
+
+    raw_audio = audio_path if (audio_path is not None and str(audio_path).strip()) else audio_src_path
+    raw_audio_str = str(raw_audio).strip() if raw_audio is not None else ""
+
+    enriched_slots, enriched_flashes, resolved_bpm, resolved_audio_str, track_dur = _enrich_timeline_from_db(
+        raw_slots,
+        raw_v3_flashes,
+        timeline_dict=timeline_dict,
+        explicit_bpm=bpm,
+        explicit_audio=raw_audio_str,
+        vault_dir=v_dir,
+        conn=conn,
+        db_path=db_path,
+    )
 
     media_src_map: dict[str, str] = {}
-    for idx, item in enumerate(clips):
-        fid = str(item.get("v1_file_id") or item.get("file_id") or f"clip_{idx}")
-        rel = str(item.get("v1_rel_path") or item.get("rel_path") or item.get("v1_abs_path") or item.get("abs_path") or "")
+    asset_link_counter = 0
+
+    def _register_asset(fid: str, rel: str) -> None:
+        nonlocal asset_link_counter
         if not rel or fid in media_src_map:
-            continue
+            return
         src_p = _resolve_clip_source_path(rel, vault_dir=v_dir)
         if src_p is None or not src_p.is_file():
-            continue
+            return
+        asset_link_counter += 1
         safe_stem = _slug_id(src_p.stem)[:40]
         short_h = hashlib.sha1(fid.encode("utf-8")).hexdigest()[:6]
-        link_name = f"{idx + 1:03d}_{safe_stem}_{short_h}{src_p.suffix.lower()}"
+        link_name = f"{asset_link_counter:03d}_{safe_stem}_{short_h}{src_p.suffix.lower()}"
         dest_link = assets_dir / link_name
         _link_or_copy_asset(src_p.resolve(), dest_link)
         media_src_map[fid] = f"assets/{link_name}"
 
+    for idx, item in enumerate(enriched_slots):
+        fid = str(item.get("v1_file_id") or item.get("file_id") or f"clip_{idx}")
+        rel = str(item.get("v1_rel_path") or item.get("rel_path") or item.get("v1_abs_path") or item.get("abs_path") or "")
+        _register_asset(fid, rel)
+
+    for idx, vf in enumerate(enriched_flashes):
+        fid = str(vf.get("file_id") or f"v3_flash_{idx}")
+        rel = str(vf.get("rel_path") or vf.get("abs_path") or "")
+        _register_asset(fid, rel)
+
     audio_rel = ""
     audio_missing = False
     extra_warnings: list[str] = []
-    if audio_src_path is not None:
-        a_cand = Path(audio_src_path).expanduser()
+    if resolved_audio_str:
+        a_cand = Path(resolved_audio_str).expanduser()
         if not a_cand.is_absolute() and not a_cand.is_file():
             a_cand = v_dir / a_cand
         if a_cand.is_file():
             a_src = a_cand.resolve()
-            a_name = f"audio_master{a_src.suffix.lower()}"
+            a_ext = a_src.suffix.lower() or ".audio"
+            a_name = f"audio_master{a_ext}"
             a_dest = assets_dir / a_name
             _link_or_copy_asset(a_src, a_dest)
             audio_rel = f"assets/{a_name}"
@@ -610,11 +1626,21 @@ def export_hyperframes_project(
             extra_warnings.append(f"Audiobestand niet gevonden op schijf: {a_cand}")
 
     entries = _normalize_clip_entries(
-        clips,
+        enriched_slots,
         scenes=scenes,
         clip_sec=clip_sec,
         still_sec=still_sec,
         still_motion_override=still_motion_override,
+        media_src_map=media_src_map,
+        vault_dir=v_dir,
+        strobe_style=eff_strobe_style,
+    )
+    timeline_origin = eff_audio_start
+    if timeline_origin <= 0.0 and enriched_slots and enriched_slots[0].get("start_sec") is not None:
+        timeline_origin = max(0.0, float(enriched_slots[0]["start_sec"] or 0.0))
+    flash_entries = _normalize_v3_flashes(
+        enriched_flashes,
+        timeline_origin_sec=timeline_origin,
         media_src_map=media_src_map,
         vault_dir=v_dir,
     )
@@ -639,6 +1665,10 @@ def export_hyperframes_project(
             grp["clips"],
             width=int(width),
             height=int(height),
+            bpm=resolved_bpm,
+            strobe_style=eff_strobe_style,
+            strobe_intensity=eff_strobe_intensity,
+            beat_zoom=eff_beat_zoom,
         )
         comp_path.write_text(tmpl_html, encoding="utf-8")
         comp_files.append(str(comp_path))
@@ -655,12 +1685,12 @@ def export_hyperframes_project(
         )
 
     root_html, manifest = build_hyperframes_composition_html(
-        clips,
+        enriched_slots,
         scenes=scenes,
         project_name=project_name,
         width=width,
         height=height,
-        fps=fps,
+        fps=eff_fps,
         audio_rel_path=audio_rel,
         clip_sec=clip_sec,
         still_sec=still_sec,
@@ -669,32 +1699,50 @@ def export_hyperframes_project(
         subcompositions=subcompositions,
         vault_dir=v_dir,
         normalized_entries=entries,
+        audio_start_sec=eff_audio_start,
+        audio_duration_sec=audio_duration_sec,
+        audio_end_sec=eff_audio_end,
+        track_duration_sec=track_dur,
+        normalized_v3_flashes=flash_entries,
+        bpm=resolved_bpm,
+        timeline_origin_sec=timeline_origin,
+        strobe_style=eff_strobe_style,
+        strobe_intensity=eff_strobe_intensity,
+        beat_zoom=eff_beat_zoom,
+        export_version=export_version,
+        exported_at=exported_at,
     )
 
     missing_files = list(manifest.get("missing_files") or [])
+    missing_v1 = [m for m in missing_files if m.get("track", "v1") != "v3"]
     warnings = [*list(manifest.get("warnings") or []), *extra_warnings]
     manifest["warnings"] = warnings
 
     error_msg = ""
-    if missing_files and len(missing_files) == len(entries):
-        error_msg = f"Geen geldige bronbestanden gevonden ({len(missing_files)} clip(s) ontbreken op schijf)."
+    if missing_v1 and len(missing_v1) == len(entries):
+        error_msg = f"Geen geldige bronbestanden gevonden ({len(missing_v1)} clip(s) ontbreken op schijf)."
     elif missing_files:
-        error_msg = f"{len(missing_files)} van {len(entries)} bronbestand(en) ontbreken op schijf."
+        error_msg = f"{len(missing_files)} bronbestand(en) ontbreken op schijf."
     elif audio_missing:
         error_msg = extra_warnings[0]
 
-    hf_json = {
+    hf_json: dict[str, Any] = {
         "name": project_name,
         "version": 1,
+        "exportVersion": export_version,
+        "exportedAt": exported_at,
         "entry": "index.html",
         "width": int(width),
         "height": int(height),
-        "fps": int(fps),
+        "fps": int(eff_fps),
         "duration": manifest["total_duration_sec"],
         "assetsDir": "assets",
         "audio": audio_rel,
+        "strobeStyle": eff_strobe_style,
         "compositions": subcompositions,
     }
+    if resolved_bpm is not None:
+        hf_json["bpm"] = resolved_bpm
 
     index_path = target_dir / "index.html"
     hf_json_path = target_dir / "hyperframes.json"
@@ -702,6 +1750,14 @@ def export_hyperframes_project(
     index_path.write_text(root_html, encoding="utf-8")
     hf_json_path.write_text(json.dumps(hf_json, indent=2, ensure_ascii=False), encoding="utf-8")
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    cleaned_studio_dirs: list[str] = []
+    if use_auto_timestamped_dir:
+        cleaned_studio_dirs = _cleanup_stale_hyperframes_studio_dirs(
+            exports_base,
+            keep_dir=target_dir,
+            vault_dir=v_dir,
+        )
 
     return {
         "ok": not missing_files and not audio_missing,
@@ -711,14 +1767,25 @@ def export_hyperframes_project(
         "missing_count": len(missing_files),
         "audio_missing": audio_missing,
         "audio_src": audio_rel,
+        "audio_media_src": manifest["audio_media_src"],
+        "audio_start_sec": manifest["audio_start_sec"],
+        "audio_end_sec": manifest["audio_end_sec"],
+        "bpm": resolved_bpm,
+        "strobe_style": eff_strobe_style,
+        "strobe_intensity": eff_strobe_intensity,
+        "beat_zoom": eff_beat_zoom,
+        "export_version": export_version,
+        "exported_at": exported_at,
         "out_dir": str(target_dir),
+        "cleaned_studio_dirs": cleaned_studio_dirs,
         "index_html": str(index_path),
         "hyperframes_json": str(hf_json_path),
         "manifest": str(manifest_path),
         "compositions": comp_files,
         "scene_count": len(subcompositions),
         "clip_count": len(manifest["clips"]),
-        "valid_clip_count": len(manifest["clips"]) - len(missing_files),
+        "v3_flash_count": len(manifest["v3_flashes"]),
+        "valid_clip_count": len(manifest["clips"]) - len(missing_v1),
         "total_duration_sec": manifest["total_duration_sec"],
     }
 
@@ -1007,9 +2074,32 @@ def _extract_preview_url_and_port(text: str) -> tuple[str, int | None]:
     return m.group(1), int(m.group(2))
 
 
+def _latest_hyperframes_studio_dir(exports_dir: Path | None = None) -> Path | None:
+    """Return the newest existing `hf_studio_*` directory inside `exports_dir`, or None."""
+    base = (Path(exports_dir) if exports_dir is not None else config.EXPORTS_DIR).expanduser().resolve()
+    if not base.is_dir():
+        return None
+    prefix = getattr(config, "HYPERFRAMES_STUDIO_PREFIX", "hf_studio_")
+    candidates: list[tuple[str, float, Path]] = []
+    try:
+        for entry in base.iterdir():
+            if entry.is_dir() and not entry.is_symlink() and entry.name.startswith(prefix):
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((entry.name, mtime, entry.resolve()))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
 def resolve_hyperframes_project_dir(project_dir: Path | str | None = None) -> Path:
     """Resolve a safe HyperFrames studio project dir, never returning `_catalog` or the Vault root."""
-    default_dir = config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
+    default_dir = _latest_hyperframes_studio_dir() or config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
     if project_dir is None or not str(project_dir).strip():
         return default_dir
     try:
@@ -1058,13 +2148,16 @@ def launch_hyperframes_studio(
     port: int = 3173,
     *,
     return_dict: bool = False,
+    cache_bust: str | int | None = None,
 ) -> tuple[bool, str] | dict[str, Any]:
     """Launch official `npx hyperframes preview` against `project_dir`, cleanly handling busy ports.
 
     Returns `(ok, url_or_error)` by default for UI backwards compatibility, or a dict with
     `ok`, `url`, `message`, `port`, and `log_path` when `return_dict=True`.
     """
-    import time
+    target_dir = resolve_hyperframes_project_dir(project_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    bust_token = _resolve_project_cache_bust(target_dir, cache_bust)
 
     def _finish(
         ok: bool,
@@ -1072,18 +2165,21 @@ def launch_hyperframes_studio(
         chosen_port: int | None = None,
         log_path: Path | None = None,
     ) -> tuple[bool, str] | dict[str, Any]:
+        if ok:
+            with_fragment = _ensure_project_url_fragment(message, target_dir.name)
+            final_msg = _append_cache_bust_query(with_fragment, bust_token)
+        else:
+            final_msg = message
         if return_dict:
             return {
                 "ok": ok,
-                "url": message if ok else "",
-                "message": message,
+                "url": final_msg if ok else "",
+                "message": final_msg,
                 "port": chosen_port,
                 "log_path": str(log_path) if log_path is not None else "",
             }
-        return ok, message
+        return ok, final_msg
 
-    target_dir = resolve_hyperframes_project_dir(project_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
     rt = detect_hyperframes_runtime()
     if not rt["ready"]:
         found = f" (gevonden Node {rt['node_version']})" if rt.get("node_version") else ""

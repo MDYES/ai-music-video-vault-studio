@@ -8,6 +8,7 @@ from typing import Any
 import streamlit as st
 
 import config
+import db
 from exporters import (
     EXPORT_FORMATS,
     export_fcpxml,
@@ -15,6 +16,7 @@ from exporters import (
     push_to_resolve,
 )
 from hyperframes_bridge import (
+    STROBE_STYLES,
     detect_hyperframes_runtime,
     export_hyperframes_project,
     launch_hyperframes_studio,
@@ -29,36 +31,220 @@ def _safe_slug(name: str) -> str:
     return cleaned.strip("_") or "montage"
 
 
+def _resolve_active_audio_path(track: dict[str, Any] | None = None) -> Path | None:
+    """Resolve active master audio file from Streamlit session_state / track, falling back to the project's music_track in db."""
+    for key in ("active_audio_path", "audio_path"):
+        val = st.session_state.get(key)
+        if val and str(val).strip():
+            return Path(str(val).strip())
+
+    for key in ("active_track", "music_track"):
+        tr_obj = st.session_state.get(key)
+        if isinstance(tr_obj, dict):
+            raw_p = str(tr_obj.get("abs_path") or tr_obj.get("path") or tr_obj.get("rel_path") or "").strip()
+            if raw_p:
+                return Path(raw_p)
+
+    if isinstance(track, dict):
+        raw_p = str(track.get("abs_path") or track.get("path") or track.get("rel_path") or "").strip()
+        if raw_p:
+            return Path(raw_p)
+
+    conn = db.get_conn()
+    try:
+        for tid_key in ("active_track_id", "dir_audio_track_id"):
+            tid = str(st.session_state.get(tid_key) or "").strip()
+            if tid:
+                tr = db.get_music_track(conn, tid)
+                if tr and str(tr.get("abs_path") or "").strip():
+                    return Path(str(tr["abs_path"]).strip())
+
+        cur_proj_name = str(st.session_state.get("project_name") or "").strip()
+        projects = db.list_edit_projects(conn)
+        matched_proj = next(
+            (
+                p
+                for p in projects
+                if cur_proj_name
+                and str(p.get("name") or "").strip() == cur_proj_name
+                and str(p.get("track_id") or "").strip()
+            ),
+            None,
+        ) or next(
+            (p for p in projects if str(p.get("track_id") or "").strip()),
+            None,
+        )
+        if matched_proj:
+            tr = db.get_music_track(conn, str(matched_proj["track_id"]).strip())
+            if tr and str(tr.get("abs_path") or "").strip():
+                return Path(str(tr["abs_path"]).strip())
+
+        for tr in db.list_music_tracks(conn):
+            raw_p = str(tr.get("abs_path") or "").strip()
+            if raw_p:
+                return Path(raw_p)
+    finally:
+        conn.close()
+    return None
+
+
 def _render_hyperframes_export_warnings(res_hf: dict[str, Any]) -> None:
-    """Display source-validation warnings/missing files returned by `export_hyperframes_project()`."""
+    """Display source-validation and audio_missing warnings returned by `export_hyperframes_project()`."""
     warnings = list(res_hf.get("warnings") or [])
     missing_files = list(res_hf.get("missing_files") or [])
+    audio_missing = bool(res_hf.get("audio_missing"))
     err_msg = str(res_hf.get("error") or "").strip()
-    if not warnings and not missing_files and not err_msg:
+    if not warnings and not missing_files and not audio_missing and not err_msg:
+        return
+    audio_warnings = [w for w in warnings if "audio" in w.lower()]
+    other_warnings = [w for w in warnings if "audio" not in w.lower()]
+    if audio_missing and not audio_warnings:
+        audio_warnings.append("Master-audiobestand niet gevonden op schijf; geëxporteerd zonder audiotrack.")
+    if audio_missing:
+        st.warning("🔇 " + "\n".join(audio_warnings))
+    if not other_warnings and not missing_files and (not err_msg or (audio_missing and err_msg in audio_warnings)):
         return
     header = err_msg or f"{len(missing_files)} ontbrekend(e) bronbestand(en) bij HyperFrames-export."
-    detail_lines = warnings[:5] or [
+    detail_lines = other_warnings[:5] or [
         f"Clip #{int(m.get('index', 0)) + 1} ({m.get('filename') or m.get('file_id')}): "
         f"{m.get('expected_path') or m.get('rel_path') or ''}"
         for m in missing_files[:5]
     ]
-    extra = max(len(warnings), len(missing_files)) - len(detail_lines)
-    body = "\n".join(f"- {line}" for line in detail_lines)
+    extra = max(len(other_warnings), len(missing_files)) - len(detail_lines)
+    body = "\n".join(f"- {line}" for line in detail_lines if line != header)
     if extra > 0:
-        body += f"\n- … en nog {extra} extra waarschuwing(en)"
+        body += (("\n" if body else "") + f"- … en nog {extra} extra waarschuwing(en)")
     st.warning(f"⚠️ {header}\n{body}" if body else f"⚠️ {header}")
+
+
+def _resolve_active_director_take(
+    track: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None, str, str]:
+    """Resolve the active Director Take timeline from `st.session_state`, falling back to SQLite `edit_projects`."""
+    takes = st.session_state.get("takes") or {}
+    cur_proj_name = str(st.session_state.get("project_name") or "").strip()
+    if isinstance(takes, dict) and takes:
+        active_key = str(st.session_state.get("active_take_key") or "A")
+        if active_key not in takes:
+            active_key = next(iter(takes.keys()))
+        tl = takes.get(active_key)
+        if isinstance(tl, dict) and tl.get("slots") is not None:
+            resolved_track = track
+            if not resolved_track and str(tl.get("track_id") or "").strip():
+                conn = db.get_conn()
+                try:
+                    resolved_track = db.get_music_track(conn, str(tl["track_id"]).strip())
+                finally:
+                    conn.close()
+            return tl, active_key, resolved_track, cur_proj_name or "AI_Music_Video_01", "session"
+
+    conn = db.get_conn()
+    try:
+        projects = db.list_edit_projects(conn)
+        matched_proj = next(
+            (
+                p
+                for p in projects
+                if cur_proj_name
+                and str(p.get("name") or "").strip() == cur_proj_name
+                and (isinstance(p.get("takes"), dict) and p["takes"] or (isinstance(p.get("timeline"), dict) and p["timeline"].get("slots")))
+            ),
+            None,
+        ) or next(
+            (
+                p
+                for p in projects
+                if (isinstance(p.get("takes"), dict) and p["takes"])
+                or (isinstance(p.get("timeline"), dict) and p["timeline"].get("slots"))
+            ),
+            None,
+        )
+        if not matched_proj:
+            return None, "A", track, cur_proj_name or "AI_Music_Video_01", ""
+
+        proj_takes = matched_proj.get("takes") if isinstance(matched_proj.get("takes"), dict) else {}
+        desired_key = str(st.session_state.get("active_take_key") or "A")
+        tl_out: dict[str, Any] | None = None
+        active_key = "A"
+        if proj_takes:
+            active_key = desired_key if desired_key in proj_takes else next(iter(proj_takes.keys()))
+            cand = proj_takes.get(active_key)
+            if isinstance(cand, dict):
+                tl_out = cand
+        if tl_out is None and isinstance(matched_proj.get("timeline"), dict) and matched_proj["timeline"].get("slots"):
+            tl_out = matched_proj["timeline"]
+            active_key = "A"
+        if tl_out is None:
+            return None, "A", track, cur_proj_name or "AI_Music_Video_01", ""
+
+        resolved_track = track
+        proj_tid = str(tl_out.get("track_id") or matched_proj.get("track_id") or "").strip()
+        if proj_tid and (not isinstance(resolved_track, dict) or str(resolved_track.get("track_id") or "") != proj_tid):
+            db_tr = db.get_music_track(conn, proj_tid)
+            if db_tr:
+                resolved_track = db_tr
+        proj_nm = cur_proj_name or str(matched_proj.get("name") or "").strip() or "AI_Music_Video_01"
+        return tl_out, active_key, resolved_track, proj_nm, "sqlite"
+    finally:
+        conn.close()
+
+
+def _export_active_take_to_hyperframes(
+    timeline: dict[str, Any],
+    track: dict[str, Any] | None,
+    *,
+    project_name: str,
+    active_key: str,
+    width: int,
+    height: int,
+    fps: int,
+    strobe_style: str = "none",
+) -> dict[str, Any]:
+    """Export the full active Director Take timeline + master audio to `config.HYPERFRAMES_STUDIO_DIR`."""
+    audio_src = _resolve_active_audio_path(track)
+    tl_audio_start = timeline.get("audio_start_sec")
+    tl_audio_end = timeline.get("audio_end_sec")
+    tl_bpm = track.get("bpm") if isinstance(track, dict) else None
+    clean_proj = (project_name or "AI_Music_Video_01").strip() or "AI_Music_Video_01"
+
+    conn = db.get_conn()
+    try:
+        scenes_list = db.list_scenes(conn)
+        res_hf = export_hyperframes_project(
+            timeline,
+            out_dir=config.HYPERFRAMES_STUDIO_DIR,
+            vault_dir=config.VAULT_DIR,
+            scenes=scenes_list,
+            project_name=f"{clean_proj}_Take_{active_key}",
+            width=int(width),
+            height=int(height),
+            fps=int(fps),
+            audio_path=audio_src,
+            audio_start_sec=float(tl_audio_start) if tl_audio_start is not None else None,
+            audio_end_sec=float(tl_audio_end) if tl_audio_end is not None else None,
+            bpm=float(tl_bpm) if tl_bpm else None,
+            conn=conn,
+            strobe_style=strobe_style,
+        )
+    finally:
+        conn.close()
+    st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
+    return res_hf
 
 
 def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | None) -> None:
     st.markdown(render_banner("DaVinci Resolve Studio & YouTube 4K Export", "Exporteer je complete multi-track tijdlijn frame-nauwkeurig naar DaVinci Resolve (Pro/Studio & Free) of render een directe 4K/HD master."), unsafe_allow_html=True)
 
-    takes = st.session_state.get("takes") or {}
-    if not takes or not track:
+    timeline, active_key, resolved_track, resolved_proj_name, take_source = _resolve_active_director_take(track)
+    track = resolved_track
+    if not timeline or not track:
         st.info("Genereer eerst een montage in het tabblad **🌀 Alchemist Montage-Regisseur**.")
         return
 
-    active_key = st.session_state.get("active_take_key", "A")
-    timeline = takes[active_key]
+    if take_source == "sqlite":
+        st.caption(
+            f"📂 Actieve Regisseur-Take (**Take {active_key}** uit opgeslagen project `{resolved_proj_name}`) geladen uit SQLite."
+        )
     assets_by_id = {a["file_id"]: a for a in all_assets}
     tl_audio_start = float(timeline.get("audio_start_sec") or 0.0)
     tl_audio_end = timeline.get("audio_end_sec")
@@ -100,7 +286,7 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                 "Zelfs als AI-bronnen 1080p of 720p zijn, dwingt een 4K-master op YouTube de superieure VP9/AV1 codec af met veel hogere bitrate en zonder blokvorming."
             )
 
-            proj_name = st.text_input("Naam van DaVinci Timeline / Export", value=st.session_state.get("project_name", "AI_Music_Video_01"))
+            proj_name = st.text_input("Naam van DaVinci Timeline / Export", value=st.session_state.get("project_name") or resolved_proj_name)
             st.session_state["project_name"] = proj_name
             t1, t2 = st.columns(2)
             inc_v2 = t1.checkbox("V2 Runner-Ups meenemen (uitgeschakeld op spoor 2)", value=True)
@@ -194,37 +380,45 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                 )
 
             st.divider()
-            if st.button("⚡ Exporteer HyperFrames Project (HTML)", use_container_width=True):
-                hf_clips: list[dict[str, Any]] = []
-                for slot in timeline.get("slots") or []:
-                    item = dict(slot)
-                    fid = str(item.get("v1_file_id") or item.get("file_id") or "")
-                    asset = assets_by_id.get(fid) or {}
-                    if not item.get("v1_rel_path") and asset.get("rel_path"):
-                        item["v1_rel_path"] = asset["rel_path"]
-                    if not item.get("duration_sec"):
-                        s_sec = float(item.get("start_sec") or 0.0)
-                        e_sec = float(item.get("end_sec") or 0.0)
-                        item["duration_sec"] = max(0.1, round(e_sec - s_sec, 4) if e_sec > s_sec else 2.0)
-                    hf_clips.append(item)
-                audio_src = Path(track["abs_path"]) if track.get("abs_path") else None
-                res_hf = export_hyperframes_project(
-                    hf_clips,
-                    config.HYPERFRAMES_STUDIO_DIR,
-                    vault_dir=config.VAULT_DIR,
-                    scenes=None,
+            st.caption(
+                f"⚡ **HyperFrames Studio (Take {active_key})** — gebruikt altijd de actieve Regisseur-montage "
+                "(incl. herhaalde clips, snelheid, dissolves, BPM-stroboscoop, V3-flashes & audio-bereik)."
+            )
+            strobe_style_keys = list(STROBE_STYLES.keys())
+            default_hf_style = strobe_style_keys[0]
+            cur_hf_style = str(st.session_state.get("dir_hf_strobe_style") or default_hf_style)
+            if cur_hf_style not in strobe_style_keys:
+                cur_hf_style = default_hf_style
+                st.session_state["dir_hf_strobe_style"] = default_hf_style
+            if st.session_state.get("export_hf_strobe_style") not in strobe_style_keys:
+                st.session_state["export_hf_strobe_style"] = cur_hf_style
+            hf_exp_col1, hf_exp_col2 = st.columns([1.2, 1.8])
+            exp_strobe_style = hf_exp_col1.selectbox(
+                "HyperFrames Filter- / Strobe-effect",
+                strobe_style_keys,
+                index=strobe_style_keys.index(cur_hf_style),
+                key="export_hf_strobe_style",
+                format_func=lambda k: STROBE_STYLES[k]["label"],
+                label_visibility="collapsed",
+                help="Filter-/stroboscoopstijl voor HyperFrames-export en Studio (standaard pure EDL zonder extra filters; gesynchroniseerd met Regisseur).",
+            )
+            st.session_state["dir_hf_strobe_style"] = exp_strobe_style
+            if hf_exp_col2.button("⚡ Exporteer HyperFrames Project (HTML)", use_container_width=True):
+                res_hf = _export_active_take_to_hyperframes(
+                    timeline,
+                    track,
                     project_name=proj_name,
+                    active_key=active_key,
                     width=int(fmt_info["width"]),
                     height=int(fmt_info["height"]),
                     fps=int(fmt_info["fps"]),
-                    audio_src_path=audio_src,
+                    strobe_style=exp_strobe_style,
                 )
-                st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
-                valid_cnt = res_hf.get("valid_clip_count", res_hf.get("clip_count", len(hf_clips)))
-                total_cnt = res_hf.get("clip_count", len(hf_clips))
+                valid_cnt = res_hf.get("valid_clip_count", res_hf.get("clip_count", 0))
+                total_cnt = res_hf.get("clip_count", 0)
                 st.success(
-                    f"HyperFrames-project geëxporteerd ({valid_cnt}/{total_cnt} geldige clips, "
-                    f"{res_hf.get('scene_count', 1)} scènes): `{res_hf['index_html']}`"
+                    f"HyperFrames-project voor Take {active_key} geëxporteerd ({valid_cnt}/{total_cnt} geldige clips, "
+                    f"{res_hf.get('scene_count', 1)} subcomposities): `{res_hf['index_html']}`"
                 )
                 _render_hyperframes_export_warnings(res_hf)
 
@@ -235,43 +429,92 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                     "(of ./install_to_mac_vault.sh). '🎥 Render Directe YouTube Master MP4' werkt altijd direct zonder Node."
                 )
 
-            hf_dir = str(st.session_state.get("last_hyperframes_dir") or "").strip()
-            if hf_dir:
-                resolved_hf = Path(hf_dir).expanduser().resolve()
-                if resolved_hf in {config.CATALOG_DIR.resolve(), config.VAULT_DIR.resolve()}:
-                    hf_dir = ""
-            if not hf_dir and (config.HYPERFRAMES_STUDIO_DIR / "index.html").is_file():
-                hf_dir = str(config.HYPERFRAMES_STUDIO_DIR)
-            if hf_dir and Path(hf_dir).exists():
-                hf_c1, hf_c2 = st.columns(2)
-                with hf_c1:
-                    if st.button("⚡ Open in HyperFrames Studio", use_container_width=True, key="export_open_hf_studio"):
-                        launch_res = launch_hyperframes_studio(Path(hf_dir), return_dict=True)
+            default_hf_dir = config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
+            catalog_dir = config.CATALOG_DIR.resolve()
+            vault_dir = config.VAULT_DIR.resolve()
+            raw_hf_dir = str(st.session_state.get("last_hyperframes_dir") or "").strip()
+            hf_dir_path = default_hf_dir
+            reset_to_default = not raw_hf_dir
+            if raw_hf_dir:
+                try:
+                    resolved_hf = Path(raw_hf_dir).expanduser().resolve()
+                    if (
+                        resolved_hf in {catalog_dir, vault_dir}
+                        or resolved_hf.name == "_catalog"
+                        or catalog_dir in resolved_hf.parents
+                        or resolved_hf in catalog_dir.parents
+                    ):
+                        reset_to_default = True
+                    else:
+                        hf_dir_path = resolved_hf
+                except OSError:
+                    reset_to_default = True
+            if reset_to_default:
+                hf_dir_path = default_hf_dir
+                st.session_state["last_hyperframes_dir"] = str(default_hf_dir)
+                prev_url = str(st.session_state.get("last_hyperframes_url") or "")
+                if f"#project/{catalog_dir.name}" in prev_url or f"#project/{vault_dir.name}" in prev_url:
+                    st.session_state["last_hyperframes_url"] = ""
+                    st.session_state["last_hyperframes_port"] = None
+            hf_dir = str(hf_dir_path)
+
+            hf_c1, hf_c2 = st.columns(2)
+            with hf_c1:
+                if st.button("⚡ Bewerken in HyperFrames Studio", use_container_width=True, key="export_open_hf_studio"):
+                    res_hf = _export_active_take_to_hyperframes(
+                        timeline,
+                        track,
+                        project_name=proj_name,
+                        active_key=active_key,
+                        width=int(fmt_info["width"]),
+                        height=int(fmt_info["height"]),
+                        fps=int(fmt_info["fps"]),
+                        strobe_style=exp_strobe_style,
+                    )
+                    _render_hyperframes_export_warnings(res_hf)
+                    if res_hf.get("valid_clip_count", 0) == 0 and res_hf.get("clip_count", 0) > 0:
+                        st.error(res_hf.get("error") or "Geen geldige bronbestanden gevonden voor HyperFrames-export.")
+                    else:
+                        launch_res = launch_hyperframes_studio(Path(res_hf["out_dir"]), return_dict=True)
                         if launch_res.get("ok"):
                             url_hf = str(launch_res.get("url") or launch_res.get("message") or "").strip()
                             port_hf = launch_res.get("port")
                             st.session_state["last_hyperframes_url"] = url_hf
                             st.session_state["last_hyperframes_port"] = port_hf
                             port_suffix = f" (poort {port_hf})" if port_hf else ""
-                            st.success(f"HyperFrames Studio actief op {url_hf}{port_suffix}")
+                            st.success(f"HyperFrames Studio (Take {active_key}) actief op {url_hf}{port_suffix}")
                         else:
                             st.warning(str(launch_res.get("message") or "Kon HyperFrames Studio niet starten."))
-                with hf_c2:
-                    if st.button("🎬 Render via HyperFrames CLI", use_container_width=True, key="export_render_hf_cli"):
+            with hf_c2:
+                if st.button("🎬 Render via HyperFrames CLI", use_container_width=True, key="export_render_hf_cli"):
+                    res_hf = _export_active_take_to_hyperframes(
+                        timeline,
+                        track,
+                        project_name=proj_name,
+                        active_key=active_key,
+                        width=int(fmt_info["width"]),
+                        height=int(fmt_info["height"]),
+                        fps=int(fmt_info["fps"]),
+                        strobe_style=exp_strobe_style,
+                    )
+                    _render_hyperframes_export_warnings(res_hf)
+                    if res_hf.get("valid_clip_count", 0) == 0 and res_hf.get("clip_count", 0) > 0:
+                        st.error(res_hf.get("error") or "Geen geldige bronbestanden gevonden voor HyperFrames-export.")
+                    else:
                         hf_out_mp4 = config.EXPORTS_DIR / f"{safe_name}_{active_key}_hyperframes.mp4"
                         with st.spinner("Renderen via HyperFrames CLI..."):
-                            ok_cli, cli_msg = render_with_hyperframes_cli(Path(hf_dir), hf_out_mp4)
+                            ok_cli, cli_msg = render_with_hyperframes_cli(Path(res_hf["out_dir"]), hf_out_mp4)
                         if ok_cli:
                             st.success(f"HyperFrames MP4 gerenderd: `{cli_msg}`")
                         else:
                             st.warning(cli_msg)
-                hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
-                hf_port = st.session_state.get("last_hyperframes_port")
-                if hf_url:
-                    port_lbl = f" (poort {hf_port})" if hf_port else ""
-                    st.markdown(f"HyperFrames Studio URL{port_lbl}: [{hf_url}]({hf_url})")
-                st.code(f'cd "{hf_dir}" && npx hyperframes preview', language="bash")
-                st.caption(f"Open `{Path(hf_dir) / 'index.html'}` of werk frame-voor-frame in HyperFrames Studio.")
+            hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
+            hf_port = st.session_state.get("last_hyperframes_port")
+            if hf_url:
+                port_lbl = f" (poort {hf_port})" if hf_port else ""
+                st.markdown(f"HyperFrames Studio URL{port_lbl}: [{hf_url}]({hf_url})")
+            st.code(f'cd "{hf_dir}" && npx hyperframes preview', language="bash")
+            st.caption(f"Open `{Path(hf_dir) / 'index.html'}` of werk frame-voor-frame in HyperFrames Studio.")
 
     with c2:
         with st.container(border=True):
