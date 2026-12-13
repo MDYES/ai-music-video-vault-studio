@@ -48,6 +48,29 @@ def _still_css_animation_rules(
     return css_block, inline_anim
 
 
+def _resolve_clip_source_path(rel_path: str, vault_dir: Path | None = None) -> Path | None:
+    """Resolve a clip's relative or absolute local path against `vault_dir` (None for URLs/empty)."""
+    raw = (rel_path or "").strip()
+    if not raw or raw.startswith(("http://", "https://")):
+        return None
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p
+    base = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    return base / p
+
+
+def _format_video_media_fragment(src_url: str, in_sec: float, duration_sec: float) -> tuple[str, float, float]:
+    """Attach a W3C Media Fragments URI (`#t=in,out`) to a video src."""
+    start = round(max(0.0, float(in_sec)), 3)
+    dur = max(0.1, float(duration_sec))
+    end = round(start + dur, 3)
+    if not src_url:
+        return "", start, end
+    base_src = src_url.split("#", 1)[0]
+    return f"{base_src}#t={start:.3f},{end:.3f}", start, end
+
+
 def _normalize_clip_entries(
     clips: list[dict[str, Any]],
     scenes: list[dict[str, Any]] | None = None,
@@ -55,6 +78,7 @@ def _normalize_clip_entries(
     still_sec: float = 2.0,
     still_motion_override: str | None = None,
     media_src_map: dict[str, str] | None = None,
+    vault_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     scene_color_map = {str(s.get("name") or ""): str(s.get("color") or "#22d3ee") for s in (scenes or [])}
     out: list[dict[str, Any]] = []
@@ -65,7 +89,7 @@ def _normalize_clip_entries(
             fid = str(item.get("v1_file_id") or f"clip_{idx}")
             fname = str(item.get("v1_filename") or fid)
             mtype = str(item.get("v1_media_type") or "video")
-            rel_path = str(item.get("v1_rel_path") or "")
+            rel_path = str(item.get("v1_rel_path") or item.get("v1_abs_path") or "")
             scene_lbl = str(item.get("section_name") or item.get("scene_label") or "Hoofdscène")
             dur = max(0.1, float(item.get("duration_sec") or still_sec))
             in_sec = max(0.0, float(item.get("v1_in_sec") or 0.0))
@@ -75,7 +99,7 @@ def _normalize_clip_entries(
             fid = str(item.get("file_id") or f"clip_{idx}")
             fname = str(item.get("filename") or fid)
             mtype = str(item.get("media_type") or "video")
-            rel_path = str(item.get("rel_path") or "")
+            rel_path = str(item.get("rel_path") or item.get("abs_path") or "")
             scene_lbl = str(item.get("scene_label") or "Hoofdscène")
             raw_dur = float(item.get("duration_sec") or 0.0)
             if mtype == "image":
@@ -92,9 +116,38 @@ def _normalize_clip_entries(
             )
             subtlety = 1.0
 
-        src_url = (media_src_map or {}).get(fid) or rel_path or fname
+        mapped_src = (media_src_map or {}).get(fid)
+        is_remote_src = bool(
+            (mapped_src and str(mapped_src).startswith(("http://", "https://")))
+            or rel_path.startswith(("http://", "https://"))
+        )
+        resolved_path = _resolve_clip_source_path(rel_path, vault_dir=vault_dir)
+        source_exists = bool(resolved_path is not None and resolved_path.is_file())
+        if mapped_src:
+            src_url = str(mapped_src)
+            source_missing = False
+            missing_reason = ""
+        elif is_remote_src:
+            src_url = rel_path
+            source_missing = False
+            missing_reason = ""
+        elif source_exists:
+            src_url = rel_path
+            source_missing = False
+            missing_reason = ""
+        else:
+            src_url = ""
+            source_missing = True
+            missing_reason = (
+                "Bronbestand niet gevonden op schijf"
+                if rel_path
+                else "Geen bronpad (rel_path) opgegeven"
+            )
+
         start_sec = round(cursor_sec, 4)
         dur = round(dur, 4)
+        in_sec_r = round(in_sec, 3)
+        out_sec_r = round(in_sec_r + dur, 3)
         cursor_sec = round(cursor_sec + dur, 4)
         out.append(
             {
@@ -102,10 +155,15 @@ def _normalize_clip_entries(
                 "file_id": fid,
                 "filename": fname,
                 "media_type": mtype,
+                "rel_path": rel_path,
+                "source_path": str(resolved_path) if resolved_path is not None else "",
+                "source_missing": source_missing,
+                "missing_reason": missing_reason,
                 "src": src_url,
                 "start_sec": start_sec,
                 "duration_sec": dur,
-                "in_sec": round(in_sec, 3),
+                "in_sec": in_sec_r,
+                "out_sec": out_sec_r,
                 "scene_label": scene_lbl or "Hoofdscène",
                 "scene_color": scene_color_map.get(scene_lbl, "#22d3ee"),
                 "still_motion": still_prof if mtype == "image" else "",
@@ -113,6 +171,32 @@ def _normalize_clip_entries(
             }
         )
     return out
+
+
+def _collect_missing_entries(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Extract structured missing-source info and human-readable warnings from normalized entries."""
+    missing: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for item in entries:
+        if not item.get("source_missing"):
+            continue
+        expected = str(item.get("source_path") or item.get("rel_path") or "")
+        reason = str(item.get("missing_reason") or "Bronbestand ontbreekt")
+        missing.append(
+            {
+                "index": int(item["index"]),
+                "file_id": str(item["file_id"]),
+                "filename": str(item["filename"]),
+                "rel_path": str(item.get("rel_path") or ""),
+                "expected_path": expected,
+                "reason": reason,
+            }
+        )
+        warnings.append(
+            f"Clip #{int(item['index']) + 1} ({item['filename']}): {reason}"
+            + (f" ({expected})" if expected else "")
+        )
+    return missing, warnings
 
 
 def _group_consecutive_scenes(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -132,28 +216,33 @@ def _group_consecutive_scenes(entries: list[dict[str, Any]]) -> list[dict[str, A
     return groups
 
 
-def _render_scene_subcomposition_html(
-    scene_id: str,
+def _render_clip_elements(
     group_clips: list[dict[str, Any]],
-    width: int,
-    height: int,
-) -> tuple[str, float, float]:
-    """Build deterministic @heygen/hyperframes scene template (`compositions/<file>.html`)."""
-    scene_start = float(group_clips[0]["start_sec"]) if group_clips else 0.0
-    last_c = group_clips[-1] if group_clips else {"start_sec": 0.0, "duration_sec": 0.5}
-    scene_dur = round(max(0.1, (float(last_c["start_sec"]) + float(last_c["duration_sec"])) - scene_start), 4)
-
+    time_offset_sec: float = 0.0,
+) -> tuple[list[str], list[str]]:
+    """Render deterministic clip HTML tags + still-motion CSS keyframes shared by scene & root compositions."""
     css_keyframes: list[str] = []
     clip_tags: list[str] = []
+
     for item in group_clips:
         idx = int(item["index"])
-        local_start = round(max(0.0, float(item["start_sec"]) - scene_start), 4)
+        local_start = round(max(0.0, float(item["start_sec"]) - float(time_offset_sec)), 4)
         dur = round(max(0.1, float(item["duration_sec"])), 4)
-        src_url = str(item["src"])
+        src_url = str(item.get("src") or "")
         fname = str(item["filename"])
         fid = str(item["file_id"])
         mtype = str(item["media_type"])
-        in_sec = float(item["in_sec"])
+        in_sec = float(item.get("in_sec") or 0.0)
+
+        if item.get("source_missing") or not src_url:
+            expected = str(item.get("source_path") or item.get("rel_path") or "")
+            clip_tags.append(
+                f'    <div id="clip_{idx}" class="clip hf-missing-media" data-file-id="{escape(fid)}" '
+                f'data-missing-source="true" data-expected-path="{escape(expected)}" '
+                f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
+                f'data-duration="{dur:.4f}" data-track-index="0"></div>'
+            )
+            continue
 
         if mtype == "image":
             still_prof = str(item.get("still_motion") or "drift_push_in")
@@ -176,16 +265,33 @@ def _render_scene_subcomposition_html(
                 f'    </div>'
             )
         else:
-            # Video clips play clean as generated without Ken Burns CSS animations
+            # Video clips play clean (no Ken Burns CSS) with Media Fragment `#t=in,out` + timeline trim attrs
+            video_src, trim_in, trim_out = _format_video_media_fragment(src_url, in_sec, dur)
             clip_tags.append(
                 f'    <video id="clip_{idx}" class="clip hf-media hf-video-media" '
-                f'src="{escape(src_url)}" data-file-id="{escape(fid)}" '
+                f'src="{escape(video_src)}" data-file-id="{escape(fid)}" '
                 f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
                 f'data-duration="{dur:.4f}" data-track-index="0" '
-                f'data-in-sec="{in_sec:.3f}" muted playsinline preload="auto" '
+                f'data-media-start="{trim_in:.3f}" data-in-sec="{trim_in:.3f}" data-out-sec="{trim_out:.3f}" '
+                f'muted playsinline preload="auto" '
                 f'style="width:100%;height:100%;object-fit:cover;"></video>'
             )
 
+    return clip_tags, css_keyframes
+
+
+def _render_scene_subcomposition_html(
+    scene_id: str,
+    group_clips: list[dict[str, Any]],
+    width: int,
+    height: int,
+) -> tuple[str, float, float]:
+    """Build deterministic @heygen/hyperframes scene template (`compositions/<file>.html`)."""
+    scene_start = float(group_clips[0]["start_sec"]) if group_clips else 0.0
+    last_c = group_clips[-1] if group_clips else {"start_sec": 0.0, "duration_sec": 0.5}
+    scene_dur = round(max(0.1, (float(last_c["start_sec"]) + float(last_c["duration_sec"])) - scene_start), 4)
+
+    clip_tags, css_keyframes = _render_clip_elements(group_clips, time_offset_sec=scene_start)
     kf_block = ("\n" + "\n".join(css_keyframes) + "\n") if css_keyframes else ""
     clips_block = "\n".join(clip_tags)
     tmpl = (
@@ -226,16 +332,23 @@ def build_hyperframes_composition_html(
     still_motion_override: str | None = None,
     media_src_map: dict[str, str] | None = None,
     subcompositions: list[dict[str, Any]] | None = None,
+    vault_dir: Path | None = None,
+    normalized_entries: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build deterministic @heygen/hyperframes root composition HTML (zero wall-clock APIs)."""
     comp_id = _slug_id(project_name)
-    entries = _normalize_clip_entries(
-        clips,
-        scenes=scenes,
-        clip_sec=clip_sec,
-        still_sec=still_sec,
-        still_motion_override=still_motion_override,
-        media_src_map=media_src_map,
+    entries = (
+        normalized_entries
+        if normalized_entries is not None
+        else _normalize_clip_entries(
+            clips,
+            scenes=scenes,
+            clip_sec=clip_sec,
+            still_sec=still_sec,
+            still_motion_override=still_motion_override,
+            media_src_map=media_src_map,
+            vault_dir=vault_dir,
+        )
     )
     total_dur = round(
         max(0.1, sum(float(c["duration_sec"]) for c in entries) if entries else 0.1),
@@ -243,6 +356,7 @@ def build_hyperframes_composition_html(
     )
 
     mount_lines: list[str] = []
+    css_keyframes: list[str] = []
     if subcompositions:
         for sc in subcompositions:
             mount_lines.append(
@@ -255,22 +369,7 @@ def build_hyperframes_composition_html(
                 f'data-width="{int(width)}" data-height="{int(height)}"></div>'
             )
     else:
-        for item in entries:
-            idx = int(item["index"])
-            if item["media_type"] == "image":
-                mount_lines.append(
-                    f'    <div id="clip_{idx}" class="clip" data-start="{item["start_sec"]:.4f}" '
-                    f'data-duration="{item["duration_sec"]:.4f}" data-track-index="0">'
-                    f'<img class="hf-media hf-still-media" src="{escape(str(item["src"]))}" '
-                    f'alt="{escape(str(item["filename"]))}" style="width:100%;height:100%;object-fit:cover;" /></div>'
-                )
-            else:
-                mount_lines.append(
-                    f'    <video id="clip_{idx}" class="clip hf-media hf-video-media" '
-                    f'src="{escape(str(item["src"]))}" data-start="{item["start_sec"]:.4f}" '
-                    f'data-duration="{item["duration_sec"]:.4f}" data-track-index="0" '
-                    f'muted playsinline preload="auto" style="width:100%;height:100%;object-fit:cover;"></video>'
-                )
+        mount_lines, css_keyframes = _render_clip_elements(entries, time_offset_sec=0.0)
 
     audio_line = ""
     if audio_rel_path:
@@ -279,6 +378,7 @@ def build_hyperframes_composition_html(
             f'data-start="0" data-duration="{total_dur:.4f}" preload="auto"></audio>\n'
         )
 
+    kf_block = ("\n" + "\n".join(css_keyframes) + "\n") if css_keyframes else ""
     mounts_block = "\n".join(mount_lines)
     root_html = f"""<!DOCTYPE html>
 <html lang="nl">
@@ -304,7 +404,7 @@ def build_hyperframes_composition_html(
   .clip {{
     position: absolute;
     inset: 0;
-  }}
+  }}{kf_block}
 </style>
 </head>
 <body>
@@ -322,6 +422,7 @@ def build_hyperframes_composition_html(
 </body>
 </html>
 """
+    missing_files, warnings = _collect_missing_entries(entries)
     manifest: dict[str, Any] = {
         "schema": "hyperframes-composition-v2",
         "composition_id": "root",
@@ -332,8 +433,38 @@ def build_hyperframes_composition_html(
         "total_duration_sec": total_dur,
         "audio_src": audio_rel_path,
         "clips": entries,
+        "missing_files": missing_files,
+        "warnings": warnings,
     }
     return root_html, manifest
+
+
+def _cleanup_export_dirs(assets_dir: Path, comps_dir: Path) -> None:
+    """Remove stale `compositions/scene_*.html`, symlinks, and previous generated/audio assets before re-export."""
+    for old_comp in comps_dir.glob("scene_*.html"):
+        try:
+            old_comp.unlink()
+        except OSError:
+            pass
+
+    generated_asset_re = re.compile(r"^\d{3}_.+_[0-9a-f]{6}\.[^.]+$")
+    for entry in list(assets_dir.iterdir()):
+        if entry.is_symlink() or entry.name.startswith("audio_master.") or generated_asset_re.match(entry.name):
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
+def _link_or_copy_asset(src_path: Path, dest_path: Path) -> None:
+    """Replace `dest_path` with an up-to-date relative symlink to `src_path` (copy fallback)."""
+    if dest_path.is_symlink() or dest_path.exists():
+        dest_path.unlink()
+    try:
+        rel_target = os.path.relpath(src_path, start=dest_path.parent)
+        os.symlink(rel_target, dest_path)
+    except Exception:
+        shutil.copy2(str(src_path), str(dest_path))
 
 
 def export_hyperframes_project(
@@ -358,39 +489,38 @@ def export_hyperframes_project(
     assets_dir.mkdir(parents=True, exist_ok=True)
     comps_dir.mkdir(parents=True, exist_ok=True)
 
+    _cleanup_export_dirs(assets_dir, comps_dir)
+
     media_src_map: dict[str, str] = {}
     for idx, item in enumerate(clips):
         fid = str(item.get("v1_file_id") or item.get("file_id") or f"clip_{idx}")
-        rel = str(item.get("v1_rel_path") or item.get("rel_path") or "")
+        rel = str(item.get("v1_rel_path") or item.get("rel_path") or item.get("v1_abs_path") or item.get("abs_path") or "")
         if not rel or fid in media_src_map:
             continue
-        src_p = v_dir / rel
-        if not src_p.exists():
+        src_p = _resolve_clip_source_path(rel, vault_dir=v_dir)
+        if src_p is None or not src_p.is_file():
             continue
         safe_stem = _slug_id(src_p.stem)[:40]
         short_h = hashlib.sha1(fid.encode("utf-8")).hexdigest()[:6]
         link_name = f"{idx + 1:03d}_{safe_stem}_{short_h}{src_p.suffix.lower()}"
         dest_link = assets_dir / link_name
-        if not dest_link.exists():
-            try:
-                rel_target = os.path.relpath(src_p, start=assets_dir)
-                os.symlink(rel_target, dest_link)
-            except Exception:
-                shutil.copy2(str(src_p), str(dest_link))
+        _link_or_copy_asset(src_p.resolve(), dest_link)
         media_src_map[fid] = f"assets/{link_name}"
 
     audio_rel = ""
-    if audio_src_path is not None and Path(audio_src_path).exists():
-        a_src = Path(audio_src_path).resolve()
-        a_name = f"audio_master{a_src.suffix.lower()}"
-        a_dest = assets_dir / a_name
-        if not a_dest.exists():
-            try:
-                rel_a = os.path.relpath(a_src, start=assets_dir)
-                os.symlink(rel_a, a_dest)
-            except Exception:
-                shutil.copy2(str(a_src), str(a_dest))
-        audio_rel = f"assets/{a_name}"
+    audio_missing = False
+    extra_warnings: list[str] = []
+    if audio_src_path is not None:
+        a_cand = Path(audio_src_path).expanduser()
+        if a_cand.is_file():
+            a_src = a_cand.resolve()
+            a_name = f"audio_master{a_src.suffix.lower()}"
+            a_dest = assets_dir / a_name
+            _link_or_copy_asset(a_src, a_dest)
+            audio_rel = f"assets/{a_name}"
+        else:
+            audio_missing = True
+            extra_warnings.append(f"Audiobestand niet gevonden op schijf: {a_cand}")
 
     entries = _normalize_clip_entries(
         clips,
@@ -399,6 +529,7 @@ def export_hyperframes_project(
         still_sec=still_sec,
         still_motion_override=still_motion_override,
         media_src_map=media_src_map,
+        vault_dir=v_dir,
     )
     scene_groups = _group_consecutive_scenes(entries)
     subcompositions: list[dict[str, Any]] = []
@@ -442,7 +573,21 @@ def export_hyperframes_project(
         still_motion_override=still_motion_override,
         media_src_map=media_src_map,
         subcompositions=subcompositions,
+        vault_dir=v_dir,
+        normalized_entries=entries,
     )
+
+    missing_files = list(manifest.get("missing_files") or [])
+    warnings = [*list(manifest.get("warnings") or []), *extra_warnings]
+    manifest["warnings"] = warnings
+
+    error_msg = ""
+    if missing_files and len(missing_files) == len(entries):
+        error_msg = f"Geen geldige bronbestanden gevonden ({len(missing_files)} clip(s) ontbreken op schijf)."
+    elif missing_files:
+        error_msg = f"{len(missing_files)} van {len(entries)} bronbestand(en) ontbreken op schijf."
+    elif audio_missing:
+        error_msg = extra_warnings[0]
 
     hf_json = {
         "name": project_name,
@@ -464,6 +609,12 @@ def export_hyperframes_project(
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return {
+        "ok": not missing_files and not audio_missing,
+        "error": error_msg,
+        "warnings": warnings,
+        "missing_files": missing_files,
+        "missing_count": len(missing_files),
+        "audio_missing": audio_missing,
         "out_dir": str(target_dir),
         "index_html": str(index_path),
         "hyperframes_json": str(hf_json_path),
@@ -471,6 +622,7 @@ def export_hyperframes_project(
         "compositions": comp_files,
         "scene_count": len(subcompositions),
         "clip_count": len(manifest["clips"]),
+        "valid_clip_count": len(manifest["clips"]) - len(missing_files),
         "total_duration_sec": manifest["total_duration_sec"],
     }
 
@@ -723,14 +875,47 @@ def _hyperframes_cmd_base(rt: dict[str, Any]) -> list[str]:
     return [str(rt["npx_bin"]), "--yes", "hyperframes"]
 
 
-def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool, str]:
-    """Launch official `npx hyperframes preview` against `project_dir`, cleanly handling busy ports."""
+def _extract_preview_url_and_port(text: str) -> tuple[str, int | None]:
+    """Extract first local HTTP preview URL and its TCP port from CLI output."""
+    m = re.search(r"(https?://(?:localhost|127\.0\.0\.1):(\d+)[^\s\"']*)", text or "")
+    if not m:
+        return "", None
+    return m.group(1), int(m.group(2))
+
+
+def launch_hyperframes_studio(
+    project_dir: Path,
+    port: int = 3173,
+    *,
+    return_dict: bool = False,
+) -> tuple[bool, str] | dict[str, Any]:
+    """Launch official `npx hyperframes preview` against `project_dir`, cleanly handling busy ports.
+
+    Returns `(ok, url_or_error)` by default for UI backwards compatibility, or a dict with
+    `ok`, `url`, `message`, `port`, and `log_path` when `return_dict=True`.
+    """
     import time
+
+    def _finish(
+        ok: bool,
+        message: str,
+        chosen_port: int | None = None,
+        log_path: Path | None = None,
+    ) -> tuple[bool, str] | dict[str, Any]:
+        if return_dict:
+            return {
+                "ok": ok,
+                "url": message if ok else "",
+                "message": message,
+                "port": chosen_port,
+                "log_path": str(log_path) if log_path is not None else "",
+            }
+        return ok, message
 
     rt = detect_hyperframes_runtime()
     if not rt["ready"]:
         found = f" (gevonden Node {rt['node_version']})" if rt.get("node_version") else ""
-        return (
+        return _finish(
             False,
             f"HyperFrames CLI vereist Node.js 22+{found} — installeer op Mac via: brew install node. "
             f"Projectbestanden staan al wel klaar in: {project_dir}",
@@ -756,53 +941,78 @@ def launch_hyperframes_studio(project_dir: Path, port: int = 3173) -> tuple[bool
         out_txt = f"{pr.stdout or ''}\n{pr.stderr or ''}".strip()
         return pr, out_txt
 
+    log_path: Path | None = None
     try:
         proc, combined = _run_bg_preview(target_port)
-        m = re.search(r"https?://localhost:\d+[^\s\"']*", combined)
-        if m:
-            return True, m.group(0)
+        found_url, found_port = _extract_preview_url_and_port(combined)
+        if found_url:
+            return _finish(True, found_url, chosen_port=found_port or target_port)
         if proc.returncode == 0:
-            return True, f"http://localhost:{target_port}/#project/{p_dir.name}"
+            return _finish(True, f"http://localhost:{target_port}/#project/{p_dir.name}", chosen_port=target_port)
 
         lower = combined.lower()
         if any(tok in lower for tok in ("eaddrinuse", "address already in use", "already in use", "port is in use")):
             target_port = _find_free_port(target_port + 1)
             proc, combined = _run_bg_preview(target_port)
-            m = re.search(r"https?://localhost:\d+[^\s\"']*", combined)
-            if m:
-                return True, m.group(0)
+            found_url, found_port = _extract_preview_url_and_port(combined)
+            if found_url:
+                return _finish(True, found_url, chosen_port=found_port or target_port)
             if proc.returncode == 0:
-                return True, f"http://localhost:{target_port}/#project/{p_dir.name}"
+                return _finish(True, f"http://localhost:{target_port}/#project/{p_dir.name}", chosen_port=target_port)
             lower = combined.lower()
 
         if proc.returncode == 2 or any(tok in lower for tok in ("unknown option", "unknown flag", "--background")):
+            log_path = p_dir / "hyperframes_preview.log"
             for extra_args in (["--port", str(target_port)], []):
-                bg_proc = subprocess.Popen(
-                    [*cmd_base, "preview", *extra_args],
-                    cwd=str(p_dir),
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,
-                )
-                time.sleep(1.5)
-                if bg_proc.poll() is None:
-                    active_port = target_port if extra_args else 3173
-                    return True, f"http://localhost:{active_port}/#project/{p_dir.name}"
-                err_txt = ""
-                if bg_proc.stderr is not None:
-                    try:
-                        err_txt = bg_proc.stderr.read().decode("utf-8", errors="ignore").strip()
-                    except Exception:
-                        pass
-                if extra_args and any(tok in err_txt.lower() for tok in ("unknown option", "unknown flag", "--port")):
-                    continue
-                if err_txt:
-                    combined = err_txt
+                if not extra_args and _is_local_port_open(3173) and not _stop_stale_hyperframes_on_port(3173):
+                    combined = "Standaardpoort 3173 is bezet en deze HyperFrames CLI ondersteunt geen --port optie."
                     break
-        return False, f"HyperFrames Studio startfout: {combined[:280]}"
+                try:
+                    with open(log_path, "wb") as log_fh:
+                        bg_proc = subprocess.Popen(
+                            [*cmd_base, "preview", *extra_args],
+                            cwd=str(p_dir),
+                            env=env,
+                            stdout=log_fh,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                except OSError:
+                    log_path = None
+                    bg_proc = subprocess.Popen(
+                        [*cmd_base, "preview", *extra_args],
+                        cwd=str(p_dir),
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                time.sleep(1.5)
+                log_txt = ""
+                if log_path is not None and log_path.is_file():
+                    try:
+                        log_txt = log_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    except OSError:
+                        log_txt = ""
+                if bg_proc.poll() is None:
+                    found_url, found_port = _extract_preview_url_and_port(log_txt)
+                    if found_url:
+                        return _finish(True, found_url, chosen_port=found_port, log_path=log_path)
+                    active_port = target_port if extra_args else 3173
+                    return _finish(
+                        True,
+                        f"http://localhost:{active_port}/#project/{p_dir.name}",
+                        chosen_port=active_port,
+                        log_path=log_path,
+                    )
+                if extra_args and any(tok in log_txt.lower() for tok in ("unknown option", "unknown flag", "--port")):
+                    continue
+                if log_txt:
+                    combined = log_txt
+                    break
+        return _finish(False, f"HyperFrames Studio startfout: {combined[:280]}", log_path=log_path)
     except Exception as exc:
-        return False, f"Kon HyperFrames CLI niet starten: {exc}"
+        return _finish(False, f"Kon HyperFrames CLI niet starten: {exc}", log_path=log_path)
 
 
 def render_with_hyperframes_cli(
@@ -844,50 +1054,3 @@ def render_with_hyperframes_cli(
         return False, f"HyperFrames render fout: {err[:300]}"
     except Exception as exc:
         return False, f"HyperFrames render uitzondering: {exc}"
-
-
-def render_hyperframes_player_html(
-    video_src: str,
-    poster_src: str = "",
-    title: str = "",
-    subtitle: str = "",
-    media_type: str = "video",
-    autoplay: bool = False,
-    loop: bool = True,
-    muted: bool = True,
-) -> str:
-    """Return a clean HyperFrames player HTML snippet with offline HTML5 fallback."""
-    uid = hashlib.sha1(f"{video_src}|{title}".encode("utf-8")).hexdigest()[:8]
-    if media_type == "image":
-        img_src = video_src or poster_src
-        return (
-            f"<div class='hf-player-shell' id='hf-shell-{uid}' "
-            f"style='background:#0a0a0a;border:1px solid #2a2a2a;border-radius:8px;overflow:hidden;'>"
-            f"<img src='{escape(img_src)}' alt='{escape(title)}' style='width:100%;display:block;max-height:360px;object-fit:contain;background:#050505;' />"
-            f"</div>"
-        )
-
-    attrs = ["controls", "playsinline"]
-    if autoplay:
-        attrs.append("autoplay")
-    if loop:
-        attrs.append("loop")
-    if muted:
-        attrs.append("muted")
-    if poster_src:
-        attrs.append(f"poster='{escape(poster_src)}'")
-    attr_str = " ".join(attrs)
-
-    return (
-        f"<div class='hf-player-shell' id='hf-shell-{uid}' "
-        f"style='background:#0a0a0a;border:1px solid #2a2a2a;border-radius:8px;overflow:hidden;'>"
-        f"<hyperframes-player id='hf-el-{uid}' type='video/mp4' src='{escape(video_src)}' {attr_str} "
-        f"style='width:100%;display:block;aspect-ratio:16/9;'></hyperframes-player>"
-        f"<video id='hf-fb-{uid}' src='{escape(video_src)}' {attr_str} "
-        f"style='width:100%;display:none;aspect-ratio:16/9;background:#050505;'></video>"
-        f"<script>(function(){{var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/@hyperframes/player/dist/hyperframes-player.global.js';"
-        f"function useFb(){{var hp=document.getElementById('hf-el-{uid}'),fb=document.getElementById('hf-fb-{uid}');if(hp)hp.style.display='none';if(fb)fb.style.display='block';}}"
-        f"s.onerror=useFb;document.head.appendChild(s);"
-        f"setTimeout(function(){{if(!window.customElements||!window.customElements.get('hyperframes-player'))useFb();}},900);}})();</script>"
-        f"</div>"
-    )
