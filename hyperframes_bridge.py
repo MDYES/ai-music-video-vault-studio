@@ -44,7 +44,7 @@ def _still_css_animation_rules(
         ty = round(float(kf["pos_y"]) / max(1.0, sc), 3)
         stops.append(f"  {pct}% {{ transform: scale({sc:.4f}) translate({tx:.3f}%, {ty:.3f}%); }}")
     css_block = f"@keyframes {kf_name} {{\n" + "\n".join(stops) + "\n}"
-    inline_anim = f"animation: {kf_name} {max(0.2, duration_sec):.3f}s ease-in-out forwards; transform-origin: center center;"
+    inline_anim = f"animation: {kf_name} {max(0.2, duration_sec):.3f}s ease-in-out forwards;"
     return css_block, inline_anim
 
 
@@ -199,12 +199,19 @@ def _collect_missing_entries(entries: list[dict[str, Any]]) -> tuple[list[dict[s
     return missing, warnings
 
 
-def _group_consecutive_scenes(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    groups: list[dict[str, Any]] = []
+MAX_CLIPS_PER_SUBCOMPOSITION = 4
+
+
+def _group_consecutive_scenes(
+    entries: list[dict[str, Any]],
+    max_clips_per_subcomposition: int = MAX_CLIPS_PER_SUBCOMPOSITION,
+) -> list[dict[str, Any]]:
+    """Group consecutive clips by scene and split scenes exceeding `max_clips_per_subcomposition` into numbered parts."""
+    raw_groups: list[dict[str, Any]] = []
     for clip in entries:
         lbl = str(clip.get("scene_label") or "Hoofdscène")
-        if not groups or groups[-1]["label"] != lbl:
-            groups.append(
+        if not raw_groups or raw_groups[-1]["label"] != lbl:
+            raw_groups.append(
                 {
                     "label": lbl,
                     "color": clip.get("scene_color") or "#22d3ee",
@@ -212,8 +219,58 @@ def _group_consecutive_scenes(entries: list[dict[str, Any]]) -> list[dict[str, A
                 }
             )
         else:
-            groups[-1]["clips"].append(clip)
-    return groups
+            raw_groups[-1]["clips"].append(clip)
+
+    limit = max(1, int(max_clips_per_subcomposition))
+    chunked: list[dict[str, Any]] = []
+    for scene_idx, grp in enumerate(raw_groups, start=1):
+        grp_clips = grp["clips"]
+        if len(grp_clips) <= limit:
+            chunked.append(
+                {
+                    "scene_index": scene_idx,
+                    "part_index": None,
+                    "part_count": 1,
+                    "label": grp["label"],
+                    "color": grp["color"],
+                    "clips": grp_clips,
+                }
+            )
+        else:
+            part_count = (len(grp_clips) + limit - 1) // limit
+            for part_idx, start_i in enumerate(range(0, len(grp_clips), limit), start=1):
+                chunked.append(
+                    {
+                        "scene_index": scene_idx,
+                        "part_index": part_idx,
+                        "part_count": part_count,
+                        "label": grp["label"],
+                        "color": grp["color"],
+                        "clips": grp_clips[start_i : start_i + limit],
+                    }
+                )
+    return chunked
+
+
+_SHARED_MEDIA_CSS = (
+    "  .clip {\n"
+    "    position: absolute;\n"
+    "    inset: 0;\n"
+    "    width: 100%;\n"
+    "    height: 100%;\n"
+    "    overflow: hidden;\n"
+    "  }\n"
+    "  .hf-media,\n"
+    "  .clip video,\n"
+    "  .clip img,\n"
+    "  video.clip {\n"
+    "    width: 100%;\n"
+    "    height: 100%;\n"
+    "    object-fit: cover;\n"
+    "    display: block;\n"
+    "    transform-origin: center center;\n"
+    "  }\n"
+)
 
 
 def _render_clip_elements(
@@ -223,6 +280,7 @@ def _render_clip_elements(
     """Render deterministic clip HTML tags + still-motion CSS keyframes shared by scene & root compositions."""
     css_keyframes: list[str] = []
     clip_tags: list[str] = []
+    base_media_style = "width:100%;height:100%;object-fit:cover;display:block;transform-origin:center center;"
 
     for item in group_clips:
         idx = int(item["index"])
@@ -256,12 +314,13 @@ def _render_clip_elements(
             )
             if kf_css:
                 css_keyframes.append(kf_css)
+            img_style = f"{base_media_style}{anim_style}" if anim_style else base_media_style
             clip_tags.append(
                 f'    <div id="clip_{idx}" class="clip" data-file-id="{escape(fid)}" '
                 f'data-start="{local_start:.4f}" data-hf-media-start-basis="local" '
                 f'data-duration="{dur:.4f}" data-track-index="0">\n'
                 f'      <img class="hf-media hf-still-media" src="{escape(src_url)}" alt="{escape(fname)}" '
-                f'style="width:100%;height:100%;object-fit:cover;{escape(anim_style)}" />\n'
+                f'style="{escape(img_style)}" />\n'
                 f'    </div>'
             )
         else:
@@ -274,7 +333,7 @@ def _render_clip_elements(
                 f'data-duration="{dur:.4f}" data-track-index="0" '
                 f'data-media-start="{trim_in:.3f}" data-in-sec="{trim_in:.3f}" data-out-sec="{trim_out:.3f}" '
                 f'muted playsinline preload="auto" '
-                f'style="width:100%;height:100%;object-fit:cover;"></video>'
+                f'style="{base_media_style}"></video>'
             )
 
     return clip_tags, css_keyframes
@@ -304,10 +363,7 @@ def _render_scene_subcomposition_html(
         "    background: #000000;\n"
         "    overflow: hidden;\n"
         "  }\n"
-        "  .clip {\n"
-        "    position: absolute;\n"
-        "    inset: 0;\n"
-        "  }\n"
+        f"{_SHARED_MEDIA_CSS}"
         f"{kf_block}"
         "</style>\n"
         f'<div id="root" data-composition-id="{escape(scene_id)}" data-start="0" '
@@ -371,11 +427,13 @@ def build_hyperframes_composition_html(
     else:
         mount_lines, css_keyframes = _render_clip_elements(entries, time_offset_sec=0.0)
 
+    audio_src = str(audio_rel_path or "").strip()
     audio_line = ""
-    if audio_rel_path:
+    if audio_src:
         audio_line = (
-            f'    <audio id="master-audio" src="{escape(audio_rel_path)}" '
-            f'data-start="0" data-duration="{total_dur:.4f}" preload="auto"></audio>\n'
+            f'    <audio id="master-audio" class="hf-audio-media" src="{escape(audio_src)}" '
+            f'data-start="0.0000" data-hf-media-start-basis="local" '
+            f'data-duration="{total_dur:.4f}" data-track-index="1" preload="auto"></audio>\n'
         )
 
     kf_block = ("\n" + "\n".join(css_keyframes) + "\n") if css_keyframes else ""
@@ -401,11 +459,7 @@ def build_hyperframes_composition_html(
     background: #000000;
     overflow: hidden;
   }}
-  .clip {{
-    position: absolute;
-    inset: 0;
-  }}{kf_block}
-</style>
+{_SHARED_MEDIA_CSS}{kf_block}</style>
 </head>
 <body>
   <div id="root"
@@ -431,7 +485,7 @@ def build_hyperframes_composition_html(
         "height": int(height),
         "fps": int(fps),
         "total_duration_sec": total_dur,
-        "audio_src": audio_rel_path,
+        "audio_src": audio_src,
         "clips": entries,
         "missing_files": missing_files,
         "warnings": warnings,
@@ -440,8 +494,12 @@ def build_hyperframes_composition_html(
 
 
 def _cleanup_export_dirs(assets_dir: Path, comps_dir: Path) -> None:
-    """Remove stale `compositions/scene_*.html`, symlinks, and previous generated/audio assets before re-export."""
-    for old_comp in comps_dir.glob("scene_*.html"):
+    """Remove stale `compositions/scene_*.html` & `*_part*.html`, symlinks, and previous generated/audio assets before re-export."""
+    stale_comps = {
+        *comps_dir.glob("scene_*.html"),
+        *comps_dir.glob("*_part*.html"),
+    }
+    for old_comp in stale_comps:
         try:
             old_comp.unlink()
         except OSError:
@@ -539,6 +597,8 @@ def export_hyperframes_project(
     extra_warnings: list[str] = []
     if audio_src_path is not None:
         a_cand = Path(audio_src_path).expanduser()
+        if not a_cand.is_absolute() and not a_cand.is_file():
+            a_cand = v_dir / a_cand
         if a_cand.is_file():
             a_src = a_cand.resolve()
             a_name = f"audio_master{a_src.suffix.lower()}"
@@ -564,7 +624,14 @@ def export_hyperframes_project(
 
     for g_idx, grp in enumerate(scene_groups, start=1):
         s_slug = _slug_id(grp["label"]).lower()[:32]
-        scene_id = f"scene_{g_idx:02d}_{s_slug}"
+        scene_idx = int(grp.get("scene_index") or g_idx)
+        part_idx = grp.get("part_index")
+        if part_idx is not None:
+            scene_id = f"scene_{scene_idx:02d}_{s_slug}_part{int(part_idx)}"
+            part_label = f"{grp['label']} (deel {int(part_idx)}/{int(grp.get('part_count') or 1)})"
+        else:
+            scene_id = f"scene_{scene_idx:02d}_{s_slug}"
+            part_label = grp["label"]
         file_name = f"{scene_id}.html"
         comp_path = comps_dir / file_name
         tmpl_html, s_start, s_dur = _render_scene_subcomposition_html(
@@ -578,7 +645,7 @@ def export_hyperframes_project(
         subcompositions.append(
             {
                 "id": scene_id,
-                "label": grp["label"],
+                "label": part_label,
                 "color": grp["color"],
                 "src": f"compositions/{file_name}",
                 "start_sec": round(s_start, 4),
@@ -625,6 +692,7 @@ def export_hyperframes_project(
         "fps": int(fps),
         "duration": manifest["total_duration_sec"],
         "assetsDir": "assets",
+        "audio": audio_rel,
         "compositions": subcompositions,
     }
 
@@ -642,6 +710,7 @@ def export_hyperframes_project(
         "missing_files": missing_files,
         "missing_count": len(missing_files),
         "audio_missing": audio_missing,
+        "audio_src": audio_rel,
         "out_dir": str(target_dir),
         "index_html": str(index_path),
         "hyperframes_json": str(hf_json_path),
@@ -792,12 +861,14 @@ def _find_cached_npx_hyperframes() -> str:
 
 
 def _is_local_port_open(port: int) -> bool:
-    """Return True if something is currently listening on 127.0.0.1:<port>."""
-    try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.25):
-            return True
-    except OSError:
-        return False
+    """Return True if something is currently listening on localhost (IPv4 127.0.0.1 or IPv6 ::1) on `port`."""
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, int(port)), timeout=0.25):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _find_free_port(preferred_start: int = 3174, max_tries: int = 30) -> int:
@@ -814,46 +885,72 @@ def _find_free_port(preferred_start: int = 3174, max_tries: int = 30) -> int:
         return int(sock.getsockname()[1])
 
 
-def _stop_stale_hyperframes_on_port(port: int, wait_sec: float = 1.5) -> bool:
-    """Gracefully terminate a leftover `hyperframes` server listening on `port` (never kills unrelated apps)."""
+def _stop_stale_hyperframes_on_port(port: int, wait_sec: float = 2.0) -> bool:
+    """Gracefully terminate any process listening on `port` (SIGTERM, then SIGKILL if stuck) before launching preview."""
     import time
 
-    try:
-        lsof_proc = subprocess.run(
-            ["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-    except Exception:
-        return not _is_local_port_open(port)
+    lsof_bin = shutil.which("lsof")
+    if not lsof_bin:
+        for cand in ("/usr/sbin/lsof", "/usr/bin/lsof"):
+            if Path(cand).is_file():
+                lsof_bin = cand
+                break
+    lsof_bin = lsof_bin or "lsof"
 
-    pids = [tok.strip() for tok in (lsof_proc.stdout or "").splitlines() if tok.strip().isdigit()]
-    stopped_any = False
-    for pid_str in pids:
+    def _run_lsof(args: list[str]) -> list[int]:
         try:
-            ps_proc = subprocess.run(
-                ["ps", "-p", pid_str, "-o", "command="],
+            lsof_proc = subprocess.run(
+                [lsof_bin, *args],
                 capture_output=True,
                 text=True,
                 timeout=3,
                 check=False,
             )
-            cmd_line = (ps_proc.stdout or "").lower()
-            if "hyperframes" in cmd_line:
-                os.kill(int(pid_str), signal.SIGTERM)
-                stopped_any = True
         except Exception:
+            return []
+        my_pid = os.getpid()
+        return [
+            int(tok.strip())
+            for tok in (lsof_proc.stdout or "").splitlines()
+            if tok.strip().isdigit() and int(tok.strip()) != my_pid
+        ]
+
+    def _listening_pids() -> list[int]:
+        pids_found = _run_lsof(["-ti", f":{int(port)}", "-sTCP:LISTEN"])
+        if not pids_found and _is_local_port_open(port):
+            pids_found = _run_lsof(["-ti", f":{int(port)}"])
+        return pids_found
+
+    pids = _listening_pids()
+    if not pids:
+        return not _is_local_port_open(port)
+
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
             continue
 
-    if stopped_any:
-        deadline = time.time() + max(0.2, float(wait_sec))
-        while time.time() < deadline:
-            if not _is_local_port_open(port):
+    deadline = time.time() + max(0.2, float(wait_sec))
+    while time.time() < deadline:
+        if not _listening_pids() and not _is_local_port_open(port):
+            return True
+        time.sleep(0.1)
+
+    still_alive = [pid for pid in _listening_pids() if pid in pids]
+    for pid in still_alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            continue
+    if still_alive:
+        kill_deadline = time.time() + 0.6
+        while time.time() < kill_deadline:
+            if not _listening_pids() and not _is_local_port_open(port):
                 return True
             time.sleep(0.1)
-    return not _is_local_port_open(port)
+
+    return not _listening_pids() and not _is_local_port_open(port)
 
 
 def detect_hyperframes_runtime() -> dict[str, Any]:
@@ -910,6 +1007,52 @@ def _extract_preview_url_and_port(text: str) -> tuple[str, int | None]:
     return m.group(1), int(m.group(2))
 
 
+def resolve_hyperframes_project_dir(project_dir: Path | str | None = None) -> Path:
+    """Resolve a safe HyperFrames studio project dir, never returning `_catalog` or the Vault root."""
+    default_dir = config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
+    if project_dir is None or not str(project_dir).strip():
+        return default_dir
+    try:
+        resolved = Path(project_dir).expanduser().resolve()
+    except OSError:
+        return default_dir
+    code_dir = Path(__file__).resolve().parent
+    catalog_dir = config.CATALOG_DIR.resolve()
+    vault_dir = config.VAULT_DIR.resolve()
+    forbidden = {code_dir, code_dir.parent, catalog_dir, vault_dir}
+    if (
+        resolved in forbidden
+        or resolved.name == "_catalog"
+        or catalog_dir in resolved.parents
+        or resolved in catalog_dir.parents
+        or resolved in code_dir.parents
+    ):
+        return default_dir
+    return resolved
+
+
+def build_hyperframes_preview_command(
+    project_dir: Path | str | None = None,
+    port: int | None = 3173,
+    *,
+    background: bool = True,
+    include_project_arg: bool = True,
+    rt: dict[str, Any] | None = None,
+) -> tuple[list[str], str]:
+    """Build exact `(cmd, cwd)` for `hyperframes preview` without launching any subprocess."""
+    target_dir = resolve_hyperframes_project_dir(project_dir)
+    runtime = rt if rt is not None else detect_hyperframes_runtime()
+    cmd_base = _hyperframes_cmd_base(runtime) if (runtime.get("hyperframes_bin") or runtime.get("npx_bin")) else ["npx", "--yes", "hyperframes"]
+    cmd = [*cmd_base, "preview"]
+    if include_project_arg:
+        cmd.append(str(target_dir))
+    if background:
+        cmd.append("--background")
+    if port is not None:
+        cmd.extend(["--port", str(int(port))])
+    return cmd, str(target_dir)
+
+
 def launch_hyperframes_studio(
     project_dir: Path | None = None,
     port: int = 3173,
@@ -939,38 +1082,54 @@ def launch_hyperframes_studio(
             }
         return ok, message
 
-    p_dir = (
-        Path(project_dir).expanduser().resolve()
-        if project_dir is not None
-        else config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
-    )
+    target_dir = resolve_hyperframes_project_dir(project_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
     rt = detect_hyperframes_runtime()
     if not rt["ready"]:
         found = f" (gevonden Node {rt['node_version']})" if rt.get("node_version") else ""
         return _finish(
             False,
             f"HyperFrames CLI vereist Node.js 22+{found} — installeer op Mac via: brew install node. "
-            f"Projectbestanden staan al wel klaar in: {p_dir}",
+            f"Projectbestanden staan al wel klaar in: {target_dir}",
         )
     env = _build_runtime_env(rt)
-    cmd_base = _hyperframes_cmd_base(rt)
+    env["PWD"] = str(target_dir)
     target_port = int(port)
-    if _is_local_port_open(target_port):
-        if not _stop_stale_hyperframes_on_port(target_port):
-            target_port = _find_free_port(target_port + 1)
+    # Stop any existing listener on target_port first so a directory change never serves a stale `_catalog` root
+    if not _stop_stale_hyperframes_on_port(target_port):
+        target_port = _find_free_port(target_port + 1)
+
+    arg_err_tokens = ("too many arguments", "unexpected argument", "unknown argument", "excess arguments")
 
     def _run_bg_preview(use_port: int) -> tuple[subprocess.CompletedProcess[str], str]:
-        pr = subprocess.run(
-            [*cmd_base, "preview", "--background", "--port", str(int(use_port))],
-            cwd=str(p_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=45,
-            check=False,
-        )
-        out_txt = f"{pr.stdout or ''}\n{pr.stderr or ''}".strip()
-        return pr, out_txt
+        last_pr: subprocess.CompletedProcess[str] | None = None
+        last_out = ""
+        for include_dir_arg in (True, False):
+            cmd, cwd_str = build_hyperframes_preview_command(
+                target_dir,
+                port=use_port,
+                background=True,
+                include_project_arg=include_dir_arg,
+                rt=rt,
+            )
+            pr = subprocess.run(
+                cmd,
+                cwd=cwd_str,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+            out_txt = f"{pr.stdout or ''}\n{pr.stderr or ''}".strip()
+            last_pr, last_out = pr, out_txt
+            if pr.returncode == 0:
+                return pr, out_txt
+            if include_dir_arg and any(tok in out_txt.lower() for tok in arg_err_tokens):
+                continue
+            return pr, out_txt
+        assert last_pr is not None
+        return last_pr, last_out
 
     log_path: Path | None = None
     try:
@@ -979,7 +1138,7 @@ def launch_hyperframes_studio(
         if found_url:
             return _finish(True, found_url, chosen_port=found_port or target_port)
         if proc.returncode == 0:
-            return _finish(True, f"http://localhost:{target_port}/#project/{p_dir.name}", chosen_port=target_port)
+            return _finish(True, f"http://localhost:{target_port}/#project/{target_dir.name}", chosen_port=target_port)
 
         lower = combined.lower()
         if any(tok in lower for tok in ("eaddrinuse", "address already in use", "already in use", "port is in use")):
@@ -989,20 +1148,33 @@ def launch_hyperframes_studio(
             if found_url:
                 return _finish(True, found_url, chosen_port=found_port or target_port)
             if proc.returncode == 0:
-                return _finish(True, f"http://localhost:{target_port}/#project/{p_dir.name}", chosen_port=target_port)
+                return _finish(True, f"http://localhost:{target_port}/#project/{target_dir.name}", chosen_port=target_port)
             lower = combined.lower()
 
         if proc.returncode == 2 or any(tok in lower for tok in ("unknown option", "unknown flag", "--background")):
-            log_path = p_dir / "hyperframes_preview.log"
-            for extra_args in (["--port", str(target_port)], []):
-                if not extra_args and _is_local_port_open(3173) and not _stop_stale_hyperframes_on_port(3173):
+            log_path = target_dir / "hyperframes_preview.log"
+            fallback_variants: tuple[tuple[bool, int | None], ...] = (
+                (True, target_port),
+                (False, target_port),
+                (True, None),
+                (False, None),
+            )
+            for include_dir_arg, use_port in fallback_variants:
+                if use_port is None and not _stop_stale_hyperframes_on_port(3173):
                     combined = "Standaardpoort 3173 is bezet en deze HyperFrames CLI ondersteunt geen --port optie."
                     break
+                cmd, cwd_str = build_hyperframes_preview_command(
+                    target_dir,
+                    port=use_port,
+                    background=False,
+                    include_project_arg=include_dir_arg,
+                    rt=rt,
+                )
                 try:
                     with open(log_path, "wb") as log_fh:
                         bg_proc = subprocess.Popen(
-                            [*cmd_base, "preview", *extra_args],
-                            cwd=str(p_dir),
+                            cmd,
+                            cwd=cwd_str,
                             env=env,
                             stdout=log_fh,
                             stderr=subprocess.STDOUT,
@@ -1011,8 +1183,8 @@ def launch_hyperframes_studio(
                 except OSError:
                     log_path = None
                     bg_proc = subprocess.Popen(
-                        [*cmd_base, "preview", *extra_args],
-                        cwd=str(p_dir),
+                        cmd,
+                        cwd=cwd_str,
                         env=env,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -1029,14 +1201,17 @@ def launch_hyperframes_studio(
                     found_url, found_port = _extract_preview_url_and_port(log_txt)
                     if found_url:
                         return _finish(True, found_url, chosen_port=found_port, log_path=log_path)
-                    active_port = target_port if extra_args else 3173
+                    active_port = use_port if use_port is not None else 3173
                     return _finish(
                         True,
-                        f"http://localhost:{active_port}/#project/{p_dir.name}",
+                        f"http://localhost:{active_port}/#project/{target_dir.name}",
                         chosen_port=active_port,
                         log_path=log_path,
                     )
-                if extra_args and any(tok in log_txt.lower() for tok in ("unknown option", "unknown flag", "--port")):
+                low_log = log_txt.lower()
+                if include_dir_arg and any(tok in low_log for tok in arg_err_tokens):
+                    continue
+                if use_port is not None and any(tok in low_log for tok in ("unknown option", "unknown flag", "--port")):
                     continue
                 if log_txt:
                     combined = log_txt
@@ -1063,11 +1238,7 @@ def render_with_hyperframes_cli(
             False,
             "HyperFrames render vereist " + " & ".join(missing) + ".",
         )
-    p_dir = (
-        Path(project_dir).expanduser().resolve()
-        if project_dir is not None
-        else config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
-    )
+    p_dir = resolve_hyperframes_project_dir(project_dir)
     out_p = Path(output_mp4).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
     cmd = [*_hyperframes_cmd_base(rt), "render", "--output", str(out_p)]
