@@ -31,6 +31,26 @@ from ui.state import (
 from video_analyzer import get_or_create_thumbnail_b64
 
 
+def _render_hyperframes_export_warnings(res_hf: dict[str, Any]) -> None:
+    """Display source-validation warnings/missing files returned by `export_hyperframes_project()`."""
+    warnings = list(res_hf.get("warnings") or [])
+    missing_files = list(res_hf.get("missing_files") or [])
+    err_msg = str(res_hf.get("error") or "").strip()
+    if not warnings and not missing_files and not err_msg:
+        return
+    header = err_msg or f"{len(missing_files)} ontbrekend(e) bronbestand(en) bij HyperFrames-export."
+    detail_lines = warnings[:5] or [
+        f"Clip #{int(m.get('index', 0)) + 1} ({m.get('filename') or m.get('file_id')}): "
+        f"{m.get('expected_path') or m.get('rel_path') or ''}"
+        for m in missing_files[:5]
+    ]
+    extra = max(len(warnings), len(missing_files)) - len(detail_lines)
+    body = "\n".join(f"- {line}" for line in detail_lines)
+    if extra > 0:
+        body += f"\n- … en nog {extra} extra waarschuwing(en)"
+    st.warning(f"⚠️ {header}\n{body}" if body else f"⚠️ {header}")
+
+
 def build_board_payload(
     all_assets: list[dict[str, Any]],
     scenes: list[dict[str, Any]],
@@ -380,18 +400,26 @@ def render_tab_scene_studio(
                 st.session_state["sc_preview_max_stills_slider"] = max(
                     0, min(avail_stills, int(st.session_state["sc_preview_max_stills_slider"]))
                 )
-            else:
-                st.session_state["sc_preview_max_stills_slider"] = cur_max_s
-            chosen_max_stills = int(
-                pr2.slider(
-                    f"📷 Aantal stills in render (max {avail_stills})",
-                    0,
-                    avail_stills,
-                    int(st.session_state["sc_preview_max_stills_slider"]),
-                    1,
-                    key="sc_preview_max_stills_slider",
+                chosen_max_stills = int(
+                    pr2.slider(
+                        f"📷 Aantal stills in render (max {avail_stills})",
+                        min_value=0,
+                        max_value=avail_stills,
+                        step=1,
+                        key="sc_preview_max_stills_slider",
+                    )
                 )
-            )
+            else:
+                chosen_max_stills = int(
+                    pr2.slider(
+                        f"📷 Aantal stills in render (max {avail_stills})",
+                        min_value=0,
+                        max_value=avail_stills,
+                        value=cur_max_s,
+                        step=1,
+                        key="sc_preview_max_stills_slider",
+                    )
+                )
             st.session_state["preview_max_stills"] = chosen_max_stills
             st.session_state["preview_stills_pct"] = int(round(100 * chosen_max_stills / avail_stills))
         else:
@@ -538,7 +566,7 @@ def render_tab_scene_studio(
                 st.rerun()
 
         safe_sc_slug = safe_slug(scope_sc_name or active_sc or "vault")
-        sc_hf_dir = config.EXPORTS_DIR / f"scene_{safe_sc_slug}_hyperframes"
+        sc_hf_dir = config.HYPERFRAMES_STUDIO_DIR
 
         if ab2.button(
             "⚡ Open in HyperFrames Studio",
@@ -560,12 +588,17 @@ def render_tab_scene_studio(
                 still_motion_override=(None if still_motion == "auto" else still_motion),
             )
             st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
-            ok_hf, msg_hf = launch_hyperframes_studio(Path(res_hf["out_dir"]))
-            if ok_hf:
-                st.session_state["last_hyperframes_url"] = msg_hf
-                st.success(f"HyperFrames Studio draait op: {msg_hf}")
+            _render_hyperframes_export_warnings(res_hf)
+            launch_res = launch_hyperframes_studio(Path(res_hf["out_dir"]), return_dict=True)
+            if launch_res.get("ok"):
+                url_hf = str(launch_res.get("url") or launch_res.get("message") or "").strip()
+                port_hf = launch_res.get("port")
+                st.session_state["last_hyperframes_url"] = url_hf
+                st.session_state["last_hyperframes_port"] = port_hf
+                port_suffix = f" (poort {port_hf})" if port_hf else ""
+                st.success(f"HyperFrames Studio draait op: {url_hf}{port_suffix}")
             else:
-                st.info(msg_hf)
+                st.info(str(launch_res.get("message") or "Kon HyperFrames Studio niet starten."))
 
         if ab3.button(
             "🎬 Render via HyperFrames CLI",
@@ -587,6 +620,7 @@ def render_tab_scene_studio(
                 still_motion_override=(None if still_motion == "auto" else still_motion),
             )
             st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
+            _render_hyperframes_export_warnings(res_hf)
             out_hf_mp4 = config.EXPORTS_DIR / f"scene_{safe_sc_slug}_hf.mp4"
             with st.spinner("Deterministische HyperFrames render draaien..."):
                 ok_r, msg_r = render_with_hyperframes_cli(Path(res_hf["out_dir"]), out_hf_mp4)
@@ -597,7 +631,6 @@ def render_tab_scene_studio(
             else:
                 st.info(msg_r)
 
-        hf_rt = detect_hyperframes_runtime()
         if not hf_rt.get("ready"):
             st.caption(
                 "ℹ️ HyperFrames Studio/CLI gebruikt Node.js 22+ — draai eenmalig 'brew install node' "
@@ -605,8 +638,10 @@ def render_tab_scene_studio(
             )
 
         hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
+        hf_port = st.session_state.get("last_hyperframes_port")
         if hf_url:
-            st.caption(f"⚡ Actieve HyperFrames Studio URL: {hf_url}")
+            port_lbl = f" (poort {hf_port})" if hf_port else ""
+            st.caption(f"⚡ Actieve HyperFrames Studio URL{port_lbl}: {hf_url}")
 
         prev_path = st.session_state.get("scene_preview_path")
         if prev_path and Path(prev_path).exists() and st.session_state.get("scene_preview_sig") == preview_sig:

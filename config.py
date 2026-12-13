@@ -37,6 +37,7 @@ STILLS_DIR = VAULT_DIR / "02_stills_keyframes"
 CLIPS_DIR = VAULT_DIR / "03_video_clips" / "uncategorized_broll"
 AUDIO_STEMS_DIR = VAULT_DIR / "04_audio_stems"
 EXPORTS_DIR = VAULT_DIR / "05_exports"
+HYPERFRAMES_STUDIO_DIR = EXPORTS_DIR / "hyperframes_studio"
 
 # Primary music directory is Marc's real 04_audio_stems folder; also discover _music/ if present
 MUSIC_DIR = AUDIO_STEMS_DIR
@@ -66,6 +67,7 @@ def ensure_dirs() -> None:
         CLIPS_DIR,
         AUDIO_STEMS_DIR,
         EXPORTS_DIR,
+        HYPERFRAMES_STUDIO_DIR,
         PROJECTS_DIR,
         CACHE_DIR,
         SEGMENTS_CACHE_DIR,

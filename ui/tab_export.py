@@ -15,6 +15,7 @@ from exporters import (
     push_to_resolve,
 )
 from hyperframes_bridge import (
+    detect_hyperframes_runtime,
     export_hyperframes_project,
     launch_hyperframes_studio,
     render_with_hyperframes_cli,
@@ -26,6 +27,26 @@ from ui_theme import render_banner, render_category_header
 def _safe_slug(name: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (name or "montage").strip())
     return cleaned.strip("_") or "montage"
+
+
+def _render_hyperframes_export_warnings(res_hf: dict[str, Any]) -> None:
+    """Display source-validation warnings/missing files returned by `export_hyperframes_project()`."""
+    warnings = list(res_hf.get("warnings") or [])
+    missing_files = list(res_hf.get("missing_files") or [])
+    err_msg = str(res_hf.get("error") or "").strip()
+    if not warnings and not missing_files and not err_msg:
+        return
+    header = err_msg or f"{len(missing_files)} ontbrekend(e) bronbestand(en) bij HyperFrames-export."
+    detail_lines = warnings[:5] or [
+        f"Clip #{int(m.get('index', 0)) + 1} ({m.get('filename') or m.get('file_id')}): "
+        f"{m.get('expected_path') or m.get('rel_path') or ''}"
+        for m in missing_files[:5]
+    ]
+    extra = max(len(warnings), len(missing_files)) - len(detail_lines)
+    body = "\n".join(f"- {line}" for line in detail_lines)
+    if extra > 0:
+        body += f"\n- … en nog {extra} extra waarschuwing(en)"
+    st.warning(f"⚠️ {header}\n{body}" if body else f"⚠️ {header}")
 
 
 def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | None) -> None:
@@ -186,14 +207,10 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                         e_sec = float(item.get("end_sec") or 0.0)
                         item["duration_sec"] = max(0.1, round(e_sec - s_sec, 4) if e_sec > s_sec else 2.0)
                     hf_clips.append(item)
-                audio_src = (
-                    Path(track["abs_path"])
-                    if track.get("abs_path") and Path(track["abs_path"]).exists()
-                    else None
-                )
+                audio_src = Path(track["abs_path"]) if track.get("abs_path") else None
                 res_hf = export_hyperframes_project(
                     hf_clips,
-                    config.EXPORTS_DIR / f"{safe_name}_{active_key}_hyperframes",
+                    config.HYPERFRAMES_STUDIO_DIR,
                     vault_dir=config.VAULT_DIR,
                     scenes=None,
                     project_name=proj_name,
@@ -203,34 +220,56 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                     audio_src_path=audio_src,
                 )
                 st.session_state["last_hyperframes_dir"] = res_hf["out_dir"]
+                valid_cnt = res_hf.get("valid_clip_count", res_hf.get("clip_count", len(hf_clips)))
+                total_cnt = res_hf.get("clip_count", len(hf_clips))
                 st.success(
-                    f"HyperFrames-project geëxporteerd ({res_hf.get('clip_count', len(hf_clips))} clips, "
+                    f"HyperFrames-project geëxporteerd ({valid_cnt}/{total_cnt} geldige clips, "
                     f"{res_hf.get('scene_count', 1)} scènes): `{res_hf['index_html']}`"
+                )
+                _render_hyperframes_export_warnings(res_hf)
+
+            hf_rt = detect_hyperframes_runtime()
+            if not hf_rt.get("ready"):
+                st.caption(
+                    "ℹ️ HyperFrames Studio/CLI gebruikt Node.js 22+ — draai eenmalig 'brew install node' "
+                    "(of ./install_to_mac_vault.sh). '🎥 Render Directe YouTube Master MP4' werkt altijd direct zonder Node."
                 )
 
             hf_dir = str(st.session_state.get("last_hyperframes_dir") or "").strip()
+            if hf_dir:
+                resolved_hf = Path(hf_dir).expanduser().resolve()
+                if resolved_hf in {config.CATALOG_DIR.resolve(), config.VAULT_DIR.resolve()}:
+                    hf_dir = ""
+            if not hf_dir and (config.HYPERFRAMES_STUDIO_DIR / "index.html").is_file():
+                hf_dir = str(config.HYPERFRAMES_STUDIO_DIR)
             if hf_dir and Path(hf_dir).exists():
                 hf_c1, hf_c2 = st.columns(2)
                 with hf_c1:
                     if st.button("⚡ Open in HyperFrames Studio", use_container_width=True, key="export_open_hf_studio"):
-                        ok_hf, hf_msg = launch_hyperframes_studio(hf_dir)
-                        if ok_hf:
-                            st.session_state["last_hyperframes_url"] = hf_msg
-                            st.success(f"HyperFrames Studio actief op {hf_msg}")
+                        launch_res = launch_hyperframes_studio(Path(hf_dir), return_dict=True)
+                        if launch_res.get("ok"):
+                            url_hf = str(launch_res.get("url") or launch_res.get("message") or "").strip()
+                            port_hf = launch_res.get("port")
+                            st.session_state["last_hyperframes_url"] = url_hf
+                            st.session_state["last_hyperframes_port"] = port_hf
+                            port_suffix = f" (poort {port_hf})" if port_hf else ""
+                            st.success(f"HyperFrames Studio actief op {url_hf}{port_suffix}")
                         else:
-                            st.warning(hf_msg)
+                            st.warning(str(launch_res.get("message") or "Kon HyperFrames Studio niet starten."))
                 with hf_c2:
                     if st.button("🎬 Render via HyperFrames CLI", use_container_width=True, key="export_render_hf_cli"):
                         hf_out_mp4 = config.EXPORTS_DIR / f"{safe_name}_{active_key}_hyperframes.mp4"
                         with st.spinner("Renderen via HyperFrames CLI..."):
-                            ok_cli, cli_msg = render_with_hyperframes_cli(hf_dir, hf_out_mp4)
+                            ok_cli, cli_msg = render_with_hyperframes_cli(Path(hf_dir), hf_out_mp4)
                         if ok_cli:
                             st.success(f"HyperFrames MP4 gerenderd: `{cli_msg}`")
                         else:
                             st.warning(cli_msg)
                 hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
+                hf_port = st.session_state.get("last_hyperframes_port")
                 if hf_url:
-                    st.markdown(f"HyperFrames Studio URL: [{hf_url}]({hf_url})")
+                    port_lbl = f" (poort {hf_port})" if hf_port else ""
+                    st.markdown(f"HyperFrames Studio URL{port_lbl}: [{hf_url}]({hf_url})")
                 st.code(f'cd "{hf_dir}" && npx hyperframes preview', language="bash")
                 st.caption(f"Open `{Path(hf_dir) / 'index.html'}` of werk frame-voor-frame in HyperFrames Studio.")
 

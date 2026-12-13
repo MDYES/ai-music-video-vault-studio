@@ -467,9 +467,31 @@ def _link_or_copy_asset(src_path: Path, dest_path: Path) -> None:
         shutil.copy2(str(src_path), str(dest_path))
 
 
+def _validate_export_target_dir(target_dir: Path, vault_dir: Path) -> None:
+    """Refuse exporting/cleaning into `_catalog/`, the Vault root, or any of their parent directories."""
+    resolved = target_dir.expanduser().resolve()
+    code_dir = Path(__file__).resolve().parent
+    catalog_dir = config.CATALOG_DIR.resolve()
+    cfg_vault_dir = config.VAULT_DIR.resolve()
+    v_dir = vault_dir.expanduser().resolve()
+    forbidden = {
+        code_dir,
+        code_dir.parent,
+        catalog_dir,
+        cfg_vault_dir,
+        v_dir,
+        v_dir / "_catalog",
+    }
+    if resolved in forbidden or resolved in catalog_dir.parents or resolved in code_dir.parents:
+        raise ValueError(
+            f"Ongeldige HyperFrames exportmap '{resolved}': exporteren of opschonen in '_catalog/' "
+            f"of de Vault-root is niet toegestaan. Gebruik bijv. '{config.HYPERFRAMES_STUDIO_DIR}'."
+        )
+
+
 def export_hyperframes_project(
     clips: list[dict[str, Any]],
-    out_dir: Path,
+    out_dir: Path | None = None,
     vault_dir: Path | None = None,
     scenes: list[dict[str, Any]] | None = None,
     project_name: str = "AI_Video_Vault",
@@ -483,7 +505,12 @@ def export_hyperframes_project(
 ) -> dict[str, Any]:
     """Export clips + audio as a full @heygen/hyperframes project (`index.html`, `hyperframes.json`, `compositions/`, `assets/`)."""
     v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
-    target_dir = Path(out_dir).expanduser().resolve()
+    if out_dir is None:
+        default_dir = (v_dir / "05_exports" / "hyperframes_studio") if vault_dir is not None else config.HYPERFRAMES_STUDIO_DIR
+        target_dir = default_dir.expanduser().resolve()
+    else:
+        target_dir = Path(out_dir).expanduser().resolve()
+    _validate_export_target_dir(target_dir, v_dir)
     assets_dir = target_dir / "assets"
     comps_dir = target_dir / "compositions"
     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -884,7 +911,7 @@ def _extract_preview_url_and_port(text: str) -> tuple[str, int | None]:
 
 
 def launch_hyperframes_studio(
-    project_dir: Path,
+    project_dir: Path | None = None,
     port: int = 3173,
     *,
     return_dict: bool = False,
@@ -912,15 +939,19 @@ def launch_hyperframes_studio(
             }
         return ok, message
 
+    p_dir = (
+        Path(project_dir).expanduser().resolve()
+        if project_dir is not None
+        else config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
+    )
     rt = detect_hyperframes_runtime()
     if not rt["ready"]:
         found = f" (gevonden Node {rt['node_version']})" if rt.get("node_version") else ""
         return _finish(
             False,
             f"HyperFrames CLI vereist Node.js 22+{found} — installeer op Mac via: brew install node. "
-            f"Projectbestanden staan al wel klaar in: {project_dir}",
+            f"Projectbestanden staan al wel klaar in: {p_dir}",
         )
-    p_dir = Path(project_dir).expanduser().resolve()
     env = _build_runtime_env(rt)
     cmd_base = _hyperframes_cmd_base(rt)
     target_port = int(port)
@@ -1016,7 +1047,7 @@ def launch_hyperframes_studio(
 
 
 def render_with_hyperframes_cli(
-    project_dir: Path,
+    project_dir: Path | None,
     output_mp4: Path,
     quality: str | None = None,
 ) -> tuple[bool, str]:
@@ -1032,7 +1063,11 @@ def render_with_hyperframes_cli(
             False,
             "HyperFrames render vereist " + " & ".join(missing) + ".",
         )
-    p_dir = Path(project_dir).expanduser().resolve()
+    p_dir = (
+        Path(project_dir).expanduser().resolve()
+        if project_dir is not None
+        else config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()
+    )
     out_p = Path(output_mp4).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
     cmd = [*_hyperframes_cmd_base(rt), "render", "--output", str(out_p)]

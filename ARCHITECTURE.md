@@ -12,12 +12,12 @@ Lokale media-vault en montagestudio voor het synchroniseren, indexeren, analyser
 *Vault-root (`/Users/marc/Documents/ai_music_video_vault/`) bevat de media; `_catalog/` is de Git-repository (`MDYES/ai-music-video-vault-studio`). Lees uitsluitend de module die relevant is voor de huidige taak.*
 
 ### Vault-mappen (bovenliggende root)
-`00_inbox/` (drop-zone + `kling/`, `google_flow/`) · `01_references/` (`characters/`, `environments/`, `style_looks/`) · `02_stills_keyframes/` (stills + `.txt` sidecars) · `03_video_clips/uncategorized_broll/` (clips + `.txt` sidecars) · `04_audio_stems/` (muziek) · `05_exports/` (FCPXML, HyperFrames) · `Open_Video-Vault.command` (launcher -> `:8501`)
+`00_inbox/` (drop-zone + `kling/`, `google_flow/`) · `01_references/` (`characters/`, `environments/`, `style_looks/`) · `02_stills_keyframes/` (stills + `.txt` sidecars) · `03_video_clips/uncategorized_broll/` (clips + `.txt` sidecars) · `04_audio_stems/` (muziek) · `05_exports/` (FCPXML, MP4, `hyperframes_studio/`) · `Open_Video-Vault.command` (launcher -> `:8501`)
 
 ### Code & Data in `_catalog/`
 | Pad (relatief aan `_catalog/`) | Verantwoordelijkheid | Belangrijkste functies / entrypoints |
 | :--- | :--- | :--- |
-| `config.py` | Dynamische Vault/Catalog-paden (`AI_VAULT_DIR`) & mappeninit | `resolve_paths()`, `ensure_dirs()` |
+| `config.py` | Dynamische Vault/Catalog-paden (`AI_VAULT_DIR`, `HYPERFRAMES_STUDIO_DIR`) & mappeninit | `resolve_paths()`, `ensure_dirs()` |
 | `db.py` | SQLite-connectie, iCloud-safe PRAGMAs, migraties, CRUD, backups | `get_conn()`, `fetch_assets()`, `list_scenes()`, `apply_board_layout()`, `find_asset_by_source_or_hash()`, `enrich_asset_prompt_if_better()`, `save_music_track()`, `save_edit_project()`, `load_studio_settings()`, `save_studio_settings()`, `export_agent_manifest()`, `cleanup_uncategorized_cloud_sync_assets()` |
 | `cloud_sync.py` | Dunne facade & CLI-entrypoint voor Kling/Flow sync (re-exporteert publieke API) | `sync_all_sources()`, `reconcile_cloud_items()`, `sync_platform()`, `login_and_sync_all()`, `main()` |
 | `sync_common.py` | Gedeelde Chrome CDP/Playwright-helpers, media-validatie, DB-dedup & sync-runners | `PLATFORM_ADAPTERS`, `register_platform_adapter()`, `reconcile_cloud_items()`, `validate_downloaded_media_file()`, `start_chrome_login()`, `finish_chrome_login()`, `sync_all_sources()`, `run_cli_main()` |
@@ -34,7 +34,7 @@ Lokale media-vault en montagestudio voor het synchroniseren, indexeren, analyser
 | `audio_analyzer.py` | BPM, beats, downbeats, phrases, secties & curves (`librosa` -> pure Python) | `analyze_music_track()`, `sample_curve_at()`, `get_section_at()` |
 | `edit_engine.py`, `still_motion.py` | Muziekgedreven montage-engine, A/B/C takes & Ken Burns/Dolly still-beweging | `EditSettings`, `generate_timeline()`, `generate_abc_takes()`, `choose_cinematic_still_motion()`, `build_ffmpeg_still_filter()` |
 | `preview_renderer.py` | Tijdlijn- & storyboard-preview rendering (`ffmpeg` -> `PyAV` fallback) | `render_timeline_preview()`, `render_storyboard_preview()`, `select_assets_for_preview()` |
-| `hyperframes_bridge.py` | Export (met opschoning, bronvalidatie & `#t=in,out` video-trim), studio-launch & CLI-render van `@heygen/hyperframes` composities | `build_hyperframes_composition_html()`, `export_hyperframes_project()`, `detect_hyperframes_runtime()`, `launch_hyperframes_studio()`, `render_with_hyperframes_cli()` |
+| `hyperframes_bridge.py` | Export naar `05_exports/hyperframes_studio/` (beveiligd tegen `_catalog/` & Vault-root, opschoning, bronvalidatie & `#t=in,out` video-trim), studio-launch & CLI-render | `build_hyperframes_composition_html()`, `export_hyperframes_project()`, `detect_hyperframes_runtime()`, `launch_hyperframes_studio()`, `render_with_hyperframes_cli()` |
 | `exporters/` | DaVinci Resolve FCPXML 1.10 (`fcpxml_exporter.py`) & live bridge (`resolve_bridge.py`) | `export_fcpxml()`, `is_resolve_available()`, `push_to_resolve()` |
 | Runtime-data (gitignored) | `catalog.db`, `catalog.json`, `scenes.json`, `studio_settings.json`, `agent_selection.json`, `cloud_sync_state.json`, `cache/` (`thumbs/`, `segments/`, `mini_previews/`, `mcp_tmp/`), `.sync_profile/`, `chrome_sync_profile/`, `kling_browser_profile/`, `_backups/` | — |
 
