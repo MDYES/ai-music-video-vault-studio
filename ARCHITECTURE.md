@@ -18,7 +18,7 @@ Lokale media-vault en montagestudio voor het synchroniseren, indexeren, analyser
 | Pad (relatief aan `_catalog/`) | Verantwoordelijkheid | Belangrijkste functies / entrypoints |
 | :--- | :--- | :--- |
 | `config.py` | Dynamische Vault/Catalog-paden (`AI_VAULT_DIR`, `HYPERFRAMES_STUDIO_PREFIX`, legacy `HYPERFRAMES_STUDIO_DIR`) & mappeninit | `resolve_paths()`, `build_hyperframes_studio_dir()`, `ensure_dirs()` |
-| `db.py` | SQLite-connectie, iCloud-safe PRAGMAs, migraties, CRUD, backups | `get_conn()`, `fetch_assets()`, `list_scenes()`, `apply_board_layout()`, `find_asset_by_source_or_hash()`, `enrich_asset_prompt_if_better()`, `save_music_track()`, `save_edit_project()`, `load_studio_settings()`, `save_studio_settings()`, `export_agent_manifest()`, `cleanup_uncategorized_cloud_sync_assets()` |
+| `db.py` | SQLite-connectie, iCloud-safe PRAGMAs, migraties, CRUD, backups | `get_conn()`, `fetch_assets()`, `list_scenes()`, `apply_board_layout()`, `find_asset_by_source_or_hash()`, `enrich_asset_prompt_if_better()`, `save_music_track()`, `save_edit_project()`, `load_studio_settings()`, `save_studio_settings()`, `get_scene_story_analysis()`, `save_scene_story_analysis()`, `export_agent_manifest()`, `cleanup_uncategorized_cloud_sync_assets()` |
 | `cloud_sync.py` | Dunne facade & CLI-entrypoint voor Kling/Flow sync (re-exporteert publieke API) | `sync_all_sources()`, `reconcile_cloud_items()`, `sync_platform()`, `login_and_sync_all()`, `main()` |
 | `sync_common.py` | Gedeelde Chrome CDP/Playwright-helpers, media-validatie, DB-dedup & sync-runners | `PLATFORM_ADAPTERS`, `register_platform_adapter()`, `reconcile_cloud_items()`, `validate_downloaded_media_file()`, `start_chrome_login()`, `finish_chrome_login()`, `sync_all_sources()`, `run_cli_main()` |
 | `sync_kling.py` | Kling.ai URL/preset-filters, MCP/payload-parsing, scraping & debug-logging | `extract_kling_assets_from_payloads()`, `is_kling_personal_api_url()`, `extract_kling_work_id_from_url()`, `summarize_intercepted_kling_endpoints()`, `_collect_kling_page_assets()` |
@@ -26,15 +26,16 @@ Lokale media-vault en montagestudio voor het synchroniseren, indexeren, analyser
 | `mcp_importer.py` | Normalisatie, download & import van MCP/cloud payloads en lokale MCP-mappen | `normalize_mcp_items()`, `import_mcp_assets()`, `scan_local_mcp_sources()`, `main()` |
 | `ingest.py` | Lokale scan van `~/Downloads`, `00_inbox/` & ongeregistreerde Vault-mappen | `run_full_scan()`, `run_ingest()`, `scan_vault_untracked_files()`, `calculate_sha256()`, `get_video_metadata()`, `parse_prompt_insights()` |
 | `studio_ui.py` | Streamlit entrypoint & 5-tab navigatie (`vault`, `scene_studio`, `music`, `director`, `export`) | `main()` |
-| `ui/state.py`, `ui/sidebar.py` | Session state, instellingen-persistentie, filters, scan- & sync-controls | `init_session_state()`, `persist_now()`, `render_sidebar()`, `render_cloud_sync_panel()`, `render_scanner_controls()` |
-| `ui/tab_*.py` | 5 pagina-modules (`storyboard`, `scene_studio` zonder ruwe HF-export, `music`, `director` met "Bewerken in HyperFrames Studio" + live Take-sync op actuele `settings_dict`/scènefilters/audio-bereik met behoud van handmatige slot-locks & opt-in filterstijl, `export` met actieve Regisseur-Take uit session/SQLite) | `render_tab_storyboard()`, `render_tab_scene_studio()`, `render_tab_music()`, `render_tab_director()`, `compute_director_config_signature()`, `resolve_active_director_take_from_state()`, `sync_active_director_take_for_export()`, `export_director_take_to_hyperframes()`, `render_tab_export()` |
+| `ui/state.py`, `ui/sidebar.py` | Session state, instellingen-persistentie (incl. `effect_studio` via `studio_settings`), filters, scan- & sync-controls | `init_session_state()`, `persist_now()`, `render_sidebar()`, `render_cloud_sync_panel()`, `render_scanner_controls()` |
+| `ui/tab_*.py` | 5 pagina-modules (`storyboard`, `scene_studio` met `storyboard_arc` & `actual_content_note`, `music`, `director` met `📖 Verhaallijn & Storyboard`, `🎛️ Effect Studio`-popover, auto-save naar `edit_projects` + `studio_settings` vóór HyperFrames-export, live Take-sync met behoud van slot-locks, `export` incl. HyperFrames CLI-render & directe videopreview) | `render_tab_storyboard()`, `render_tab_scene_studio()`, `render_tab_music()`, `render_tab_director()`, `compute_director_config_signature()`, `resolve_active_director_take_from_state()`, `sync_active_director_take_for_export()`, `export_director_take_to_hyperframes()`, `render_tab_export()` |
 | `ui_theme.py`, `drag_sorter.py` | CSS-thema & Python-bridge voor `components/drag_sorter/index.html` | `inject_theme()`, `render_hyperframes_nle_studio()`, `render_drag_board()`, `render_scene_clip_sorter()` |
 | `media_server.py` | Lokale `ThreadingHTTPServer` met HTTP Range streaming voor NLE-monitor | `ensure_media_server()`, `get_media_url()`, `stop_media_server()` |
 | `video_analyzer.py` | Motion-energy, helderheid, kleur, thumbnails & mini-previews (`cv2` -> `PyAV`) | `analyze_media_asset()`, `get_or_create_thumbnail_b64()`, `get_or_create_mini_preview_b64()` |
+| `story_analyzer.py` | Narratieve scène-/storyboard-analyse (Gemini JSON + lokale fallback), beat-ordening, mismatch-mute & Kling gap-prompts | `compute_story_content_hash()`, `build_asset_story_text()`, `analyze_scene_story()` |
 | `audio_analyzer.py` | BPM, beats, downbeats, phrases, secties & curves (`librosa` -> pure Python) | `analyze_music_track()`, `sample_curve_at()`, `get_section_at()` |
-| `edit_engine.py`, `still_motion.py` | Muziekgedreven montage-engine, A/B/C takes & Ken Burns/Dolly still-beweging | `EditSettings`, `generate_timeline()`, `generate_abc_takes()`, `choose_cinematic_still_motion()`, `build_ffmpeg_still_filter()` |
+| `edit_engine.py`, `still_motion.py` | Muziek- & verhaallijn-gedreven montage-engine (beat-ordening, story-mutes, gap-placeholders), A/B/C takes & Ken Burns/Dolly still-beweging | `EditSettings`, `select_director_pools()`, `generate_timeline()`, `generate_abc_takes()`, `choose_cinematic_still_motion()`, `build_ffmpeg_still_filter()` |
 | `preview_renderer.py` | Tijdlijn- & storyboard-preview rendering (`ffmpeg` -> `PyAV` fallback) | `render_timeline_preview()`, `render_storyboard_preview()`, `select_assets_for_preview()` |
-| `hyperframes_bridge.py` | Export van Director-timelines (`slots`, max 3 clips/subcompositie via `MAX_CLIPS_PER_SUBCOMPOSITION=3`, `v3_flashes` overlay `z-index:20`, DB-verrijking via `db.py`, herhaalde `v1_file_id` + `v1_speed`, `#t=in,out` video/audio, `:root` vars `--bpm`/`--strobe-intensity`/`--beat-zoom`, opt-in filter-/stroboscoopstijlen standaard `none` puur EDL, unieke `05_exports/hf_studio_<timestamp>/` map per auto-export met veilige opschoning van oudere `hf_studio_*` + legacy `hyperframes_studio`, `.hyperframes/` cache-opruiming & `?v=` + `#project/hf_studio_<timestamp>` preview-URL), studio-launch & CLI-render | `MAX_CLIPS_PER_SUBCOMPOSITION`, `STROBE_STYLES`, `build_hyperframes_composition_html()`, `export_hyperframes_project()`, `resolve_hyperframes_project_dir()`, `build_hyperframes_preview_command()`, `detect_hyperframes_runtime()`, `launch_hyperframes_studio()`, `render_with_hyperframes_cli()` |
+| `hyperframes_bridge.py` | Export van Director-timelines (`slots`, max 3 clips/subcompositie via `MAX_CLIPS_PER_SUBCOMPOSITION=3`, max `MAX_V3_FLASHES_PER_EXPORT=30` energieke `v3_flashes` overlay `z-index:20`, DB-verrijking via `db.py`, herhaalde `v1_file_id` + `v1_speed`, `#t=in,out` video/audio, lichte `<video muted playsinline preload="metadata">` + GPU `.clip` layers, `hf-gap-card` storyboard-titelkaarten, GPU-vriendelijke PNG/CSS Effect Studio overlays op `1280x720` preview tenzij `render_full_res=True`, unieke `05_exports/hf_studio_<timestamp>/` map), studio-launch & CLI-render naar `05_exports/` met Vault-registratie | `MAX_CLIPS_PER_SUBCOMPOSITION`, `MAX_V3_FLASHES_PER_EXPORT`, `PREVIEW_STAGE_WIDTH`, `PREVIEW_STAGE_HEIGHT`, `STROBE_STYLES`, `EFFECT_STUDIO_CATALOG`, `default_effect_studio_config()`, `normalize_effect_studio()`, `get_active_effect_studio_keys()`, `count_active_effects()`, `build_hyperframes_composition_html()`, `export_hyperframes_project()`, `resolve_hyperframes_project_dir()`, `build_hyperframes_preview_command()`, `detect_hyperframes_runtime()`, `launch_hyperframes_studio()`, `build_hyperframes_render_output_path()`, `register_hyperframes_render_in_vault()`, `render_with_hyperframes_cli()` |
 | `exporters/` | DaVinci Resolve FCPXML 1.10 (`fcpxml_exporter.py`) & live bridge (`resolve_bridge.py`) | `export_fcpxml()`, `is_resolve_available()`, `push_to_resolve()` |
 | Runtime-data (gitignored) | `catalog.db`, `catalog.json`, `scenes.json`, `studio_settings.json`, `agent_selection.json`, `cloud_sync_state.json`, `cache/` (`thumbs/`, `segments/`, `mini_previews/`, `mcp_tmp/`), `.sync_profile/`, `chrome_sync_profile/`, `kling_browser_profile/`, `_backups/` | — |
 
@@ -58,7 +59,7 @@ CREATE TABLE IF NOT EXISTS media_assets (
     avg_brightness REAL,                dominant_color TEXT DEFAULT '',       still_motion_preset TEXT DEFAULT 'auto',
     analyzed_at TEXT DEFAULT '',        preview_muted INTEGER DEFAULT 0,
     source_id TEXT DEFAULT '',          source_url TEXT DEFAULT '',           -- Index: idx_media_assets_source_id
-    asset_origin TEXT DEFAULT ''
+    asset_origin TEXT DEFAULT '',       actual_content_note TEXT DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_file_hash ON media_assets(file_hash) WHERE file_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_media_assets_source_id ON media_assets(source_id) WHERE source_id IS NOT NULL AND source_id != '';
@@ -90,6 +91,12 @@ CREATE TABLE IF NOT EXISTS studio_settings (
 
 CREATE TABLE IF NOT EXISTS ignored_remote_assets (
     remote_key TEXT PRIMARY KEY,        source TEXT DEFAULT '',               created_at TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS scene_story_analysis (
+    scene_key TEXT PRIMARY KEY,         content_hash TEXT DEFAULT '',         storyboard_text TEXT DEFAULT '',
+    scene_text TEXT DEFAULT '',         beats_json TEXT DEFAULT '[]',         assignments_json TEXT DEFAULT '[]',
+    muted_json TEXT DEFAULT '[]',       gaps_json TEXT DEFAULT '[]',          updated_at TEXT DEFAULT ''
 );
 ```
 

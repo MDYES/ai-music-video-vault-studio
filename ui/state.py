@@ -12,6 +12,7 @@ import streamlit as st
 import config
 import db
 from edit_engine import settings_from_preset
+from hyperframes_bridge import default_effect_studio_config, normalize_effect_studio
 from still_motion import STILL_MOTION_PROFILES
 
 STUDIO_PAGES: list[tuple[str, str]] = [
@@ -69,6 +70,7 @@ def collect_persistable_settings() -> dict[str, Any]:
         "preview_res_key": st.session_state.get("preview_res_key", "640x360"),
         "board_tile_size": st.session_state.get("board_tile_size", "large"),
         "auto_sync_on_startup": bool(st.session_state.get("auto_sync_on_startup", False)),
+        "effect_studio": copy.deepcopy(normalize_effect_studio(st.session_state.get("effect_studio"))),
         "tile_size_v2_default": True,
         "strobe_default_v2": True,
     }
@@ -115,6 +117,7 @@ def init_session_state(conn=None) -> None:
         "last_hyperframes_dir": str(config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()),
         "last_hyperframes_url": "",
         "last_hyperframes_port": None,
+        "effect_studio": default_effect_studio_config(),
         "project_name": "AI_Music_Video_01",
         "export_format_key": "yt_4k_24",
         "cols_per_row": 3,
@@ -179,6 +182,8 @@ def init_session_state(conn=None) -> None:
                 st.session_state["preview_res_key"] = "640x360"
             if st.session_state.get("preview_still_motion") != "auto" and st.session_state.get("preview_still_motion") not in STILL_MOTION_PROFILES:
                 st.session_state["preview_still_motion"] = "auto"
+            if isinstance(saved.get("effect_studio"), dict):
+                st.session_state["effect_studio"] = normalize_effect_studio(saved["effect_studio"])
             if isinstance(saved.get("settings_dict"), dict):
                 merged = settings_from_preset(st.session_state.get("active_preset", "alchemist_auto")).to_dict()
                 merged.update(saved["settings_dict"])

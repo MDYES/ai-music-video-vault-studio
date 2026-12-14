@@ -22,6 +22,7 @@ except ImportError:
 
 import config
 import db
+import story_analyzer
 from edit_engine import (
     PRESETS,
     EditSettings,
@@ -35,9 +36,14 @@ from edit_engine import (
     validate_timeline_scene_membership,
 )
 from hyperframes_bridge import (
+    EFFECT_STUDIO_CATALOG,
     STROBE_STYLES,
+    count_active_effects,
+    default_effect_studio_config,
     export_hyperframes_project,
+    get_active_effect_studio_keys,
     launch_hyperframes_studio,
+    normalize_effect_studio,
 )
 from preview_renderer import render_timeline_preview
 from still_motion import STILL_MOTION_PROFILES
@@ -172,6 +178,97 @@ def resolve_director_scope(
     return db.order_assets_by_scene_sorter(assets_src, scene_list, include_unassigned=True), "vault", ""
 
 
+def _get_active_story_state(
+    conn,
+    session_state: Any,
+    pool_choice: str,
+    target_scene_name: str,
+    scene_list: list[dict[str, Any]],
+) -> tuple[str, str, str, dict[str, Any] | None, set[str], set[str], bool, bool]:
+    """Resolve active scene_key, scene/storyboard texts, cached story analysis, and manual overrides."""
+    clean_scene = str(target_scene_name or "").strip()
+    scene_key = clean_scene if clean_scene else (str(pool_choice or "").strip() or "__vault__")
+
+    if clean_scene:
+        matched_sc = next((sc for sc in (scene_list or []) if str(sc.get("name") or "").strip() == clean_scene), None)
+        scene_text = str((matched_sc or {}).get("notes") or "")
+    else:
+        scene_text = "\n".join(
+            f"{sc.get('name', '')}: {sc.get('notes', '')}".strip()
+            for sc in (scene_list or [])
+            if str(sc.get("notes") or "").strip()
+        )
+
+    storyboard_text = str(session_state.get("storyboard_arc") or "").strip()
+    if not storyboard_text and conn is not None:
+        try:
+            loaded_cfg = db.load_studio_settings(conn)
+            storyboard_text = str(loaded_cfg.get("storyboard_arc") or "").strip()
+            if storyboard_text:
+                session_state["storyboard_arc"] = storyboard_text
+        except Exception:
+            pass
+
+    analyses_cache = session_state.get("director_story_analyses")
+    if not isinstance(analyses_cache, dict):
+        analyses_cache = {}
+        session_state["director_story_analyses"] = analyses_cache
+    analysis = analyses_cache.get(scene_key)
+    if analysis is None and conn is not None:
+        try:
+            stored = db.get_scene_story_analysis(conn, scene_key)
+            if stored:
+                analysis = {
+                    "scene_key": scene_key,
+                    "content_hash": stored.get("content_hash", ""),
+                    "beats": stored.get("beats", []),
+                    "assignments": stored.get("assignments", []),
+                    "muted": stored.get("muted", []),
+                    "gaps": stored.get("gaps", []),
+                    "cached": True,
+                    "engine": "cache",
+                    "updated_at": stored.get("updated_at", ""),
+                }
+                analyses_cache[scene_key] = analysis
+        except Exception:
+            pass
+
+    unmuted_map = session_state.get("story_manual_unmuted_by_scene")
+    if not isinstance(unmuted_map, dict):
+        unmuted_map = {}
+        session_state["story_manual_unmuted_by_scene"] = unmuted_map
+    manual_unmuted_ids = {
+        str(x).strip()
+        for x in (unmuted_map.get(scene_key) or [])
+        if str(x or "").strip()
+    }
+
+    muted_map = session_state.get("story_manual_muted_by_scene")
+    if not isinstance(muted_map, dict):
+        muted_map = {}
+        session_state["story_manual_muted_by_scene"] = muted_map
+    manual_muted_ids = {
+        str(x).strip()
+        for x in (muted_map.get(scene_key) or [])
+        if str(x or "").strip()
+    }
+
+    s_dict = session_state.get("settings_dict") if isinstance(session_state.get("settings_dict"), dict) else {}
+    allow_muted_as_flashes = bool(s_dict.get("allow_muted_as_flashes", True))
+    include_story_gaps = bool(s_dict.get("include_story_gaps", False))
+
+    return (
+        scene_key,
+        scene_text,
+        storyboard_text,
+        analysis if isinstance(analysis, dict) else None,
+        manual_unmuted_ids,
+        manual_muted_ids,
+        allow_muted_as_flashes,
+        include_story_gaps,
+    )
+
+
 def build_fresh_director_timeline(
     conn,
     pool_choice: str,
@@ -185,8 +282,23 @@ def build_fresh_director_timeline(
     filtered_ids: set[str] | None = None,
     locked_slots: dict[int, Any] | None = None,
     analyze_missing: bool = True,
+    story_analysis: dict[str, Any] | None = None,
+    manual_unmuted_ids: set[str] | None = None,
+    manual_muted_ids: set[str] | None = None,
+    allow_muted_as_flashes: bool | None = None,
+    include_story_gaps: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], str, str]:
     """Always query fresh assets/scenes from SQLite for ``pool_choice``, build a fresh timeline, and validate scene membership."""
+    eff_allow_muted_flashes = (
+        bool(getattr(settings, "allow_muted_as_flashes", True))
+        if allow_muted_as_flashes is None
+        else bool(allow_muted_as_flashes)
+    )
+    eff_include_gaps = (
+        bool(getattr(settings, "include_story_gaps", False))
+        if include_story_gaps is None
+        else bool(include_story_gaps)
+    )
     fresh_all = db.fetch_assets(conn)
     fresh_scenes = db.list_scenes(conn)
     fresh_scoped, fresh_mode, fresh_scene_name = resolve_director_scope(
@@ -199,6 +311,10 @@ def build_fresh_director_timeline(
         exclude_muted=exclude_muted,
         allow_cross_scene_stills=allow_cross_scene_stills,
         target_scene_name=fresh_scene_name,
+        story_analysis=story_analysis,
+        manual_unmuted_ids=manual_unmuted_ids,
+        manual_muted_ids=manual_muted_ids,
+        allow_muted_as_flashes=eff_allow_muted_flashes,
     )
     if analyze_missing and fresh_pools["active_pool"]:
         missing = [a for a in fresh_pools["active_pool"] if not a.get("analyzed_at")]
@@ -215,6 +331,10 @@ def build_fresh_director_timeline(
                 exclude_muted=exclude_muted,
                 allow_cross_scene_stills=allow_cross_scene_stills,
                 target_scene_name=fresh_scene_name,
+                story_analysis=story_analysis,
+                manual_unmuted_ids=manual_unmuted_ids,
+                manual_muted_ids=manual_muted_ids,
+                allow_muted_as_flashes=eff_allow_muted_flashes,
             )
 
     if not fresh_pools["active_pool"]:
@@ -225,7 +345,11 @@ def build_fresh_director_timeline(
 
     allowed_pool_ids = {
         str(a.get("file_id") or "").strip()
-        for a in (*fresh_pools["active_pool"], *fresh_pools["strobe_stills"])
+        for a in (
+            *fresh_pools["active_pool"],
+            *fresh_pools["strobe_stills"],
+            *fresh_pools.get("muted_flash_candidates", []),
+        )
         if str(a.get("file_id") or "").strip()
     }
     filtered_locked: dict[int, Any] | None = None
@@ -242,8 +366,12 @@ def build_fresh_director_timeline(
                     pass
         filtered_locked = clean_locked or None
 
+    timeline_input_pool = [
+        *fresh_pools["active_pool"],
+        *fresh_pools.get("muted_flash_candidates", []),
+    ]
     tl = generate_timeline(
-        fresh_pools["active_pool"],
+        timeline_input_pool,
         track,
         settings,
         locked_slots=filtered_locked,
@@ -251,6 +379,11 @@ def build_fresh_director_timeline(
         exclude_muted=exclude_muted,
         audio_start_sec=audio_start_sec,
         audio_end_sec=audio_end_sec,
+        story_analysis=story_analysis,
+        manual_unmuted_ids=manual_unmuted_ids,
+        manual_muted_ids=manual_muted_ids,
+        allow_muted_as_flashes=eff_allow_muted_flashes,
+        include_story_gaps=eff_include_gaps,
     )
     tl["scene_name"] = fresh_scene_name
     tl["pool_choice"] = pool_choice
@@ -265,6 +398,11 @@ def build_fresh_director_timeline(
         exclude_muted=exclude_muted,
         allow_cross_scene_stills=allow_cross_scene_stills,
         filtered_ids=filtered_ids if fresh_mode == "filtered" else None,
+        story_hash=str((story_analysis or {}).get("content_hash") or ""),
+        manual_unmuted_ids=manual_unmuted_ids,
+        manual_muted_ids=manual_muted_ids,
+        allow_muted_as_flashes=eff_allow_muted_flashes,
+        include_story_gaps=eff_include_gaps,
     )
     fresh_assets_by_id = {a["file_id"]: a for a in fresh_all}
     if fresh_mode == "scene" and fresh_scene_name:
@@ -356,8 +494,13 @@ def compute_director_config_signature(
     exclude_muted: bool,
     allow_cross_scene_stills: bool,
     filtered_ids: set[str] | None = None,
+    story_hash: str = "",
+    manual_unmuted_ids: set[str] | None = None,
+    manual_muted_ids: set[str] | None = None,
+    allow_muted_as_flashes: bool = True,
+    include_story_gaps: bool = False,
 ) -> str:
-    """Return a deterministic SHA-1 fingerprint of live Director settings, scene filters, and audio range."""
+    """Return a deterministic SHA-1 fingerprint of live Director settings, scene filters, story state, and audio range."""
     payload: dict[str, Any] = {
         "track_id": str(track_id or ""),
         "audio_start_sec": round(float(audio_start_sec), 2),
@@ -366,6 +509,11 @@ def compute_director_config_signature(
         "exclude_muted": bool(exclude_muted),
         "allow_cross_scene_stills": bool(allow_cross_scene_stills),
         "settings": settings.to_dict(),
+        "story_hash": str(story_hash or ""),
+        "story_unmuted": sorted(str(x) for x in (manual_unmuted_ids or set()) if str(x or "").strip()),
+        "story_muted": sorted(str(x) for x in (manual_muted_ids or set()) if str(x or "").strip()),
+        "allow_muted_as_flashes": bool(allow_muted_as_flashes),
+        "include_story_gaps": bool(include_story_gaps),
     }
     if filtered_ids is not None:
         payload["filtered_ids"] = sorted(str(fid) for fid in filtered_ids if str(fid or "").strip())
@@ -427,11 +575,13 @@ def format_shotlist_diversity_line(
     still_types = ("image", "still", "photo")
     used_v1_videos = {
         s["v1_file_id"] for s in slots
-        if str(s.get("v1_media_type") or "").strip().lower() not in still_types
+        if not s.get("is_gap_placeholder")
+        and str(s.get("v1_media_type") or "").strip().lower() not in still_types
     }
     used_v1_stills = {
         s["v1_file_id"] for s in slots
-        if str(s.get("v1_media_type") or "").strip().lower() in still_types
+        if not s.get("is_gap_placeholder")
+        and str(s.get("v1_media_type") or "").strip().lower() in still_types
     }
     return (
         f"Scène-pool: {int(pool_videos)} video's + {int(pool_stills)} stills actief "
@@ -1041,6 +1191,8 @@ def sync_manual_slot_edits_into_take(
         locked_map = dict(session_state.get("locked_slots") or {})
         for idx in range(len(tl_out.get("slots") or [])):
             cur_slot = tl_out["slots"][idx]
+            if cur_slot.get("is_gap_placeholder"):
+                continue
             cur_fid = str(cur_slot.get("v1_file_id") or "").strip()
             pick_key = f"slot_pick_{take_key}_{idx}"
             if pick_key in session_state:
@@ -1154,6 +1306,16 @@ def sync_active_director_take_for_export(
     )
     if not live_scene_name and fallback_scene_name and live_scope_mode == "scene":
         live_scene_name = str(fallback_scene_name).strip()
+    (
+        _,
+        _,
+        _,
+        live_story_analysis,
+        live_story_unmuted,
+        live_story_muted,
+        live_allow_muted_flashes,
+        live_include_gaps,
+    ) = _get_active_story_state(conn, session_state, live_pool_choice, live_scene_name, fresh_scenes)
     live_pools = select_director_pools(
         scoped_assets=live_scoped,
         all_assets=fresh_all,
@@ -1161,10 +1323,18 @@ def sync_active_director_take_for_export(
         exclude_muted=live_exclude_muted,
         allow_cross_scene_stills=live_allow_cross,
         target_scene_name=live_scene_name,
+        story_analysis=live_story_analysis,
+        manual_unmuted_ids=live_story_unmuted,
+        manual_muted_ids=live_story_muted,
+        allow_muted_as_flashes=live_allow_muted_flashes,
     )
     allowed_pool_ids = {
         str(a.get("file_id") or "").strip()
-        for a in (*live_pools["active_pool"], *live_pools["strobe_stills"])
+        for a in (
+            *live_pools["active_pool"],
+            *live_pools["strobe_stills"],
+            *live_pools.get("muted_flash_candidates", []),
+        )
         if str(a.get("file_id") or "").strip()
     }
     session_state["director_active_pool_choice"] = live_pool_choice
@@ -1184,6 +1354,11 @@ def sync_active_director_take_for_export(
         exclude_muted=live_exclude_muted,
         allow_cross_scene_stills=live_allow_cross,
         filtered_ids=filtered_ids if is_filtered_mode else None,
+        story_hash=str((live_story_analysis or {}).get("content_hash") or ""),
+        manual_unmuted_ids=live_story_unmuted,
+        manual_muted_ids=live_story_muted,
+        allow_muted_as_flashes=live_allow_muted_flashes,
+        include_story_gaps=live_include_gaps,
     )
 
     existing_tl, live_take_key, _, _ = resolve_active_director_take_from_state(
@@ -1206,7 +1381,7 @@ def sync_active_director_take_for_export(
         tl_slot_ids = {
             str(s.get("v1_file_id") or s.get("file_id") or "").strip()
             for s in (existing_tl.get("slots") or [])
-            if isinstance(s, dict)
+            if isinstance(s, dict) and not s.get("is_gap_placeholder")
         }
         tl_flash_ids = {
             str(vf.get("file_id") or "").strip()
@@ -1280,6 +1455,11 @@ def sync_active_director_take_for_export(
         filtered_ids=filtered_ids,
         locked_slots=merged_locked or None,
         analyze_missing=analyze_missing,
+        story_analysis=live_story_analysis,
+        manual_unmuted_ids=live_story_unmuted,
+        manual_muted_ids=live_story_muted,
+        allow_muted_as_flashes=live_allow_muted_flashes,
+        include_story_gaps=live_include_gaps,
     )
     regen_allowed_ids = {
         str(a.get("file_id") or "").strip()
@@ -1334,6 +1514,7 @@ def export_director_take_to_hyperframes(
     strobe_style: str = "none",
     strobe_intensity: float = 0.75,
     beat_zoom: float = 1.06,
+    effect_studio: dict[str, Any] | None = None,
     launch: bool = True,
 ) -> dict[str, Any]:
     """Export the active Director Take to a fresh timestamped HyperFrames studio folder (or explicit `out_dir`) and optionally launch Studio."""
@@ -1362,6 +1543,7 @@ def export_director_take_to_hyperframes(
         strobe_style=strobe_style,
         strobe_intensity=strobe_intensity,
         beat_zoom=beat_zoom,
+        effect_studio=effect_studio,
     )
     exported_dir = Path(export_res["out_dir"])
     launch_ok = False
@@ -1378,6 +1560,8 @@ def export_director_take_to_hyperframes(
         "take_key": take_key,
         "project_name": export_name,
         "strobe_style": export_res.get("strobe_style", strobe_style),
+        "effect_studio": export_res.get("effect_studio"),
+        "active_effects": list(export_res.get("active_effects") or []),
         "export_version": export_res.get("export_version", ""),
     }
 
@@ -1480,6 +1664,17 @@ def render_tab_director(
         st.session_state["director_exclude_muted"] = bool(excl_muted)
         st.session_state["director_allow_cross_scene_stills"] = bool(allow_cross_scene_stills)
 
+        (
+            story_scene_key,
+            story_scene_text,
+            story_board_text,
+            active_story_analysis,
+            story_manual_unmuted,
+            story_manual_muted,
+            story_allow_muted_flashes,
+            story_include_gaps,
+        ) = _get_active_story_state(conn, st.session_state, pool_choice, target_scene_name, scene_list)
+
         pools = select_director_pools(
             scoped_assets=scoped_raw,
             all_assets=all_assets,
@@ -1487,11 +1682,16 @@ def render_tab_director(
             exclude_muted=excl_muted,
             allow_cross_scene_stills=allow_cross_scene_stills,
             target_scene_name=target_scene_name,
+            story_analysis=active_story_analysis,
+            manual_unmuted_ids=story_manual_unmuted,
+            manual_muted_ids=story_manual_muted,
+            allow_muted_as_flashes=story_allow_muted_flashes,
         )
         active_pool = pools["active_pool"]
         scene_own_stills = pools["scene_own_stills"]
         strobe_stills = pools["strobe_stills"]
         muted_skipped = pools["muted_skipped"]
+        story_muted_skipped = pools.get("story_muted_skipped", 0)
         muted_stills_skipped = pools["muted_stills_skipped"]
         if scene_switched:
             st.info(
@@ -1502,14 +1702,125 @@ def render_tab_director(
         n_v = sum(1 for a in active_pool if a.get("media_type") != "image")
         n_i = len(scene_own_stills)
         m_txt = f" • 🔇 {muted_skipped} gemute overgeslagen" if muted_skipped else ""
+        sm_txt = f" • 📖 {story_muted_skipped} verhaallijn-mute" if story_muted_skipped else ""
         stills_scope_txt = (
             f"Stills voor Strobe (Vault-breed): **⚡ {len(strobe_stills)}**"
             if (scope_mode == "vault" or allow_cross_scene_stills)
             else f"Eigen stills voor Strobe: **⚡ {len(strobe_stills)}**"
         )
         st.caption(
-            f"Beschikbaar in gekozen bron: **🎬 {n_v} videoclips • 📷 {n_i} foto-stills{m_txt}** · {stills_scope_txt}"
+            f"Beschikbaar in gekozen bron: **🎬 {n_v} videoclips • 📷 {n_i} foto-stills{m_txt}{sm_txt}** · {stills_scope_txt}"
         )
+
+        with st.expander("📖 Verhaallijn & Storyboard", expanded=bool(active_story_analysis)):
+            st_c1, st_c2, st_c3 = st.columns([1.4, 1.1, 1.8])
+            run_story_btn = st_c1.button(
+                "🔍 Analyseer Verhaallijn",
+                key=f"btn_analyze_story_{story_scene_key}",
+                use_container_width=True,
+            )
+            force_reanalyze = st_c2.checkbox(
+                "Forceer heranalyse",
+                value=False,
+                key=f"chk_force_story_{story_scene_key}",
+            )
+            new_include_gaps = st_c3.toggle(
+                "Zet hiaten als storyboard-kaarten op de tijdlijn",
+                value=bool(st.session_state.get("settings_dict", {}).get("include_story_gaps", False)),
+                key=f"tgl_story_gaps_{story_scene_key}",
+            )
+            new_allow_muted_flashes = st.checkbox(
+                "⚡ Gemute high-energy clips wel toestaan als abstracte V3 flashes",
+                value=bool(st.session_state.get("settings_dict", {}).get("allow_muted_as_flashes", True)),
+                key=f"chk_story_muted_flashes_{story_scene_key}",
+            )
+            if isinstance(st.session_state.get("settings_dict"), dict):
+                st.session_state["settings_dict"]["include_story_gaps"] = bool(new_include_gaps)
+                st.session_state["settings_dict"]["allow_muted_as_flashes"] = bool(new_allow_muted_flashes)
+
+            if run_story_btn:
+                with st.spinner("📖 Verhaallijn en clips analyseren..."):
+                    ana_conn = db.get_conn()
+                    try:
+                        fresh_story_res = story_analyzer.analyze_scene_story(
+                            ana_conn,
+                            story_scene_key,
+                            story_scene_text,
+                            story_board_text,
+                            scoped_raw,
+                            force=bool(force_reanalyze),
+                        )
+                    finally:
+                        ana_conn.close()
+                st.session_state.setdefault("director_story_analyses", {})[story_scene_key] = fresh_story_res
+                active_story_analysis = fresh_story_res
+                st.toast(
+                    f"✅ Verhaallijn geanalyseerd ({len(fresh_story_res.get('beats') or [])} beats, "
+                    f"{len(fresh_story_res.get('gaps') or [])} hiaten)."
+                )
+                st.rerun()
+
+            if active_story_analysis:
+                beats_list = active_story_analysis.get("beats") or []
+                if beats_list:
+                    st.markdown("**Verhaalstappen (Beats)**")
+                    for b in beats_list:
+                        st.caption(
+                            f"**{b.get('beat_idx')}. {b.get('title', '')}** "
+                            f"(`{b.get('expected_camera', 'medium')}`) — {b.get('summary', '')}"
+                        )
+
+                scoped_by_id = {str(a.get("file_id") or ""): a for a in scoped_raw}
+                ai_muted_list = active_story_analysis.get("muted") or []
+                ai_muted_ids_set = {str(m.get("file_id") or "") for m in ai_muted_list if m.get("file_id")}
+                if ai_muted_list:
+                    st.markdown("**Gemute fragmenten (inhoud botst met scènetekst)**")
+                    cur_unmuted = set(story_manual_unmuted)
+                    for m in ai_muted_list:
+                        m_fid = str(m.get("file_id") or "")
+                        m_name = str((scoped_by_id.get(m_fid) or {}).get("filename") or m_fid)
+                        m_reason = str(m.get("reason") or "")
+                        unmute_on = st.checkbox(
+                            f"Mute opheffen: {m_name} — {m_reason}",
+                            value=(m_fid in cur_unmuted),
+                            key=f"chk_unmute_{story_scene_key}_{m_fid}",
+                        )
+                        if unmute_on:
+                            cur_unmuted.add(m_fid)
+                        else:
+                            cur_unmuted.discard(m_fid)
+                    st.session_state.setdefault("story_manual_unmuted_by_scene", {})[story_scene_key] = sorted(cur_unmuted)
+
+                active_override_opts = [
+                    str(a.get("file_id") or "")
+                    for a in scoped_raw
+                    if str(a.get("file_id") or "") not in ai_muted_ids_set
+                ]
+                if active_override_opts:
+                    cur_manual_muted = [fid for fid in story_manual_muted if fid in active_override_opts]
+                    picked_manual_muted = st.multiselect(
+                        "Extra clips handmatig muten voor deze scène",
+                        active_override_opts,
+                        default=cur_manual_muted,
+                        format_func=lambda fid: str((scoped_by_id.get(fid) or {}).get("filename") or fid),
+                        key=f"ms_manual_mute_{story_scene_key}",
+                    )
+                    st.session_state.setdefault("story_manual_muted_by_scene", {})[story_scene_key] = list(picked_manual_muted)
+
+                gaps_list = active_story_analysis.get("gaps") or []
+                if gaps_list:
+                    st.markdown("**Ontdekte Hiaten (Ontbrekende shots)**")
+                    for g_i, g in enumerate(gaps_list, start=1):
+                        st.caption(
+                            f"**Hiaat #{g_i}** (na beat {g.get('after_beat_idx', 0)} · "
+                            f"~{g.get('suggested_duration_sec', 5)}s): {g.get('missing_action', '')}"
+                        )
+                        st.code(str(g.get("suggested_kling_prompt") or ""), language=None)
+            else:
+                st.caption(
+                    "Nog geen verhaallijn-analyse gedraaid voor deze scène. "
+                    "Klik op **🔍 Analyseer Verhaallijn** om beats, mismatch-mutes en ontbrekende Kling/Flow-prompts te berekenen."
+                )
 
         if scope_mode == "scene" and len(scene_own_stills) == 0 and not allow_cross_scene_stills:
             extra_muted = (
@@ -1855,6 +2166,7 @@ def render_tab_director(
             )
 
         frag_pool_choice = str(st.session_state.get("director_active_pool_choice") or pool_choice)
+        frag_scene_name = str(st.session_state.get("director_active_scene_name") or target_scene_name)
         frag_excl_muted = bool(st.session_state.get("director_exclude_muted", excl_muted))
         frag_allow_cross = bool(st.session_state.get("director_allow_cross_scene_stills", allow_cross_scene_stills))
 
@@ -1862,6 +2174,16 @@ def render_tab_director(
             with st.status(f"🌀 Tijdlijn opnieuw berekenen voor {frag_pool_choice}...", expanded=True) as calc_status:
                 calc_conn = db.get_conn()
                 try:
+                    (
+                        _,
+                        _,
+                        _,
+                        run_story_analysis,
+                        run_story_unmuted,
+                        run_story_muted,
+                        run_allow_muted_flashes,
+                        run_include_gaps,
+                    ) = _get_active_story_state(calc_conn, st.session_state, frag_pool_choice, frag_scene_name, scene_list)
                     tl_a, _, _, _, _ = build_fresh_director_timeline(
                         calc_conn,
                         frag_pool_choice,
@@ -1874,6 +2196,11 @@ def render_tab_director(
                         filtered_ids=filtered_ids,
                         locked_slots=st.session_state["locked_slots"],
                         analyze_missing=True,
+                        story_analysis=run_story_analysis,
+                        manual_unmuted_ids=run_story_unmuted,
+                        manual_muted_ids=run_story_muted,
+                        allow_muted_as_flashes=run_allow_muted_flashes,
+                        include_story_gaps=run_include_gaps,
                     )
                 finally:
                     calc_conn.close()
@@ -1894,6 +2221,16 @@ def render_tab_director(
                     fresh_scoped, fresh_mode, fresh_scene_name = resolve_director_scope(
                         fresh_all, fresh_scenes, frag_pool_choice, filtered_ids=filtered_ids
                     )
+                    (
+                        _,
+                        _,
+                        _,
+                        abc_story_analysis,
+                        abc_story_unmuted,
+                        abc_story_muted,
+                        abc_allow_muted_flashes,
+                        abc_include_gaps,
+                    ) = _get_active_story_state(abc_conn, st.session_state, frag_pool_choice, fresh_scene_name, fresh_scenes)
                     fresh_pools = select_director_pools(
                         scoped_assets=fresh_scoped,
                         all_assets=fresh_all,
@@ -1901,6 +2238,10 @@ def render_tab_director(
                         exclude_muted=frag_excl_muted,
                         allow_cross_scene_stills=frag_allow_cross,
                         target_scene_name=fresh_scene_name,
+                        story_analysis=abc_story_analysis,
+                        manual_unmuted_ids=abc_story_unmuted,
+                        manual_muted_ids=abc_story_muted,
+                        allow_muted_as_flashes=abc_allow_muted_flashes,
                     )
                     if any(not a.get("analyzed_at") for a in fresh_pools["active_pool"]):
                         ensure_pool_analyzed(abc_conn, fresh_pools["active_pool"])
@@ -1915,11 +2256,15 @@ def render_tab_director(
                             exclude_muted=frag_excl_muted,
                             allow_cross_scene_stills=frag_allow_cross,
                             target_scene_name=fresh_scene_name,
+                            story_analysis=abc_story_analysis,
+                            manual_unmuted_ids=abc_story_unmuted,
+                            manual_muted_ids=abc_story_muted,
+                            allow_muted_as_flashes=abc_allow_muted_flashes,
                         )
                 finally:
                     abc_conn.close()
                 takes_new = generate_abc_takes(
-                    fresh_pools["active_pool"],
+                    [*fresh_pools["active_pool"], *fresh_pools.get("muted_flash_candidates", [])],
                     track,
                     settings,
                     locked_slots=st.session_state["locked_slots"],
@@ -1927,6 +2272,11 @@ def render_tab_director(
                     exclude_muted=frag_excl_muted,
                     audio_start_sec=work_s,
                     audio_end_sec=work_e,
+                    story_analysis=abc_story_analysis,
+                    manual_unmuted_ids=abc_story_unmuted,
+                    manual_muted_ids=abc_story_muted,
+                    allow_muted_as_flashes=abc_allow_muted_flashes,
+                    include_story_gaps=abc_include_gaps,
                 )
                 fresh_assets_by_id = {a["file_id"]: a for a in fresh_all}
                 abc_cfg_sig = compute_director_config_signature(
@@ -1938,6 +2288,11 @@ def render_tab_director(
                     exclude_muted=frag_excl_muted,
                     allow_cross_scene_stills=frag_allow_cross,
                     filtered_ids=filtered_ids if fresh_mode == "filtered" else None,
+                    story_hash=str((abc_story_analysis or {}).get("content_hash") or ""),
+                    manual_unmuted_ids=abc_story_unmuted,
+                    manual_muted_ids=abc_story_muted,
+                    allow_muted_as_flashes=abc_allow_muted_flashes,
+                    include_story_gaps=abc_include_gaps,
                 )
                 for tk_tl in takes_new.values():
                     tk_tl["scene_name"] = fresh_scene_name
@@ -2091,6 +2446,16 @@ def render_tab_director(
                     pbar = st.progress(0.0, text="Verse clippool uit database laden & tijdlijn berekenen...")
                     rend_conn = db.get_conn()
                     try:
+                        (
+                            _,
+                            _,
+                            _,
+                            rend_story_analysis,
+                            rend_story_unmuted,
+                            rend_story_muted,
+                            rend_allow_muted_flashes,
+                            rend_include_gaps,
+                        ) = _get_active_story_state(rend_conn, st.session_state, frag_pool_choice, frag_scene_name, scene_list)
                         fresh_tl, fresh_assets_by_id, _, fresh_mode, fresh_scene_name = build_fresh_director_timeline(
                             rend_conn,
                             frag_pool_choice,
@@ -2103,6 +2468,11 @@ def render_tab_director(
                             filtered_ids=filtered_ids,
                             locked_slots=st.session_state.get("locked_slots"),
                             analyze_missing=True,
+                            story_analysis=rend_story_analysis,
+                            manual_unmuted_ids=rend_story_unmuted,
+                            manual_muted_ids=rend_story_muted,
+                            allow_muted_as_flashes=rend_allow_muted_flashes,
+                            include_story_gaps=rend_include_gaps,
                         )
                     finally:
                         rend_conn.close()
@@ -2288,29 +2658,51 @@ def render_tab_director(
             settings_val: EditSettings,
             settings_dict_val: dict[str, Any],
         ) -> str:
-            clean_name = (project_name_val or "AI_Music_Video_01").strip() or "AI_Music_Video_01"
-            pid = safe_slug(clean_name)
+            clean_name = str(project_name_val or "AI_Music_Video_01").strip() or "AI_Music_Video_01"
+            pid = str(safe_slug(clean_name) or "ai_music_video_01")
+            track_id_val = str((track or {}).get("track_id") or "") if isinstance(track, dict) else ""
+            fps_val = float(getattr(settings_val, "fps", 24.0) or 24.0)
+            safe_settings = dict(settings_dict_val) if isinstance(settings_dict_val, dict) else {}
+            safe_tl = dict(tl_val) if isinstance(tl_val, dict) else {}
+            safe_takes = dict(takes_val) if isinstance(takes_val, dict) else {}
             db.save_edit_project(
                 conn,
                 {
                     "project_id": pid,
                     "name": clean_name,
-                    "track_id": track["track_id"],
-                    "fps": settings_val.fps,
-                    "settings": dict(settings_dict_val),
-                    "timeline": tl_val,
-                    "takes": dict(takes_val),
+                    "track_id": track_id_val,
+                    "fps": fps_val,
+                    "settings": safe_settings,
+                    "timeline": safe_tl,
+                    "takes": safe_takes,
                 },
             )
+            persist_now(conn)
             return clean_name
+
+        def _sync_effect_studio_from_widgets() -> dict[str, Any]:
+            base_fx = normalize_effect_studio(st.session_state.get("effect_studio"))
+            scope_val = base_fx["bpm_scope"]
+            if "fx_studio_bpm_only_burst" in st.session_state:
+                scope_val = "strobe_burst_only" if bool(st.session_state["fx_studio_bpm_only_burst"]) else "all"
+            merged_effects: dict[str, dict[str, Any]] = {}
+            for fx_key, fx_meta in EFFECT_STUDIO_CATALOG.items():
+                cur_e = base_fx["effects"][fx_key]
+                en_k = f"fx_studio_en_{fx_key}"
+                int_k = f"fx_studio_int_{fx_key}"
+                merged_effects[fx_key] = {
+                    "enabled": bool(st.session_state[en_k]) if en_k in st.session_state else bool(cur_e["enabled"]),
+                    "intensity": int(st.session_state[int_k]) if int_k in st.session_state else int(cur_e["intensity"]),
+                }
+            return normalize_effect_studio({"bpm_scope": scope_val, "effects": merged_effects})
 
         def _render_hyperframes_export_controls(cur_proj_name: str, has_existing_take: bool) -> None:
             nonlocal timeline, active_key, tl_hash
             active_scene_caption = f"Scène '{target_scene_name}'" if target_scene_name else pool_choice
             if has_existing_take:
                 st.caption(
-                    f"⚡ **HyperFrames Studio ({active_scene_caption} · Take {active_key})** — kies optionele filter-/stroboscoopstijl "
-                    "(standaard pure EDL zonder extra filters) en bewerk direct de actuele Regisseur-montage."
+                    f"⚡ **HyperFrames Studio ({active_scene_caption} · Take {active_key})** — stel optionele multi-layer "
+                    "effecten in via 🎛️ Effect Studio (standaard 100% puur EDL) en bewerk direct de actuele Regisseur-montage."
                 )
             else:
                 st.caption(
@@ -2318,25 +2710,113 @@ def render_tab_director(
                     "klik om direct een verse Take uit uitsluitend de clips van deze scène te genereren en in Studio te openen."
                 )
             hf_col_style, hf_col1, hf_col2 = st.columns([1.6, 1.9, 1.5])
-            strobe_style_keys = list(STROBE_STYLES.keys())
-            default_hf_style = strobe_style_keys[0]
-            cur_hf_style = str(st.session_state.get("dir_hf_strobe_style") or default_hf_style)
-            if cur_hf_style not in strobe_style_keys:
-                cur_hf_style = default_hf_style
-                st.session_state["dir_hf_strobe_style"] = default_hf_style
-            hf_strobe_style = hf_col_style.selectbox(
-                "HyperFrames Filter- / Strobe-effect",
-                strobe_style_keys,
-                index=strobe_style_keys.index(cur_hf_style),
-                key="dir_hf_strobe_style",
-                format_func=lambda k: STROBE_STYLES[k]["label"],
-                label_visibility="collapsed",
-                help=(
-                    "Standaard 'Geen extra filters (puur EDL)': er worden geen automatische CSS-filters op clips toegepast. "
-                    "Kies optioneel een expliciet effect (of 'Alleen EDL Strobe-bursts'); live bij te sturen via "
-                    "--bpm, --strobe-intensity en --beat-zoom in het Variables-paneel."
-                ),
+            live_fx_cfg = _sync_effect_studio_from_widgets()
+            active_fx_count = count_active_effects(live_fx_cfg)
+            fx_btn_label = (
+                f"🎛️ Effect Studio ({active_fx_count} actief)"
+                if active_fx_count > 0
+                else "🎛️ Effect Studio (0 · Puur)"
             )
+            pop_ctx = (
+                hf_col_style.popover(fx_btn_label, use_container_width=True)
+                if hasattr(hf_col_style, "popover")
+                else hf_col_style.expander(fx_btn_label, expanded=False)
+            )
+            with pop_ctx:
+                st.caption(
+                    "Combineer meerdere creatieve effecten tegelijk zonder dat ze elkaar overschrijven. "
+                    "Alle actieve intensiteiten verschijnen ook als `--fx-*` CSS-variabelen in HyperFrames Studio."
+                )
+                bpm_only_burst_val = st.toggle(
+                    "BPM-effecten alleen op `is_strobe_burst`-slots",
+                    value=(live_fx_cfg["bpm_scope"] == "strobe_burst_only"),
+                    key="fx_studio_bpm_only_burst",
+                    help="Aan: BPM-effecten pakken uitsluitend strobe-burst slots. Uit: BPM-effecten draaien over de hele tijdlijn.",
+                )
+                new_effects_state: dict[str, dict[str, Any]] = {}
+                st.markdown("**⚡ BPM-effecten**")
+                for fx_key, fx_meta in EFFECT_STUDIO_CATALOG.items():
+                    if fx_meta["category"] != "bpm":
+                        continue
+                    cur_entry = live_fx_cfg["effects"][fx_key]
+                    c_en, c_int = st.columns([1.15, 1.0])
+                    is_on = c_en.checkbox(
+                        fx_meta["label"],
+                        value=bool(cur_entry["enabled"]),
+                        key=f"fx_studio_en_{fx_key}",
+                        help=f"{fx_meta['description']} (`{fx_meta['css_var']}`)",
+                    )
+                    inten = c_int.slider(
+                        f"{fx_meta['label']} intensiteit",
+                        min_value=0,
+                        max_value=100,
+                        value=int(cur_entry["intensity"]),
+                        step=5,
+                        format="%d%%",
+                        key=f"fx_studio_int_{fx_key}",
+                        label_visibility="collapsed",
+                        disabled=not is_on,
+                    )
+                    new_effects_state[fx_key] = {"enabled": bool(is_on), "intensity": int(inten)}
+
+                st.markdown("**🎞️ Analoge 70s/80s Film-overlays**")
+                for fx_key, fx_meta in EFFECT_STUDIO_CATALOG.items():
+                    if fx_meta["category"] != "film":
+                        continue
+                    cur_entry = live_fx_cfg["effects"][fx_key]
+                    c_en, c_int = st.columns([1.15, 1.0])
+                    is_on = c_en.checkbox(
+                        fx_meta["label"],
+                        value=bool(cur_entry["enabled"]),
+                        key=f"fx_studio_en_{fx_key}",
+                        help=f"{fx_meta['description']} (`{fx_meta['css_var']}`)",
+                    )
+                    inten = c_int.slider(
+                        f"{fx_meta['label']} intensiteit",
+                        min_value=0,
+                        max_value=100,
+                        value=int(cur_entry["intensity"]),
+                        step=5,
+                        format="%d%%",
+                        key=f"fx_studio_int_{fx_key}",
+                        label_visibility="collapsed",
+                        disabled=not is_on,
+                    )
+                    new_effects_state[fx_key] = {"enabled": bool(is_on), "intensity": int(inten)}
+
+                updated_fx_cfg = normalize_effect_studio(
+                    {
+                        "bpm_scope": "strobe_burst_only" if bpm_only_burst_val else "all",
+                        "effects": new_effects_state,
+                    }
+                )
+                prev_stored_fx = normalize_effect_studio(st.session_state.get("effect_studio"))
+                st.session_state["effect_studio"] = updated_fx_cfg
+                if updated_fx_cfg != prev_stored_fx:
+                    persist_now(conn)
+                live_fx_cfg = updated_fx_cfg
+
+                fx_act_1, fx_act_2 = st.columns(2)
+                if fx_act_1.button("💾 Mix Opslaan", key="btn_fx_studio_save", use_container_width=True):
+                    persist_now(conn)
+                    st.caption("Effect Studio-mix opgeslagen in studio_settings.")
+                if fx_act_2.button("♻️ Alles Uit", key="btn_fx_studio_reset", use_container_width=True):
+                    clean_fx = default_effect_studio_config()
+                    st.session_state["effect_studio"] = clean_fx
+                    st.session_state.pop("fx_studio_bpm_only_burst", None)
+                    for fx_key in EFFECT_STUDIO_CATALOG:
+                        st.session_state.pop(f"fx_studio_en_{fx_key}", None)
+                        st.session_state.pop(f"fx_studio_int_{fx_key}", None)
+                    persist_now(conn)
+                    _rerun_app()
+
+            active_fx_keys_now = get_active_effect_studio_keys(live_fx_cfg)
+            fx_summary_label = (
+                ", ".join(EFFECT_STUDIO_CATALOG[k]["label"] for k in active_fx_keys_now)
+                if active_fx_keys_now
+                else "Puur EDL (geen effecten)"
+            )
+
             if hf_col1.button(
                 "⚡ Bewerken in HyperFrames Studio",
                 key="btn_director_export_hyperframes",
@@ -2344,8 +2824,8 @@ def render_tab_director(
                 help=(
                     f"Gebruikt altijd uitsluitend de actuele gefilterde clips van {active_scene_caption}, "
                     f"wist oude scènelocks buiten deze scène, synchroniseert live instellingen en handmatige slot-keuzes, "
-                    f"slaat het project automatisch op in SQLite (edit_projects) en exporteert daarna met "
-                    f"'{STROBE_STYLES[hf_strobe_style]['label']}' naar een verse map onder "
+                    f"slaat het project en de Effect Studio-mix automatisch op in SQLite (edit_projects + studio_settings) "
+                    f"en exporteert daarna met '{fx_summary_label}' naar een verse map onder "
                     f"{config.EXPORTS_DIR / (config.HYPERFRAMES_STUDIO_PREFIX + '<timestamp>')}."
                 ),
             ):
@@ -2385,9 +2865,26 @@ def render_tab_director(
                     st.session_state.pop("last_hyperframes_url", None)
                     live_proj_name = str(st.session_state.get("project_name") or cur_proj_name or "AI_Music_Video_01")
                     live_settings = _settings_from_session_state(st.session_state)
-                    live_s_dict = live_settings.to_dict()
+                    live_s_dict = dict(live_settings.to_dict() or {})
+                    (
+                        exp_story_key,
+                        _,
+                        _,
+                        exp_story_analysis,
+                        exp_story_unmuted,
+                        exp_story_muted,
+                        exp_allow_muted_flashes,
+                        exp_include_gaps,
+                    ) = _get_active_story_state(conn, st.session_state, live_pool_choice, live_scene_name, scene_list)
+                    live_s_dict["story_analysis_key"] = exp_story_key
+                    live_s_dict["story_content_hash"] = str((exp_story_analysis or {}).get("content_hash") or "")
+                    live_s_dict["story_manual_unmuted_ids"] = sorted(exp_story_unmuted)
+                    live_s_dict["story_manual_muted_ids"] = sorted(exp_story_muted)
+                    live_s_dict["allow_muted_as_flashes"] = bool(exp_allow_muted_flashes)
+                    live_s_dict["include_story_gaps"] = bool(exp_include_gaps)
+                    st.session_state["effect_studio"] = normalize_effect_studio(live_fx_cfg)
                     live_takes_to_save = dict(st.session_state.get("takes") or {})
-                    live_takes_to_save[live_take_key] = live_tl
+                    live_takes_to_save[str(live_take_key or "A")] = live_tl
                     saved_proj_name = _save_current_edit_project(
                         live_proj_name,
                         live_tl,
@@ -2406,7 +2903,8 @@ def render_tab_director(
                             take_key=live_take_key,
                             scenes=scene_list,
                             conn=conn,
-                            strobe_style=hf_strobe_style,
+                            strobe_style="none",
+                            effect_studio=live_fx_cfg,
                             launch=True,
                         )
                     hf_out["pool_choice"] = live_pool_choice
@@ -2422,10 +2920,14 @@ def render_tab_director(
                     else:
                         if exp_r.get("warnings"):
                             st.warning("HyperFrames-export waarschuwingen: " + " · ".join(exp_r["warnings"][:3]))
-                        style_lbl = STROBE_STYLES.get(
-                            str(exp_r.get("strobe_style") or hf_strobe_style),
-                            STROBE_STYLES["none"],
-                        )["label"]
+                        exported_fx_keys = list(exp_r.get("active_effects") or [])
+                        style_lbl = (
+                            f"Effect Studio ({len(exported_fx_keys)}: "
+                            + ", ".join(EFFECT_STUDIO_CATALOG[k]["label"] for k in exported_fx_keys if k in EFFECT_STUDIO_CATALOG)
+                            + ")"
+                            if exported_fx_keys
+                            else "Puur EDL (geen effecten)"
+                        )
                         regen_note = " (vers herberekend)" if was_regen else ""
                         if hf_out["launch_ok"]:
                             st.session_state["last_hyperframes_url"] = str(hf_out["launch_msg"] or "")
@@ -2647,6 +3149,18 @@ def render_tab_director(
             asset_label_map = {a["file_id"]: f"{a['filename']} ({'Still' if a['media_type']=='image' else 'Video'})" for a in all_assets}
             for s in page_slots:
                 idx = s["slot_idx"]
+                if s.get("is_gap_placeholder"):
+                    with st.container(border=True):
+                        gc1, gc2 = st.columns([1.2, 5.2])
+                        gc1.markdown(
+                            f"**#{idx+1}** `{s['start_sec']:.2f}–{s['end_sec']:.2f}s`  \n"
+                            "<span style='font-size:0.76rem;color:#fbbf24;font-weight:700;'>🎞️ ONTBREKEND SHOT</span>",
+                            unsafe_allow_html=True,
+                        )
+                        gc2.markdown(f"**{s.get('gap_action') or 'Ontbrekend shot'}**")
+                        if s.get("gap_prompt"):
+                            gc2.caption(f"Kling/Flow prompt: {s.get('gap_prompt')}")
+                    continue
                 is_still_slot = str(s.get("v1_media_type") or "").strip().lower() in ("image", "still", "photo")
                 is_strobe_still = is_still_slot and bool(s.get("is_strobe_still") or s.get("is_strobe_burst"))
                 strobe_tag = (

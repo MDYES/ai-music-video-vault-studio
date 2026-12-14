@@ -53,6 +53,7 @@ def build_board_payload(
             "duration_sec": float(a.get("duration_sec") or 0.0),
             "dominant_color": a.get("dominant_color") or "",
             "prompt": str(a.get("prompt") or ""),
+            "actual_content_note": str(a.get("actual_content_note") or ""),
             "platform": str(a.get("platform") or "vault"),
             "resolution": str(a.get("resolution") or ""),
             "auto_motion_energy": int(a.get("auto_motion_energy") or 0),
@@ -173,6 +174,24 @@ def render_tab_scene_studio(
 
     h_left, h_right = st.columns([2.2, 1.8])
     h_left.markdown("### 🎭 Scène-Studio")
+    stored_studio = db.load_studio_settings(conn)
+    cur_storyboard_arc = str(stored_studio.get("storyboard_arc") or "")
+    if "storyboard_arc" not in st.session_state:
+        st.session_state["storyboard_arc"] = cur_storyboard_arc
+    with st.expander("📖 Algemeen Storyboard / Verhaalboog", expanded=False):
+        sb_txt = st.text_area(
+            "Overkoepelende verhaallijn (setting, personages, tijdslijn & visuele stijl)",
+            value=str(st.session_state.get("storyboard_arc") or ""),
+            height=90,
+            key="sc_storyboard_arc_input",
+            placeholder="Bijv. 1970s neon-noir thriller. Tessa zoekt Mike in een regenachtige stad vol neonlicht...",
+        )
+        if st.button("💾 Storyboard Opslaan", key="btn_save_storyboard_arc", use_container_width=False):
+            latest_cfg = db.load_studio_settings(conn)
+            latest_cfg["storyboard_arc"] = sb_txt.strip()
+            st.session_state["storyboard_arc"] = sb_txt.strip()
+            db.save_studio_settings(conn, latest_cfg)
+            st.toast("💾 Algemeen Storyboard opgeslagen in studio_settings!")
     with h_right.expander("➕ Nieuwe Scène Aanmaken", expanded=(len(scenes) == 0)):
         with st.form("create_scene_form"):
             ns1, ns2, ns3, ns4 = st.columns([2.2, 0.7, 1.5, 1.4])
@@ -293,8 +312,16 @@ def render_tab_scene_studio(
         elif act == "save_clip_prompt":
             fid = (nle_ev.get("file_id") or "").strip()
             new_p = str(nle_ev.get("prompt") or "").strip()
+            has_note = "actual_content_note" in nle_ev
+            new_note = str(nle_ev.get("actual_content_note") or "").strip() if has_note else None
             if fid and fid in asset_by_id:
-                conn.execute("UPDATE media_assets SET prompt = ? WHERE file_id = ?", (new_p, fid))
+                if new_note is not None:
+                    conn.execute(
+                        "UPDATE media_assets SET prompt = ?, actual_content_note = ? WHERE file_id = ?",
+                        (new_p, new_note, fid),
+                    )
+                else:
+                    conn.execute("UPDATE media_assets SET prompt = ? WHERE file_id = ?", (new_p, fid))
                 conn.commit()
                 db.sync_json_and_sidecar(conn, fid, new_p, str(asset_by_id[fid].get("rel_path") or ""))
                 st.session_state["active_clip_id"] = fid
@@ -323,6 +350,50 @@ def render_tab_scene_studio(
                 st.session_state["_force_preview_active_scene"] = True
             st.toast(f"✅ Scène '{final_name}' opgeslagen!")
             st.rerun()
+
+    # --- CLIPDETAILS: PROMPT & WERKELIJKE INHOUD / NOTITIE ---
+    inspect_ids = scoped_ids if scoped_ids else [a["file_id"] for a in all_assets]
+    if inspect_ids:
+        with st.expander("📝 Clipdetails — Prompt & Werkelijke inhoud / Notitie", expanded=False):
+            default_fid = active_fid if active_fid in inspect_ids else inspect_ids[0]
+            sel_fid = st.selectbox(
+                "Clip selecteren",
+                inspect_ids,
+                index=inspect_ids.index(default_fid),
+                format_func=lambda fid: (
+                    f"{asset_by_id[fid].get('filename', fid)}"
+                    + (" 📝" if str(asset_by_id[fid].get("actual_content_note") or "").strip() else "")
+                ),
+                key="sc_clip_detail_pick",
+            )
+            sel_asset = asset_by_id.get(sel_fid, {})
+            with st.form(f"clip_note_form_{sel_fid}"):
+                cd1, cd2 = st.columns(2)
+                edit_prompt = cd1.text_area(
+                    "Prompt (Kling / Flow)",
+                    value=str(sel_asset.get("prompt") or ""),
+                    height=82,
+                    key=f"sc_clip_prompt_{sel_fid}",
+                )
+                edit_note = cd2.text_area(
+                    "Werkelijke inhoud / Notitie",
+                    value=str(sel_asset.get("actual_content_note") or ""),
+                    height=82,
+                    key=f"sc_clip_actual_note_{sel_fid}",
+                    placeholder="Beschrijf wat er écht te zien is als de oorspronkelijke AI-prompt afwijkt...",
+                )
+                if st.form_submit_button("💾 Clipdetails Opslaan", use_container_width=False):
+                    clean_p = edit_prompt.strip()
+                    clean_n = edit_note.strip()
+                    conn.execute(
+                        "UPDATE media_assets SET prompt = ?, actual_content_note = ? WHERE file_id = ?",
+                        (clean_p, clean_n, sel_fid),
+                    )
+                    conn.commit()
+                    db.sync_json_and_sidecar(conn, sel_fid, clean_p, str(sel_asset.get("rel_path") or ""))
+                    st.session_state["active_clip_id"] = sel_fid
+                    st.toast("💾 Prompt & Werkelijke inhoud opgeslagen in SQLite!")
+                    st.rerun()
 
     # --- COMPACT RENDER & STILLS BAR ---
     with st.container(border=True):

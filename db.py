@@ -38,6 +38,7 @@ MEDIA_EXTRA_COLUMNS: dict[str, str] = {
     "source_id": "TEXT DEFAULT ''",
     "source_url": "TEXT DEFAULT ''",
     "asset_origin": "TEXT DEFAULT ''",
+    "actual_content_note": "TEXT DEFAULT ''",
 }
 
 SCENE_EXTRA_COLUMNS: dict[str, str] = {
@@ -45,6 +46,51 @@ SCENE_EXTRA_COLUMNS: dict[str, str] = {
     "target_energy": "INTEGER DEFAULT 5",
     "updated_at": "TEXT DEFAULT ''",
 }
+
+SCENE_STORY_ANALYSIS_EXTRA_COLUMNS: dict[str, str] = {
+    "content_hash": "TEXT DEFAULT ''",
+    "storyboard_text": "TEXT DEFAULT ''",
+    "scene_text": "TEXT DEFAULT ''",
+    "beats_json": "TEXT DEFAULT '[]'",
+    "assignments_json": "TEXT DEFAULT '[]'",
+    "muted_json": "TEXT DEFAULT '[]'",
+    "gaps_json": "TEXT DEFAULT '[]'",
+    "updated_at": "TEXT DEFAULT ''",
+}
+
+
+def _ensure_scene_story_analysis_table(conn: sqlite3.Connection) -> bool:
+    """Create scene_story_analysis if missing and add any missing columns safely."""
+    did_ddl = False
+    existing_tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "scene_story_analysis" not in existing_tables:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scene_story_analysis (
+                scene_key TEXT PRIMARY KEY,
+                content_hash TEXT DEFAULT '',
+                storyboard_text TEXT DEFAULT '',
+                scene_text TEXT DEFAULT '',
+                beats_json TEXT DEFAULT '[]',
+                assignments_json TEXT DEFAULT '[]',
+                muted_json TEXT DEFAULT '[]',
+                gaps_json TEXT DEFAULT '[]',
+                updated_at TEXT DEFAULT ''
+            )
+            """
+        )
+        did_ddl = True
+
+    existing_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(scene_story_analysis)").fetchall()
+    }
+    for col_name, col_def in SCENE_STORY_ANALYSIS_EXTRA_COLUMNS.items():
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE scene_story_analysis ADD COLUMN {col_name} {col_def}")
+            did_ddl = True
+    return did_ddl
 
 
 def utc_now_iso() -> str:
@@ -272,6 +318,9 @@ def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
             )
             """
         )
+        did_ddl = True
+
+    if _ensure_scene_story_analysis_table(conn):
         did_ddl = True
 
     if did_ddl:
@@ -881,6 +930,7 @@ def _decode_asset_row(
     d["scene_mood_tags"] = (sc.get("mood_tags") or "") if sc else ""
     d["scene_target_energy"] = int(sc["target_energy"]) if sc and sc.get("target_energy") is not None else 5
     d["preview_muted"] = bool(int(d.get("preview_muted") or 0))
+    d["actual_content_note"] = str(d.get("actual_content_note") or "")
     return d
 
 
@@ -1139,12 +1189,131 @@ def update_track_sections(conn: sqlite3.Connection, track_id: str, sections: lis
     conn.commit()
 
 
-def save_edit_project(conn: sqlite3.Connection, project: dict[str, Any]) -> str:
-    project_id = project.get("project_id") or str(uuid.uuid4())[:12]
+def _json_sanitize_keys(value: Any) -> Any:
+    """Recursively coerce dict keys to JSON-compatible primitives and sets/tuples to lists."""
+    if isinstance(value, dict):
+        return {
+            (k if isinstance(k, (str, int, float, bool)) or k is None else str(k)): _json_sanitize_keys(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [_json_sanitize_keys(v) for v in value]
+    return value
+
+
+def _safe_json_dumps(value: Any, fallback: Any = None) -> str:
+    """Serialize any dict/list/object safely to a JSON string using default=str."""
+    payload = ({} if fallback is None else fallback) if value is None else value
+    if isinstance(payload, str):
+        try:
+            parsed = json.loads(payload)
+            if isinstance(parsed, (dict, list)):
+                payload = parsed
+        except (json.JSONDecodeError, TypeError):
+            pass
+    try:
+        return json.dumps(payload, ensure_ascii=False, default=str)
+    except TypeError:
+        return json.dumps(_json_sanitize_keys(payload), ensure_ascii=False, default=str)
+
+
+def _safe_sqlite_scalar(value: Any) -> str | int | float | None:
+    """Ensure every SQLite bind parameter is a basic Python scalar (str, int, float, or None)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if type(value) is str or type(value) is int or type(value) is float:
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, (dict, list, tuple, set)):
+        return _safe_json_dumps(value)
+    return str(value)
+
+
+def _safe_float(value: Any, default: float) -> float:
+    if value is None or isinstance(value, bool):
+        return float(default)
+    try:
+        out = float(value)
+        if out != out or out in (float("inf"), float("-inf")):
+            return float(default)
+        return out
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _safe_int(value: Any, default: int) -> int:
+    if value is None or isinstance(value, bool):
+        return int(default)
+    try:
+        f = float(value)
+        if f != f or f in (float("inf"), float("-inf")):
+            return int(default)
+        return int(round(f))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _ensure_busy_timeout(conn: sqlite3.Connection, min_ms: int = 5000) -> None:
+    """Ensure connection has at least ``min_ms`` SQLite busy_timeout without acquiring DB locks."""
+    try:
+        row = conn.execute("PRAGMA busy_timeout").fetchone()
+        cur_ms = int(row[0]) if row and row[0] is not None else 0
+        if cur_ms < min_ms:
+            conn.execute(f"PRAGMA busy_timeout = {int(min_ms)}")
+    except sqlite3.OperationalError:
+        pass
+
+
+def save_edit_project(
+    conn: sqlite3.Connection | dict[str, Any] | None = None,
+    project: dict[str, Any] | None = None,
+    *,
+    db_path: Path | None = None,
+) -> str:
+    """Save or update an edit project safely, reusing an existing connection when provided."""
+    if isinstance(conn, dict):
+        if project is None:
+            project = conn
+            conn = None
+        elif isinstance(project, sqlite3.Connection):
+            conn, project = project, conn
+
+    if not isinstance(project, dict):
+        raise ValueError("save_edit_project requires a project dict")
+
+    raw_pid = project.get("project_id")
+    project_id = str(raw_pid).strip() if raw_pid not in (None, "") else ""
+    if not project_id:
+        project_id = str(uuid.uuid4())[:12]
+
     now = utc_now_iso()
-    created_at = project.get("created_at") or now
-    conn.execute(
-        """
+    raw_created = project.get("created_at")
+    created_at = str(raw_created).strip() if raw_created not in (None, "") else now
+    if not created_at:
+        created_at = now
+
+    raw_name = project.get("name")
+    name = str(raw_name).strip() if raw_name not in (None, "") else "Untitled Montage"
+    if not name:
+        name = "Untitled Montage"
+
+    raw_track_id = project.get("track_id")
+    track_id = "" if raw_track_id is None else str(raw_track_id)
+
+    fps = _safe_float(project.get("fps"), 24.0)
+    width = _safe_int(project.get("width"), 3840)
+    height = _safe_int(project.get("height"), 2160)
+
+    settings_json = _safe_json_dumps(project.get("settings"), {})
+    timeline_json = _safe_json_dumps(project.get("timeline"), {})
+    takes_json = _safe_json_dumps(project.get("takes"), {})
+
+    sql = """
         INSERT INTO edit_projects (
             project_id, name, track_id, fps, width, height,
             settings_json, timeline_json, takes_json, created_at, updated_at
@@ -1159,23 +1328,109 @@ def save_edit_project(conn: sqlite3.Connection, project: dict[str, Any]) -> str:
             timeline_json=excluded.timeline_json,
             takes_json=excluded.takes_json,
             updated_at=excluded.updated_at
-        """,
-        (
+        """
+    params = tuple(
+        _safe_sqlite_scalar(v)
+        for v in (
             project_id,
-            project.get("name", "Untitled Montage"),
-            project.get("track_id", ""),
-            float(project.get("fps", 24.0)),
-            int(project.get("width", 3840)),
-            int(project.get("height", 2160)),
-            json.dumps(project.get("settings", {}), ensure_ascii=False),
-            json.dumps(project.get("timeline", {}), ensure_ascii=False),
-            json.dumps(project.get("takes", {}), ensure_ascii=False),
+            name,
+            track_id,
+            fps,
+            width,
+            height,
+            settings_json,
+            timeline_json,
+            takes_json,
             created_at,
             now,
-        ),
+        )
     )
-    conn.commit()
-    return project_id
+
+    own_conn: sqlite3.Connection | None = None
+    retry_conn: sqlite3.Connection | None = None
+    try:
+        if conn is None:
+            target = Path(db_path) if db_path is not None else config.DB_PATH
+            target.parent.mkdir(parents=True, exist_ok=True)
+            own_conn = sqlite3.connect(str(target), timeout=15.0, check_same_thread=False)
+            own_conn.row_factory = sqlite3.Row
+            try:
+                own_conn.execute("PRAGMA busy_timeout = 5000")
+                own_conn.execute("PRAGMA temp_store = MEMORY")
+            except sqlite3.OperationalError:
+                pass
+            has_table = own_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='edit_projects'"
+            ).fetchone()
+            if not has_table:
+                own_conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS edit_projects (
+                        project_id TEXT PRIMARY KEY,
+                        name TEXT,
+                        track_id TEXT,
+                        fps REAL DEFAULT 24.0,
+                        width INTEGER DEFAULT 3840,
+                        height INTEGER DEFAULT 2160,
+                        settings_json TEXT DEFAULT '{}',
+                        timeline_json TEXT DEFAULT '{}',
+                        takes_json TEXT DEFAULT '{}',
+                        created_at TEXT DEFAULT '',
+                        updated_at TEXT DEFAULT ''
+                    )
+                    """
+                )
+            active_conn = own_conn
+        else:
+            active_conn = conn
+            _ensure_busy_timeout(active_conn, min_ms=5000)
+
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                active_conn.execute(sql, params)
+                active_conn.commit()
+                return project_id
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg and "disk i/o" not in msg:
+                    raise
+                last_exc = exc
+                try:
+                    if active_conn.in_transaction:
+                        active_conn.rollback()
+                except sqlite3.Error:
+                    pass
+                time.sleep(0.08 * (attempt + 1))
+                if "disk i/o" in msg:
+                    db_file = _conn_db_file(active_conn)
+                    if db_file is not None:
+                        if retry_conn is not None:
+                            try:
+                                retry_conn.close()
+                            except Exception:
+                                pass
+                        retry_conn = sqlite3.connect(str(db_file), timeout=15.0, check_same_thread=False)
+                        retry_conn.row_factory = sqlite3.Row
+                        try:
+                            retry_conn.execute("PRAGMA busy_timeout = 5000")
+                            retry_conn.execute("PRAGMA temp_store = MEMORY")
+                        except sqlite3.OperationalError:
+                            pass
+                        active_conn = retry_conn
+        assert last_exc is not None
+        raise last_exc
+    finally:
+        if retry_conn is not None:
+            try:
+                retry_conn.close()
+            except Exception:
+                pass
+        if own_conn is not None:
+            try:
+                own_conn.close()
+            except Exception:
+                pass
 
 
 def list_edit_projects(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1256,6 +1511,128 @@ def save_studio_settings(
         json.dump(payload, f, indent=2, ensure_ascii=False)
 
     return local_stamp
+
+
+def _decode_story_json_list(raw_val: Any) -> list[Any]:
+    if isinstance(raw_val, list):
+        return raw_val
+    try:
+        parsed = json.loads(raw_val or "[]")
+        return parsed if isinstance(parsed, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def get_scene_story_analysis(
+    conn: sqlite3.Connection,
+    scene_key: str,
+) -> dict[str, Any] | None:
+    """Fetch persisted story analysis record for ``scene_key``, reusing ``conn`` safely."""
+    clean_key = str(scene_key or "").strip()
+    if not clean_key:
+        return None
+    _ensure_busy_timeout(conn, min_ms=5000)
+
+    def _do(cn: sqlite3.Connection) -> sqlite3.Row | None:
+        try:
+            return cn.execute(
+                "SELECT * FROM scene_story_analysis WHERE scene_key = ?",
+                (clean_key,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
+
+    row = _run_with_io_retry(conn, _do)
+    if row is None:
+        return None
+    d = dict(row)
+    d["content_hash"] = str(d.get("content_hash") or "")
+    d["storyboard_text"] = str(d.get("storyboard_text") or "")
+    d["scene_text"] = str(d.get("scene_text") or "")
+    d["beats_json"] = str(d.get("beats_json") or "[]")
+    d["assignments_json"] = str(d.get("assignments_json") or "[]")
+    d["muted_json"] = str(d.get("muted_json") or "[]")
+    d["gaps_json"] = str(d.get("gaps_json") or "[]")
+    d["updated_at"] = str(d.get("updated_at") or "")
+    d["beats"] = _decode_story_json_list(d["beats_json"])
+    d["assignments"] = _decode_story_json_list(d["assignments_json"])
+    d["muted"] = _decode_story_json_list(d["muted_json"])
+    d["gaps"] = _decode_story_json_list(d["gaps_json"])
+    return d
+
+
+def save_scene_story_analysis(
+    conn: sqlite3.Connection,
+    record: dict[str, Any],
+) -> str:
+    """Insert or update a scene story analysis record safely, reusing ``conn``."""
+    if not isinstance(record, dict):
+        raise ValueError("save_scene_story_analysis requires a record dict")
+    scene_key = str(record.get("scene_key") or "").strip()
+    if not scene_key:
+        raise ValueError("save_scene_story_analysis requires a non-empty scene_key")
+
+    _ensure_busy_timeout(conn, min_ms=5000)
+    content_hash = str(record.get("content_hash") or "")
+    storyboard_text = str(record.get("storyboard_text") or "")
+    scene_text = str(record.get("scene_text") or "")
+    updated_at = str(record.get("updated_at") or "").strip() or utc_now_iso()
+
+    def _serialize_list(list_key: str, json_key: str) -> str:
+        if list_key in record and record[list_key] is not None:
+            val = record[list_key]
+            if isinstance(val, str):
+                return _safe_json_dumps(_decode_story_json_list(val), [])
+            return _safe_json_dumps(val if isinstance(val, list) else [], [])
+        raw_json = record.get(json_key)
+        if isinstance(raw_json, str):
+            return _safe_json_dumps(_decode_story_json_list(raw_json), [])
+        return _safe_json_dumps(raw_json if isinstance(raw_json, list) else [], [])
+
+    beats_json = _serialize_list("beats", "beats_json")
+    assignments_json = _serialize_list("assignments", "assignments_json")
+    muted_json = _serialize_list("muted", "muted_json")
+    gaps_json = _serialize_list("gaps", "gaps_json")
+
+    sql = """
+        INSERT INTO scene_story_analysis (
+            scene_key, content_hash, storyboard_text, scene_text,
+            beats_json, assignments_json, muted_json, gaps_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(scene_key) DO UPDATE SET
+            content_hash=excluded.content_hash,
+            storyboard_text=excluded.storyboard_text,
+            scene_text=excluded.scene_text,
+            beats_json=excluded.beats_json,
+            assignments_json=excluded.assignments_json,
+            muted_json=excluded.muted_json,
+            gaps_json=excluded.gaps_json,
+            updated_at=excluded.updated_at
+    """
+    params = tuple(
+        _safe_sqlite_scalar(v)
+        for v in (
+            scene_key,
+            content_hash,
+            storyboard_text,
+            scene_text,
+            beats_json,
+            assignments_json,
+            muted_json,
+            gaps_json,
+            updated_at,
+        )
+    )
+
+    def _do(cn: sqlite3.Connection) -> None:
+        _ensure_scene_story_analysis_table(cn)
+        cn.execute(sql, params)
+        cn.commit()
+
+    _run_with_io_retry(conn, _do)
+    return scene_key
 
 
 SORT_OPTIONS = [

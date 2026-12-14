@@ -34,6 +34,8 @@ class EditSettings:
     allow_subtle_retime: bool = True    # 0.85x..1.15x micro-retime when clip is slightly short
     enable_v2_runner_ups: bool = True
     enable_v3_flashes: bool = True
+    allow_muted_as_flashes: bool = True
+    include_story_gaps: bool = False
     seed: int = 42
 
     def to_dict(self) -> dict[str, Any]:
@@ -193,6 +195,77 @@ def is_asset_muted(asset: dict[str, Any]) -> bool:
     return bool(asset.get("preview_muted") or asset.get("is_muted"))
 
 
+def _extract_story_controls(
+    story_analysis: dict[str, Any] | None,
+    manual_unmuted_ids: set[str] | None = None,
+    manual_muted_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Extract effective mute IDs, per-clip beat assignments, beat camera targets, and story gaps."""
+    unmuted = {str(x).strip() for x in (manual_unmuted_ids or set()) if str(x or "").strip()}
+    manual_muted = {str(x).strip() for x in (manual_muted_ids or set()) if str(x or "").strip()}
+    ai_muted: set[str] = set()
+    assignments_map: dict[str, dict[str, Any]] = {}
+    beat_camera_map: dict[int, str] = {}
+    gaps: list[dict[str, Any]] = []
+    num_beats = 0
+
+    if isinstance(story_analysis, dict) and story_analysis:
+        beats = story_analysis.get("beats") or []
+        if isinstance(beats, list):
+            for idx, b in enumerate(beats, start=1):
+                if not isinstance(b, dict):
+                    continue
+                try:
+                    b_idx = int(b.get("beat_idx") or idx)
+                except (TypeError, ValueError):
+                    b_idx = idx
+                num_beats = max(num_beats, b_idx)
+                exp_cam = str(b.get("expected_camera") or "").strip().lower()
+                if exp_cam:
+                    beat_camera_map[b_idx] = exp_cam
+
+        for m in story_analysis.get("muted") or []:
+            if isinstance(m, dict):
+                fid = str(m.get("file_id") or "").strip()
+                if fid:
+                    ai_muted.add(fid)
+
+        for a in story_analysis.get("assignments") or []:
+            if not isinstance(a, dict):
+                continue
+            fid = str(a.get("file_id") or "").strip()
+            if not fid:
+                continue
+            try:
+                b_idx = int(a.get("beat_idx") or 1)
+            except (TypeError, ValueError):
+                b_idx = 1
+            try:
+                fit = float(a.get("fit_score") if a.get("fit_score") is not None else 0.5)
+            except (TypeError, ValueError):
+                fit = 0.5
+            assignments_map[fid] = {
+                "beat_idx": max(1, b_idx),
+                "fit_score": max(0.0, min(1.0, fit)),
+                "camera_type": str(a.get("camera_type") or "").strip().lower(),
+                "reason": str(a.get("reason") or ""),
+            }
+            num_beats = max(num_beats, b_idx)
+
+        raw_gaps = story_analysis.get("gaps") or []
+        if isinstance(raw_gaps, list):
+            gaps = [dict(g) for g in raw_gaps if isinstance(g, dict)]
+
+    effective_muted = (ai_muted - unmuted) | manual_muted
+    return {
+        "effective_muted_ids": effective_muted,
+        "assignments_map": assignments_map,
+        "beat_camera_map": beat_camera_map,
+        "num_beats": num_beats,
+        "gaps": gaps,
+    }
+
+
 def select_director_pools(
     scoped_assets: list[dict[str, Any]],
     all_assets: list[dict[str, Any]],
@@ -200,17 +273,12 @@ def select_director_pools(
     exclude_muted: bool = True,
     allow_cross_scene_stills: bool = False,
     target_scene_name: str = "",
+    story_analysis: dict[str, Any] | None = None,
+    manual_unmuted_ids: set[str] | None = None,
+    manual_muted_ids: set[str] | None = None,
+    allow_muted_as_flashes: bool = True,
 ) -> dict[str, Any]:
-    """Build consistent active montage pool + strobe still pool respecting scene scope & mute filter.
-
-    - When ``exclude_muted=True``, muted videos AND muted stills are excluded from BOTH
-      the regular montage pool and the strobe still pool.
-    - When ``scope_mode == "scene"`` and ``target_scene_name`` is non-empty, ``scoped_assets`` is
-      strictly enforced to contain only items belonging to that scene.
-    - When ``scope_mode == "scene"`` (or ``"filtered"``) and ``allow_cross_scene_stills=False``,
-      ONLY stills belonging to ``scoped_assets`` are eligible for regular montage and strobe flashes.
-    - Vault-wide stills are only used when ``scope_mode == "vault"`` or ``allow_cross_scene_stills=True``.
-    """
+    """Build consistent active montage pool + strobe still pool respecting scene scope, mute filter & story mutes."""
     eff_scoped = list(scoped_assets)
     if scope_mode == "scene" and (target_scene_name or "").strip():
         tgt_norm = target_scene_name.strip().lower()
@@ -219,13 +287,30 @@ def select_director_pools(
             if str(a.get("scene_label") or "").strip().lower() == tgt_norm
         ]
 
+    story_ctrl = _extract_story_controls(
+        story_analysis,
+        manual_unmuted_ids=manual_unmuted_ids,
+        manual_muted_ids=manual_muted_ids,
+    )
+    story_muted_ids: set[str] = story_ctrl["effective_muted_ids"]
+
     muted_skipped = sum(1 for a in eff_scoped if is_asset_muted(a)) if exclude_muted else 0
     muted_stills_skipped = (
         sum(1 for a in eff_scoped if _is_still_asset(a) and is_asset_muted(a))
         if exclude_muted
         else 0
     )
-    active_pool = [a for a in eff_scoped if not (exclude_muted and is_asset_muted(a))]
+    base_unmuted = [a for a in eff_scoped if not (exclude_muted and is_asset_muted(a))]
+    active_pool = [a for a in base_unmuted if str(a.get("file_id") or "") not in story_muted_ids]
+    story_muted_skipped = len(base_unmuted) - len(active_pool)
+
+    muted_flash_candidates: list[dict[str, Any]] = []
+    if allow_muted_as_flashes and story_muted_ids:
+        muted_flash_candidates = [
+            a
+            for a in base_unmuted
+            if str(a.get("file_id") or "") in story_muted_ids and _get_effective_energy(a) >= 6.0
+        ]
 
     scene_own_stills = [a for a in active_pool if _is_still_asset(a)]
     use_vault_stills = (scope_mode == "vault") or bool(allow_cross_scene_stills)
@@ -233,7 +318,9 @@ def select_director_pools(
         strobe_stills = [
             a
             for a in all_assets
-            if _is_still_asset(a) and not (exclude_muted and is_asset_muted(a))
+            if _is_still_asset(a)
+            and not (exclude_muted and is_asset_muted(a))
+            and str(a.get("file_id") or "") not in story_muted_ids
         ]
     else:
         strobe_stills = list(scene_own_stills)
@@ -242,7 +329,9 @@ def select_director_pools(
         "active_pool": active_pool,
         "scene_own_stills": scene_own_stills,
         "strobe_stills": strobe_stills,
+        "muted_flash_candidates": muted_flash_candidates,
         "muted_skipped": muted_skipped,
+        "story_muted_skipped": story_muted_skipped,
         "muted_stills_skipped": muted_stills_skipped,
         "uses_cross_scene_stills": use_vault_stills and scope_mode != "vault",
     }
@@ -266,6 +355,8 @@ def validate_timeline_scene_membership(
     violations: list[str] = []
 
     for sl in timeline.get("slots") or []:
+        if sl.get("is_gap_placeholder"):
+            continue
         slot_idx = sl.get("slot_idx")
         for track_key in ("v1_file_id", "v2_file_id"):
             fid = sl.get(track_key)
@@ -597,6 +688,8 @@ def _score_candidate(
     rank_by_story: dict[str, float],
     rng: random.Random,
     usage_counts: dict[str, int] | None = None,
+    num_story_beats: int = 0,
+    beat_camera_map: dict[int, str] | None = None,
 ) -> float:
     fid = asset["file_id"]
     slot_dur = slot["duration_sec"]
@@ -622,11 +715,37 @@ def _score_candidate(
     else:
         dur_score = 9.0
 
-    # 3. Storyboard order lock (0..38 pts)
+    # 3. Storyboard order lock & narrative beat alignment (0..38 pts)
     story_w = (settings.story_order_lock / 100.0) * 38.0
-    target_prog = slot_idx / max(1, total_slots - 1)
-    clip_prog = rank_by_story.get(fid, 0.5)
-    story_score = max(0.0, 1.0 - abs(target_prog - clip_prog) * 1.8) * story_w
+    if num_story_beats > 0 and asset.get("story_beat_idx") is not None:
+        clip_beat = max(1, min(num_story_beats, int(asset["story_beat_idx"])))
+        target_beat = min(
+            num_story_beats,
+            1 + int(math.floor((slot_idx / max(1, total_slots)) * num_story_beats)),
+        )
+        beat_dist = abs(clip_beat - target_beat) / max(1, num_story_beats - 1)
+        story_score = max(0.0, 1.0 - beat_dist * 1.4) * story_w
+    else:
+        target_prog = slot_idx / max(1, total_slots - 1)
+        clip_prog = rank_by_story.get(fid, 0.5)
+        story_score = max(0.0, 1.0 - abs(target_prog - clip_prog) * 1.8) * story_w
+
+    # 3b. Narrative fit_score & beat camera_type bonus
+    story_fit_bonus = 0.0
+    if asset.get("story_fit_score") is not None:
+        story_fit_bonus = (float(asset["story_fit_score"]) - 0.45) * 24.0
+    story_cam_bonus = 0.0
+    clip_story_cam = str(asset.get("story_camera_type") or "").strip().lower()
+    if clip_story_cam and beat_camera_map and asset.get("story_beat_idx") is not None:
+        exp_cam = str(beat_camera_map.get(int(asset["story_beat_idx"])) or "").strip().lower()
+        if exp_cam and clip_story_cam == exp_cam:
+            story_cam_bonus += 5.0
+        if (
+            prev_asset is not None
+            and prev_asset.get("story_beat_idx") == asset.get("story_beat_idx")
+            and str(prev_asset.get("story_camera_type") or "").strip().lower() != clip_story_cam
+        ):
+            story_cam_bonus += 3.5
 
     # 4. Section -> Scene/Mood match (+18 pts)
     section_score = 0.0
@@ -719,6 +838,8 @@ def _score_candidate(
         energy_score
         + dur_score
         + story_score
+        + story_fit_bonus
+        + story_cam_bonus
         + section_score
         + rating_score
         + still_balance_score
@@ -873,7 +994,7 @@ def _generate_strobe_flashes(
                     -_score_strobe_still(a, slot, v1_col, g_counts, last_flash_fid, rng),
                 ),
             )
-            in_sec = 0.0
+            in_sec = 0.0 if _is_still_asset(cand) else float(cand.get("best_in_sec") or 0.0)
         else:
             cand, in_sec = fallback_by_slot[s_idx]
         fid = cand["file_id"]
@@ -1214,6 +1335,8 @@ def _inject_v1_strobe_stills(
                 "v1_energy": round(_get_effective_energy(still_asset), 2),
                 "v1_color": still_asset.get("dominant_color") or "#ec4899",
                 "v1_scene_order": still_asset.get("scene_order", 999),
+                "v1_beat_idx": sl.get("v1_beat_idx"),
+                "v1_fit_score": sl.get("v1_fit_score"),
                 "v2_file_id": v2_fid if settings.enable_v2_runner_ups else None,
                 "v2_filename": v2_fname if settings.enable_v2_runner_ups else None,
                 "v2_media_type": v2_mtype if settings.enable_v2_runner_ups else None,
@@ -1248,6 +1371,135 @@ def _inject_v1_strobe_stills(
     return new_slots, synced_v3
 
 
+def _insert_story_gap_placeholders(
+    populated_slots: list[dict[str, Any]],
+    v3_flashes: list[dict[str, Any]],
+    gaps: list[dict[str, Any]],
+    fps: float,
+    fallback_start: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Insert missing-shot storyboard placeholder cards after their target beat and shift subsequent times."""
+    if not gaps:
+        return populated_slots, v3_flashes
+
+    base_slots = [dict(s) for s in populated_slots]
+    base_start = float(base_slots[0]["start_sec"]) if base_slots else float(fallback_start)
+    sorted_gaps = sorted(gaps, key=lambda g: int(g.get("after_beat_idx") or 0))
+
+    # Build mapping from original slot_idx -> list of gap placeholders to insert before/after
+    inserts_after_pos: dict[int, list[dict[str, Any]]] = {}
+    for g_idx, g in enumerate(sorted_gaps, start=1):
+        try:
+            after_beat = max(0, int(g.get("after_beat_idx") or 0))
+        except (TypeError, ValueError):
+            after_beat = 0
+        try:
+            g_dur = max(1.0, float(g.get("suggested_duration_sec") or 5.0))
+        except (TypeError, ValueError):
+            g_dur = 5.0
+        g_dur = _quantize_time(g_dur, fps or 24.0)
+        missing_action = str(g.get("missing_action") or "Ontbrekend verhaalshot").strip()
+        gap_prompt = str(g.get("suggested_kling_prompt") or "").strip()
+
+        insert_pos = -1
+        if after_beat > 0:
+            for pos, sl in enumerate(base_slots):
+                b_val = sl.get("v1_beat_idx")
+                if b_val is not None and int(b_val) <= after_beat:
+                    insert_pos = pos
+        placeholder = {
+            "slot_idx": 0,
+            "start_sec": 0.0,
+            "end_sec": g_dur,
+            "duration_sec": g_dur,
+            "energy": 4.0,
+            "percussive": 3.0,
+            "harmonic": 5.0,
+            "section_name": (base_slots[max(0, insert_pos)]["section_name"] if base_slots else "Storyboard"),
+            "transition_in": "cut",
+            "transition_dur": 0.0,
+            "is_strobe_burst": False,
+            "is_strobe_still": False,
+            "locked": False,
+            "is_gap_placeholder": True,
+            "gap_action": missing_action,
+            "gap_prompt": gap_prompt,
+            "gap_after_beat_idx": after_beat,
+            "v1_file_id": f"__story_gap_{g_idx}__",
+            "v1_filename": f"ONTBREKEND SHOT: {missing_action[:48]}",
+            "v1_media_type": "gap_placeholder",
+            "v1_in_sec": 0.0,
+            "v1_speed": 1.0,
+            "v1_still_motion": "static_breath",
+            "v1_still_subtlety": 1.0,
+            "v1_energy": 4.0,
+            "v1_color": "#1e1b4b",
+            "v1_scene_order": 999,
+            "v1_beat_idx": after_beat,
+            "v1_fit_score": 0.0,
+            "v2_file_id": None,
+            "v2_filename": None,
+            "v2_media_type": None,
+            "v2_in_sec": 0.0,
+            "v2_speed": 1.0,
+            "v2_still_motion": "static_breath",
+        }
+        inserts_after_pos.setdefault(insert_pos, []).append(placeholder)
+
+    rebuilt: list[dict[str, Any]] = []
+    shift_by_orig_slot_idx: dict[int, float] = {}
+    cum_shift = 0.0
+    cursor = base_start
+
+    for ph in inserts_after_pos.get(-1, []):
+        ph_copy = dict(ph)
+        ph_copy["start_sec"] = round(cursor, 4)
+        ph_copy["end_sec"] = round(cursor + float(ph_copy["duration_sec"]), 4)
+        cursor = ph_copy["end_sec"]
+        cum_shift += float(ph_copy["duration_sec"])
+        rebuilt.append(ph_copy)
+
+    for pos, sl in enumerate(base_slots):
+        orig_idx = int(sl.get("slot_idx", pos))
+        shift_by_orig_slot_idx[orig_idx] = cum_shift
+        sl_copy = dict(sl)
+        dur = float(sl_copy.get("duration_sec") or max(0.04, float(sl_copy["end_sec"]) - float(sl_copy["start_sec"])))
+        sl_copy["start_sec"] = round(cursor, 4)
+        sl_copy["end_sec"] = round(cursor + dur, 4)
+        sl_copy["duration_sec"] = round(dur, 4)
+        cursor = sl_copy["end_sec"]
+        rebuilt.append(sl_copy)
+
+        for ph in inserts_after_pos.get(pos, []):
+            ph_copy = dict(ph)
+            ph_copy["start_sec"] = round(cursor, 4)
+            ph_copy["end_sec"] = round(cursor + float(ph_copy["duration_sec"]), 4)
+            cursor = ph_copy["end_sec"]
+            cum_shift += float(ph_copy["duration_sec"])
+            rebuilt.append(ph_copy)
+
+    orig_to_new_idx: dict[int, int] = {}
+    new_pos = 0
+    for idx, sl in enumerate(rebuilt):
+        if not sl.get("is_gap_placeholder"):
+            orig_idx = int(sl.get("slot_idx", new_pos))
+            orig_to_new_idx[orig_idx] = idx
+            new_pos += 1
+        sl["slot_idx"] = idx
+
+    shifted_flashes: list[dict[str, Any]] = []
+    for vf in v3_flashes:
+        vf_copy = dict(vf)
+        o_idx = int(vf_copy.get("slot_idx") or 0)
+        delta = shift_by_orig_slot_idx.get(o_idx, 0.0)
+        vf_copy["start_sec"] = round(float(vf_copy.get("start_sec") or 0.0) + delta, 4)
+        if o_idx in orig_to_new_idx:
+            vf_copy["slot_idx"] = orig_to_new_idx[o_idx]
+        shifted_flashes.append(vf_copy)
+
+    return rebuilt, shifted_flashes
+
+
 def generate_timeline(
     assets: list[dict[str, Any]],
     track: dict[str, Any],
@@ -1257,11 +1509,65 @@ def generate_timeline(
     exclude_muted: bool = False,
     audio_start_sec: float = 0.0,
     audio_end_sec: float | None = None,
+    story_analysis: dict[str, Any] | None = None,
+    manual_unmuted_ids: set[str] | None = None,
+    manual_muted_ids: set[str] | None = None,
+    allow_muted_as_flashes: bool | None = None,
+    include_story_gaps: bool | None = None,
 ) -> dict[str, Any]:
     """Generate a complete multi-track (V1 + V2 Runner-Ups + V3 Flashes + A1 + Markers) montage timeline."""
-    working_assets = [a for a in assets if not (exclude_muted and is_asset_muted(a))]
-    if not working_assets:
+    base_working = [a for a in assets if not (exclude_muted and is_asset_muted(a))]
+    if not base_working:
         raise ValueError("Geen media-clips beschikbaar in je selectie.")
+
+    story_ctrl = _extract_story_controls(
+        story_analysis,
+        manual_unmuted_ids=manual_unmuted_ids,
+        manual_muted_ids=manual_muted_ids,
+    )
+    effective_muted_ids: set[str] = story_ctrl["effective_muted_ids"]
+    assignments_map: dict[str, dict[str, Any]] = story_ctrl["assignments_map"]
+    beat_camera_map: dict[int, str] = story_ctrl["beat_camera_map"]
+    num_story_beats: int = int(story_ctrl["num_beats"] or 0)
+    story_gaps: list[dict[str, Any]] = story_ctrl["gaps"]
+
+    eff_allow_muted_flashes = (
+        bool(settings.allow_muted_as_flashes)
+        if allow_muted_as_flashes is None
+        else bool(allow_muted_as_flashes)
+    )
+    eff_include_gaps = (
+        bool(settings.include_story_gaps)
+        if include_story_gaps is None
+        else bool(include_story_gaps)
+    )
+
+    def _enrich_story_asset(a: dict[str, Any]) -> dict[str, Any]:
+        fid = str(a.get("file_id") or "")
+        info = assignments_map.get(fid)
+        if not info:
+            return a
+        cp = dict(a)
+        cp["story_beat_idx"] = info["beat_idx"]
+        cp["story_fit_score"] = info["fit_score"]
+        cp["story_camera_type"] = info["camera_type"]
+        return cp
+
+    unmuted_working = [
+        _enrich_story_asset(a)
+        for a in base_working
+        if str(a.get("file_id") or "") not in effective_muted_ids
+    ]
+    working_assets = unmuted_working if unmuted_working else [_enrich_story_asset(a) for a in base_working]
+    muted_flash_pool = (
+        [
+            a
+            for a in base_working
+            if str(a.get("file_id") or "") in effective_muted_ids and _get_effective_energy(a) >= 6.0
+        ]
+        if eff_allow_muted_flashes and effective_muted_ids
+        else []
+    )
 
     a_start, a_end = resolve_audio_range(track, audio_start_sec, audio_end_sec)
     rng = random.Random(int(settings.seed))
@@ -1273,12 +1579,23 @@ def generate_timeline(
         still_candidates = [
             a
             for a in project_stills
-            if _is_still_asset(a) and not (exclude_muted and is_asset_muted(a))
+            if _is_still_asset(a)
+            and not (exclude_muted and is_asset_muted(a))
+            and str(a.get("file_id") or "") not in effective_muted_ids
         ]
         require_stills = True
     else:
         still_candidates = [a for a in working_assets if _is_still_asset(a)]
         require_stills = False
+
+    v3_flash_candidates = list(still_candidates)
+    if muted_flash_pool:
+        seen_flash_ids = {str(a.get("file_id") or "") for a in v3_flash_candidates}
+        for mf in muted_flash_pool:
+            mf_id = str(mf.get("file_id") or "")
+            if mf_id and mf_id not in seen_flash_ids:
+                v3_flash_candidates.append(mf)
+                seen_flash_ids.add(mf_id)
 
     if int(settings.stills_ratio_target) <= 0:
         video_only = [a for a in working_assets if not _is_still_asset(a)]
@@ -1289,11 +1606,12 @@ def generate_timeline(
     video_pool = [a for a in pool if not _is_still_asset(a)]
     still_pool = [a for a in pool if _is_still_asset(a)]
 
-    # Precompute story rank (0..1) sorted by (chapter_order, scene_order, created_at, filename)
+    # Precompute story rank (0..1) sorted by (chapter_order, beat_idx, scene_order, created_at, filename)
     ordered_assets = sorted(
         pool,
         key=lambda a: (
             a.get("chapter_order") if a.get("chapter_order") is not None else 999999,
+            a.get("story_beat_idx") if a.get("story_beat_idx") is not None else 999,
             a.get("scene_order") if a.get("scene_order") is not None else 999,
             a.get("created_at") or "",
             a.get("filename") or "",
@@ -1345,6 +1663,8 @@ def generate_timeline(
                 rank_by_story,
                 rng,
                 usage_counts=usage_counts,
+                num_story_beats=num_story_beats,
+                beat_camera_map=beat_camera_map,
             )
             keyed.append(((u_cnt, is_imm, in_cd, recency_rank, -sc), a))
         keyed.sort(key=lambda pair: pair[0])
@@ -1482,6 +1802,8 @@ def generate_timeline(
                 "v1_energy": round(_get_effective_energy(v1_asset), 2),
                 "v1_color": v1_asset.get("dominant_color") or "#6d28d9",
                 "v1_scene_order": v1_asset.get("scene_order", 999),
+                "v1_beat_idx": v1_asset.get("story_beat_idx"),
+                "v1_fit_score": v1_asset.get("story_fit_score"),
                 "v2_file_id": v2_asset["file_id"] if v2_asset else None,
                 "v2_filename": v2_asset["filename"] if v2_asset else None,
                 "v2_media_type": v2_asset["media_type"] if v2_asset else None,
@@ -1499,10 +1821,10 @@ def generate_timeline(
         populated_slots=populated_slots,
         track=track,
         settings=settings,
-        still_candidates=still_candidates,
+        still_candidates=v3_flash_candidates,
         fallback_by_slot=fallback_by_slot,
         rng=rng,
-        require_stills=require_stills,
+        require_stills=require_stills and not muted_flash_pool,
         global_usage_counts=usage_counts,
     )
 
@@ -1516,6 +1838,15 @@ def generate_timeline(
         rng=rng,
         strict_story=strict_story,
     )
+
+    if eff_include_gaps and story_gaps:
+        populated_slots, v3_flashes = _insert_story_gap_placeholders(
+            populated_slots=populated_slots,
+            v3_flashes=v3_flashes,
+            gaps=story_gaps,
+            fps=float(settings.fps or 24.0),
+            fallback_start=a_start,
+        )
 
     markers = _generate_markers(track, populated_slots, audio_start_sec=a_start, audio_end_sec=a_end)
     n_cuts = len(populated_slots)
@@ -1536,11 +1867,21 @@ def generate_timeline(
     eff_start = round(populated_slots[0]["start_sec"], 4) if populated_slots else a_start
     eff_end = round(populated_slots[-1]["end_sec"], 4) if populated_slots else a_end
     used_unique_videos = len(
-        {s["v1_file_id"] for s in populated_slots if str(s.get("v1_media_type") or "").lower() not in ("image", "still", "photo")}
+        {
+            s["v1_file_id"]
+            for s in populated_slots
+            if not s.get("is_gap_placeholder")
+            and str(s.get("v1_media_type") or "").lower() not in ("image", "still", "photo")
+        }
         | {vf["file_id"] for vf in v3_flashes if not _is_still_asset(vf)}
     )
     used_unique_stills = len(
-        {s["v1_file_id"] for s in populated_slots if str(s.get("v1_media_type") or "").lower() in ("image", "still", "photo")}
+        {
+            s["v1_file_id"]
+            for s in populated_slots
+            if not s.get("is_gap_placeholder")
+            and str(s.get("v1_media_type") or "").lower() in ("image", "still", "photo")
+        }
         | {vf["file_id"] for vf in v3_flashes if _is_still_asset(vf)}
     )
 
@@ -1570,9 +1911,10 @@ def generate_timeline(
             "used_unique_videos": used_unique_videos,
             "used_unique_stills": used_unique_stills,
             "unique_assets_used": len(
-                {s["v1_file_id"] for s in populated_slots}
+                {s["v1_file_id"] for s in populated_slots if not s.get("is_gap_placeholder")}
                 | {vf["file_id"] for vf in v3_flashes}
             ),
+            "story_gap_count": sum(1 for s in populated_slots if s.get("is_gap_placeholder")),
         },
     }
 
@@ -1586,6 +1928,11 @@ def generate_abc_takes(
     exclude_muted: bool = False,
     audio_start_sec: float = 0.0,
     audio_end_sec: float | None = None,
+    story_analysis: dict[str, Any] | None = None,
+    manual_unmuted_ids: set[str] | None = None,
+    manual_muted_ids: set[str] | None = None,
+    allow_muted_as_flashes: bool | None = None,
+    include_story_gaps: bool | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Generate 3 curated creative takes (A: Current, B: Alt Rhythm/Seed, C: Bold Contrast)."""
     s_a = copy.deepcopy(base_settings)
@@ -1599,6 +1946,14 @@ def generate_abc_takes(
     s_c.color_flow_mode = "psychedelic_contrast" if base_settings.color_flow_mode == "smooth" else "smooth"
     s_c.story_order_lock = max(0, base_settings.story_order_lock - 25)
 
+    story_kwargs = {
+        "story_analysis": story_analysis,
+        "manual_unmuted_ids": manual_unmuted_ids,
+        "manual_muted_ids": manual_muted_ids,
+        "allow_muted_as_flashes": allow_muted_as_flashes,
+        "include_story_gaps": include_story_gaps,
+    }
+
     return {
         "A": generate_timeline(
             assets,
@@ -1609,6 +1964,7 @@ def generate_abc_takes(
             exclude_muted=exclude_muted,
             audio_start_sec=audio_start_sec,
             audio_end_sec=audio_end_sec,
+            **story_kwargs,
         ),
         "B": generate_timeline(
             assets,
@@ -1619,6 +1975,7 @@ def generate_abc_takes(
             exclude_muted=exclude_muted,
             audio_start_sec=audio_start_sec,
             audio_end_sec=audio_end_sec,
+            **story_kwargs,
         ),
         "C": generate_timeline(
             assets,
@@ -1629,6 +1986,7 @@ def generate_abc_takes(
             exclude_muted=exclude_muted,
             audio_start_sec=audio_start_sec,
             audio_end_sec=audio_end_sec,
+            **story_kwargs,
         ),
     }
 

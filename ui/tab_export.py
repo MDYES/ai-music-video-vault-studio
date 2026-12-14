@@ -17,6 +17,7 @@ from exporters import (
 )
 from hyperframes_bridge import (
     STROBE_STYLES,
+    build_hyperframes_render_output_path,
     detect_hyperframes_runtime,
     export_hyperframes_project,
     launch_hyperframes_studio,
@@ -199,6 +200,7 @@ def _export_active_take_to_hyperframes(
     height: int,
     fps: int,
     strobe_style: str = "none",
+    effect_studio: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export the full active Director Take timeline + master audio to `config.HYPERFRAMES_STUDIO_DIR`."""
     audio_src = _resolve_active_audio_path(track)
@@ -225,6 +227,7 @@ def _export_active_take_to_hyperframes(
             bpm=float(tl_bpm) if tl_bpm else None,
             conn=conn,
             strobe_style=strobe_style,
+            effect_studio=effect_studio,
         )
     finally:
         conn.close()
@@ -413,6 +416,7 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                     height=int(fmt_info["height"]),
                     fps=int(fmt_info["fps"]),
                     strobe_style=exp_strobe_style,
+                    effect_studio=st.session_state.get("effect_studio") if exp_strobe_style == "none" else None,
                 )
                 valid_cnt = res_hf.get("valid_clip_count", res_hf.get("clip_count", 0))
                 total_cnt = res_hf.get("clip_count", 0)
@@ -501,13 +505,54 @@ def render_tab_export(all_assets: list[dict[str, Any]], track: dict[str, Any] | 
                     if res_hf.get("valid_clip_count", 0) == 0 and res_hf.get("clip_count", 0) > 0:
                         st.error(res_hf.get("error") or "Geen geldige bronbestanden gevonden voor HyperFrames-export.")
                     else:
-                        hf_out_mp4 = config.EXPORTS_DIR / f"{safe_name}_{active_key}_hyperframes.mp4"
-                        with st.spinner("Renderen via HyperFrames CLI..."):
-                            ok_cli, cli_msg = render_with_hyperframes_cli(Path(res_hf["out_dir"]), hf_out_mp4)
-                        if ok_cli:
-                            st.success(f"HyperFrames MP4 gerenderd: `{cli_msg}`")
+                        hf_out_mp4 = build_hyperframes_render_output_path(
+                            f"{safe_name}_{active_key}",
+                            exports_dir=config.EXPORTS_DIR,
+                        )
+                        with st.spinner("Renderen via HyperFrames CLI & opnemen in Vault..."):
+                            render_res = render_with_hyperframes_cli(
+                                Path(res_hf["out_dir"]),
+                                hf_out_mp4,
+                                project_name=f"{proj_name}_Take_{active_key}",
+                                vault_dir=config.VAULT_DIR,
+                                register_in_vault=True,
+                                return_dict=True,
+                            )
+                        if isinstance(render_res, dict) and render_res.get("ok"):
+                            rendered_mp4 = str(render_res.get("output_mp4") or hf_out_mp4)
+                            st.session_state["last_hyperframes_render_mp4"] = rendered_mp4
+                            st.session_state["last_hyperframes_render_meta"] = render_res
+                            rel_display = str(render_res.get("rel_path") or f"05_exports/{Path(rendered_mp4).name}")
+                            if render_res.get("vault_registered"):
+                                st.success(
+                                    f"HyperFrames MP4 gerenderd en in Vault opgenomen: `{rel_display}` "
+                                    f"(ID `{render_res.get('file_id')}`)."
+                                )
+                            else:
+                                st.success(f"HyperFrames MP4 gerenderd: `{rel_display}`")
+                                if render_res.get("vault_error"):
+                                    st.warning(
+                                        f"Render opgeslagen, maar Vault-registratie gaf een waarschuwing: {render_res['vault_error']}"
+                                    )
                         else:
-                            st.warning(cli_msg)
+                            err_msg = render_res.get("message") if isinstance(render_res, dict) else str(render_res)
+                            st.warning(str(err_msg or "HyperFrames render mislukt."))
+            last_hf_mp4_raw = str(st.session_state.get("last_hyperframes_render_mp4") or "").strip()
+            last_hf_mp4 = Path(last_hf_mp4_raw) if last_hf_mp4_raw else None
+            if last_hf_mp4 and last_hf_mp4.exists() and last_hf_mp4.is_file():
+                last_hf_meta = st.session_state.get("last_hyperframes_render_meta") or {}
+                try:
+                    rel_mp4_label = last_hf_mp4.relative_to(config.VAULT_DIR).as_posix()
+                except ValueError:
+                    rel_mp4_label = f"05_exports/{last_hf_mp4.name}"
+                vault_badge = (
+                    f" · Vault-ID `{last_hf_meta['file_id']}` (beschikbaar in Vault-galerij)"
+                    if last_hf_meta.get("vault_registered") and last_hf_meta.get("file_id")
+                    else ""
+                )
+                st.markdown(f"**🎬 Laatste HyperFrames Render:** `{rel_mp4_label}`{vault_badge}")
+                st.caption(f"Opgeslagen pad: `{last_hf_mp4}`")
+                st.video(str(last_hf_mp4))
             hf_url = str(st.session_state.get("last_hyperframes_url") or "").strip()
             hf_port = st.session_state.get("last_hyperframes_port")
             if hf_url:
