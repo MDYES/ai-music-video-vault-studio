@@ -20,7 +20,8 @@ STUDIO_PAGES: list[tuple[str, str]] = [
     ("scene_studio", "🎭 Scène-Studio"),
     ("music", "🎵 Muziek"),
     ("director", "🌀 Regisseur"),
-    ("export", "🎬 Export"),
+    ("export", "🎬 Render / Export"),
+    ("renders", "🎬 Opgeslagen Renders"),
 ]
 VALID_PAGE_KEYS = {k for k, _ in STUDIO_PAGES}
 
@@ -29,6 +30,30 @@ PREVIEW_RESOLUTIONS: dict[str, tuple[str, tuple[int, int]]] = {
     "960x540": ("960×540 — Scherp", (960, 540)),
     "1280x720": ("1280×720 — HD", (1280, 720)),
 }
+
+TILE_SIZE_OPTIONS: tuple[str, ...] = ("small", "medium", "large")
+TILE_SIZE_LABELS: dict[str, str] = {"small": "Klein", "medium": "Middel", "large": "Groot"}
+
+
+def resolve_tile_size_metrics(raw_value: Any) -> tuple[str, int, str]:
+    """Map tile size (or legacy board_tile_size / cols_per_row) to `(tile_size, cols_per_row, board_tile_size)`."""
+    if isinstance(raw_value, bool):
+        return ("medium", 3, "normal")
+    if isinstance(raw_value, (int, float)):
+        ival = int(raw_value)
+        if ival >= 4:
+            return ("small", 4, "compact")
+        if ival <= 2:
+            return ("large", 2, "large")
+        return ("medium", 3, "normal")
+    tok = str(raw_value or "").strip().lower()
+    if tok in ("small", "compact", "klein", "4"):
+        return ("small", 4, "compact")
+    if tok in ("large", "groot", "2"):
+        return ("large", 2, "large")
+    if tok in ("medium", "normal", "normaal", "middel", "3"):
+        return ("medium", 3, "normal")
+    return ("medium", 3, "normal")
 
 
 def safe_slug(name: str) -> str:
@@ -52,6 +77,18 @@ def cleanup_old_previews(prefix: str, keep_filename: str) -> None:
 
 
 def collect_persistable_settings() -> dict[str, Any]:
+    tile_sz, cols_per_row, board_tile_sz = resolve_tile_size_metrics(
+        st.session_state.get("tile_size")
+        or st.session_state.get("board_tile_size")
+        or st.session_state.get("cols_per_row", 3)
+    )
+    dur_mode = str(st.session_state.get("total_video_duration_mode") or "follow_audio")
+    if dur_mode not in ("follow_audio", "fixed_max"):
+        dur_mode = "follow_audio"
+    try:
+        dur_max = max(10, min(600, int(st.session_state.get("total_video_max_sec", 60) or 60)))
+    except (TypeError, ValueError):
+        dur_max = 60
     return {
         "active_page": st.session_state.get("active_page", "vault"),
         "active_preset": st.session_state.get("active_preset", "alchemist_auto"),
@@ -59,7 +96,8 @@ def collect_persistable_settings() -> dict[str, Any]:
         "active_track_id": st.session_state.get("active_track_id"),
         "project_name": st.session_state.get("project_name", "AI_Music_Video_01"),
         "export_format_key": st.session_state.get("export_format_key", "yt_4k_24"),
-        "cols_per_row": int(st.session_state.get("cols_per_row", 3)),
+        "tile_size": tile_sz,
+        "cols_per_row": cols_per_row,
         "sort_option": st.session_state.get("sort_option", db.SORT_OPTIONS[0]),
         "active_scene_name": st.session_state.get("active_scene_name", ""),
         "preview_stills_pct": int(st.session_state.get("preview_stills_pct", 0)),
@@ -68,7 +106,9 @@ def collect_persistable_settings() -> dict[str, Any]:
         "preview_still_sec": float(st.session_state.get("preview_still_sec", 1.8)),
         "preview_still_motion": st.session_state.get("preview_still_motion", "auto"),
         "preview_res_key": st.session_state.get("preview_res_key", "640x360"),
-        "board_tile_size": st.session_state.get("board_tile_size", "large"),
+        "board_tile_size": board_tile_sz,
+        "total_video_duration_mode": dur_mode,
+        "total_video_max_sec": dur_max,
         "auto_sync_on_startup": bool(st.session_state.get("auto_sync_on_startup", False)),
         "effect_studio": copy.deepcopy(normalize_effect_studio(st.session_state.get("effect_studio"))),
         "tile_size_v2_default": True,
@@ -114,12 +154,19 @@ def init_session_state(conn=None) -> None:
         "scene_preview_sig": "",
         "master_mp4_path": None,
         "last_fcpxml_path": None,
+        "last_mlt_path": None,
+        "last_mlt_proxy_mp4": None,
+        "last_mlt_1080p_mp4": None,
+        "last_mlt_import_summary": "",
+        "selected_render_target": None,
+        "timeline_state": None,
         "last_hyperframes_dir": str(config.HYPERFRAMES_STUDIO_DIR.expanduser().resolve()),
         "last_hyperframes_url": "",
         "last_hyperframes_port": None,
         "effect_studio": default_effect_studio_config(),
         "project_name": "AI_Music_Video_01",
         "export_format_key": "yt_4k_24",
+        "tile_size": "medium",
         "cols_per_row": 3,
         "sort_option": db.SORT_OPTIONS[0],
         "active_scene_name": "",
@@ -131,7 +178,9 @@ def init_session_state(conn=None) -> None:
         "preview_still_sec": 1.8,
         "preview_still_motion": "auto",
         "preview_res_key": "640x360",
-        "board_tile_size": "large",
+        "board_tile_size": "normal",
+        "total_video_duration_mode": "follow_audio",
+        "total_video_max_sec": 60,
         "auto_sync_on_startup": False,
         "_auto_sync_done": False,
         "_scan_feedback": None,
@@ -156,6 +205,7 @@ def init_session_state(conn=None) -> None:
                 "active_preset",
                 "project_name",
                 "export_format_key",
+                "tile_size",
                 "cols_per_row",
                 "sort_option",
                 "active_scene_name",
@@ -166,6 +216,8 @@ def init_session_state(conn=None) -> None:
                 "preview_still_motion",
                 "preview_res_key",
                 "board_tile_size",
+                "total_video_duration_mode",
+                "total_video_max_sec",
                 "auto_sync_on_startup",
                 "last_saved_at",
             ):
@@ -173,11 +225,21 @@ def init_session_state(conn=None) -> None:
                     st.session_state[k] = saved[k]
             if st.session_state.get("active_page") not in VALID_PAGE_KEYS:
                 st.session_state["active_page"] = "vault"
-            if not saved.get("tile_size_v2_default"):
-                # One-time upgrade: older settings files get the new default "Groot" tiles.
-                st.session_state["board_tile_size"] = "large"
-            if st.session_state.get("board_tile_size") not in ("compact", "normal", "large"):
-                st.session_state["board_tile_size"] = "large"
+            raw_tile = saved.get("tile_size")
+            if raw_tile is None:
+                raw_tile = saved.get("board_tile_size") or saved.get("cols_per_row") or "medium"
+            t_sz, c_row, b_sz = resolve_tile_size_metrics(raw_tile)
+            st.session_state["tile_size"] = t_sz
+            st.session_state["cols_per_row"] = c_row
+            st.session_state["board_tile_size"] = b_sz
+            if st.session_state.get("total_video_duration_mode") not in ("follow_audio", "fixed_max"):
+                st.session_state["total_video_duration_mode"] = "follow_audio"
+            try:
+                st.session_state["total_video_max_sec"] = max(
+                    10, min(600, int(st.session_state.get("total_video_max_sec", 60) or 60))
+                )
+            except (TypeError, ValueError):
+                st.session_state["total_video_max_sec"] = 60
             if st.session_state.get("preview_res_key") not in PREVIEW_RESOLUTIONS:
                 st.session_state["preview_res_key"] = "640x360"
             if st.session_state.get("preview_still_motion") != "auto" and st.session_state.get("preview_still_motion") not in STILL_MOTION_PROFILES:

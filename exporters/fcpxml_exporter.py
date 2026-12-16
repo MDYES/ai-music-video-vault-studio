@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 
 import config
 from still_motion import compute_still_keyframes
+from timeline_state import TimelineState
 
 EXPORT_FORMATS: dict[str, dict[str, Any]] = {
     "yt_4k_24": {
@@ -200,7 +201,7 @@ def _indent_xml(elem: ET.Element, level: int = 0) -> None:
 
 
 def export_fcpxml(
-    timeline: dict[str, Any],
+    timeline: dict[str, Any] | TimelineState,
     track: dict[str, Any],
     assets_by_id: dict[str, dict[str, Any]],
     output_path: Path,
@@ -215,7 +216,12 @@ def export_fcpxml(
     include_beat_markers: bool = False,
     vault_dir: Path | None = None,
 ) -> Path:
-    """Export timeline to a DaVinci Resolve compatible FCPXML 1.10 document."""
+    """Export timeline (or central TimelineState) to a non-destructive DaVinci Resolve FCPXML 1.10 document."""
+    if isinstance(timeline, TimelineState):
+        timeline = timeline.to_director_timeline()
+    elif isinstance(timeline, dict) and "segments" in timeline and "slots" not in timeline:
+        timeline = TimelineState.from_dict(timeline).to_director_timeline()
+
     fmt = EXPORT_FORMATS.get(format_key, EXPORT_FORMATS["yt_4k_24"])
     out_w = int(width or fmt["width"])
     out_h = int(height or fmt["height"])
@@ -251,31 +257,78 @@ def export_fcpxml(
             uid="FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265",
         )
 
-    # Register unique media assets
+    # Register unique media assets (using full original source_path & full source_duration for non-destructive trims)
     asset_ref_map: dict[str, str] = {}
+    slot_meta_by_fid: dict[str, dict[str, Any]] = {}
     res_counter = 2
     used_file_ids: list[str] = []
     for s in slots:
-        for fid_key in ("v1_file_id", "v2_file_id"):
-            fid = s.get(fid_key)
-            if fid and fid not in used_file_ids:
-                used_file_ids.append(fid)
+        v1_fid = s.get("v1_file_id")
+        if v1_fid:
+            if v1_fid not in used_file_ids:
+                used_file_ids.append(v1_fid)
+            slot_meta_by_fid.setdefault(
+                v1_fid,
+                {
+                    "filename": s.get("v1_filename") or v1_fid,
+                    "media_type": s.get("v1_media_type") or "video",
+                    "source_path": s.get("v1_source_path") or s.get("source_path") or "",
+                    "rel_path": s.get("v1_rel_path") or "",
+                    "source_duration": float(s.get("v1_source_duration") or s.get("source_duration") or 0.0),
+                },
+            )
+        v2_fid = s.get("v2_file_id")
+        if v2_fid:
+            if v2_fid not in used_file_ids:
+                used_file_ids.append(v2_fid)
+            slot_meta_by_fid.setdefault(
+                v2_fid,
+                {
+                    "filename": s.get("v2_filename") or v2_fid,
+                    "media_type": s.get("v2_media_type") or "video",
+                    "source_path": s.get("v2_source_path") or "",
+                    "rel_path": "",
+                    "source_duration": float(s.get("v2_source_duration") or 0.0),
+                },
+            )
     for vf in timeline.get("v3_flashes") or []:
         fid = vf.get("file_id")
-        if fid and fid not in used_file_ids:
-            used_file_ids.append(fid)
+        if fid:
+            if fid not in used_file_ids:
+                used_file_ids.append(fid)
+            slot_meta_by_fid.setdefault(
+                fid,
+                {
+                    "filename": vf.get("filename") or fid,
+                    "media_type": vf.get("media_type") or "image",
+                    "source_path": vf.get("source_path") or "",
+                    "rel_path": "",
+                    "source_duration": float(vf.get("source_duration") or 0.0),
+                },
+            )
 
     for fid in used_file_ids:
         a = assets_by_id.get(fid)
-        if not a:
+        sm = slot_meta_by_fid.get(fid) or {}
+        if not a and not sm.get("source_path"):
             continue
         ref_id = f"r{res_counter}"
         res_counter += 1
         asset_ref_map[fid] = ref_id
 
-        abs_media = str(v_dir / a["rel_path"])
-        is_still = a.get("media_type") == "image"
-        raw_dur = float(a.get("duration_sec") or 0.0)
+        abs_media = str(sm.get("source_path") or "").strip()
+        if not abs_media and a:
+            raw_abs = str(a.get("abs_path") or a.get("path") or "").strip()
+            abs_media = raw_abs if raw_abs else str(v_dir / a["rel_path"])
+        elif not abs_media and sm.get("rel_path"):
+            abs_media = str(v_dir / sm["rel_path"])
+
+        mtype = str((a or {}).get("media_type") or sm.get("media_type") or "video").lower()
+        is_still = mtype in ("image", "still", "photo")
+        raw_dur = max(
+            float((a or {}).get("duration_sec") or 0.0),
+            float(sm.get("source_duration") or 0.0),
+        )
         src_dur_str = "0s" if is_still else _sec_to_fcpxml_time(max(0.5, raw_dur), out_fps)
 
         # Register optional per-still native format or reuse r1
@@ -283,7 +336,7 @@ def export_fcpxml(
             resources,
             "asset",
             id=ref_id,
-            name=a.get("filename") or fid,
+            name=(a or {}).get("filename") or sm.get("filename") or fid,
             start="0s",
             duration=src_dur_str,
             hasVideo="1",
@@ -503,6 +556,12 @@ def export_fcpxml(
             note_parts.append(f"Scène-info: {sc_desc}")
         if is_still:
             note_parts.append(f"Still Motion: {s.get('v1_still_motion')}")
+        if s.get("is_plot_clip") or s.get("v1_is_plot_clip"):
+            note_parts.append("Plot-clip (beschermd)")
+        if s.get("effects"):
+            fx_names = ", ".join(str(e.get("effect_type") or "") for e in (s.get("effects") or []) if isinstance(e, dict))
+            if fx_names:
+                note_parts.append(f"Effecten: {fx_names}")
         if prompt_txt:
             note_parts.append(f"Prompt: {prompt_txt}")
         note_el = ET.SubElement(clip_el, "note")

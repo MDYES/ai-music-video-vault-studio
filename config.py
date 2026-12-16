@@ -1,4 +1,4 @@
-"""Dynamic path configuration for AI Video Vault — Alchemist Studio."""
+"""Dynamic path configuration for AI Video Vault — Regisseur Studio."""
 from __future__ import annotations
 
 import os

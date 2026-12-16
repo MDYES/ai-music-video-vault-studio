@@ -1570,23 +1570,22 @@
 
   .nle-topbar {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    flex-direction: column;
+    align-items: stretch;
     gap: 8px;
-    flex-wrap: wrap;
     background: #111114;
     border: 1px solid #222228;
     border-radius: 10px;
-    padding: 7px 11px;
+    padding: 8px 11px;
   }
 
   .nle-scene-pills {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
-    overflow-x: auto;
-    flex: 1;
-    min-width: 200px;
+    width: 100%;
+    overflow-x: visible;
     padding: 2px 0;
   }
 
@@ -1635,9 +1634,11 @@
 
   .nle-top-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: flex-end;
     gap: 6px;
-    flex-shrink: 0;
+    width: 100%;
   }
 
   .nle-btn-ghost {
@@ -1829,9 +1830,9 @@
 
   .nle-bin-panel .clip-grid {
     display: grid !important;
-    grid-template-columns: repeat(auto-fill, minmax(var(--nle-tile-min, 152px), 1fr));
-    gap: 9px;
-    padding: 8px;
+    grid-template-columns: repeat(var(--nle-tile-cols, 3), minmax(0, 1fr));
+    gap: var(--nle-tile-gap, 9px);
+    padding: var(--nle-tile-pad, 8px);
     background: #08080a;
     border: 1px solid #1b1b20;
     border-radius: 8px;
@@ -1839,6 +1840,8 @@
 
   .nle-bin-panel .clip-tile {
     width: 100% !important;
+    min-width: 0;
+    overflow: hidden;
     border-radius: 7px;
     background: #141418;
     border: 1.5px solid #27272f;
@@ -1930,6 +1933,36 @@
     border-radius: 5px;
     font-size: 9.5px;
     box-shadow: none;
+  }
+
+  #root[data-tile-size="compact"] .nle-bin-panel .clip-foot {
+    padding: 3px 5px;
+    gap: 3px;
+  }
+
+  #root[data-tile-size="compact"] .nle-bin-panel .clip-name {
+    font-size: 9.5px;
+  }
+
+  #root[data-tile-size="compact"] .nle-bin-panel .clip-num {
+    top: 3px;
+    left: 3px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    font-size: 9px;
+  }
+
+  #root[data-tile-size="compact"] .nle-tile-dur {
+    bottom: 3px;
+    right: 3px;
+    padding: 1px 4px;
+    font-size: 8.5px;
+  }
+
+  #root[data-tile-size="compact"] .nle-bin-panel .clip-mute-btn {
+    padding: 1px 4px;
+    font-size: 8.5px;
   }
 
   .nle-monitor-panel {
@@ -2135,13 +2168,19 @@
   .nle-prompt-wrap {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
 
-  .nle-prompt-input {
+  .nle-field-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #a1a1aa;
+    margin-top: 2px;
+  }
+
+  .nle-prompt-input,
+  .nle-tags-input {
     width: 100%;
-    min-height: 54px;
-    resize: vertical;
     background: #09090b;
     border: 1px solid #25252c;
     border-radius: 6px;
@@ -2154,7 +2193,13 @@
     -webkit-user-select: text !important;
   }
 
-  .nle-prompt-input:focus {
+  .nle-prompt-input {
+    min-height: 52px;
+    resize: vertical;
+  }
+
+  .nle-prompt-input:focus,
+  .nle-tags-input:focus {
     outline: none;
     border-color: #22d3ee;
   }
@@ -3848,19 +3893,38 @@
 
     const box = document.createElement("div");
     box.className = "thumb-box";
-    if (clip.thumb) {
+    const tileImgSrc = clip.thumb || (isStill ? clip.media_url : "");
+    if (tileImgSrc) {
       const img = document.createElement("img");
-      img.src = clip.thumb;
+      img.src = tileImgSrc;
       img.alt = clip.filename || "";
       img.draggable = false;
       img.onload = sendHeight;
+      img.onerror = function() {
+        if (clip.media_url && img.src !== clip.media_url && isStill) {
+          img.src = clip.media_url;
+          return;
+        }
+        img.remove();
+        const fb = document.createElement("div");
+        fb.className = "thumb-fallback";
+        fb.style.background = "linear-gradient(135deg, #451a03, #09090b)";
+        fb.style.fontSize = "11px";
+        fb.textContent = clip.missing_on_disk ? "⚠️ Ontbreekt" : (isStill ? "📷" : "🎬");
+        box.insertBefore(fb, box.firstChild);
+      };
       box.appendChild(img);
     } else {
       const fb = document.createElement("div");
       fb.className = "thumb-fallback";
       const bgCol = clip.dominant_color || (isStill ? "#451a03" : "#083344");
       fb.style.background = "linear-gradient(135deg, " + bgCol + ", #09090b)";
-      fb.textContent = isStill ? "📷" : "🎬";
+      if (clip.missing_on_disk) {
+        fb.style.fontSize = "11px";
+        fb.textContent = "⚠️ Ontbreekt";
+      } else {
+        fb.textContent = isStill ? "📷" : "🎬";
+      }
       box.appendChild(fb);
     }
 
@@ -4094,153 +4158,6 @@
     rightWrap.appendChild(meta);
 
     let drawer = null;
-    if (!isUnassigned) {
-      const hasDesc = Boolean((sc.notes && String(sc.notes).trim()) || (sc.mood_tags && String(sc.mood_tags).trim()));
-      const descBtn = document.createElement("button");
-      descBtn.type = "button";
-      descBtn.className = "desc-icon-btn nle-desc-toggle" + (hasDesc ? " has-desc" : "");
-      descBtn.textContent = "📝 Notitie";
-      descBtn.title = hasDesc
-        ? ("Scène-omschrijving & notitie bewerken (slaat op in scenes.json & DB): " + (sc.notes || sc.mood_tags))
-        : "Scène-omschrijving, notitie, kleur & sfeer bewerken (slaat op in scenes.json & database)";
-      descBtn.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
-      rightWrap.appendChild(descBtn);
-
-      drawer = document.createElement("div");
-      drawer.className = "scene-desc-drawer";
-      drawer.addEventListener("pointerdown", function(e) { e.stopPropagation(); });
-
-      const dTitle = document.createElement("div");
-      dTitle.className = "drawer-title";
-      dTitle.textContent = "📝 Scène-omschrijving & notitie — " + sc.name;
-      drawer.appendChild(dTitle);
-
-      const dGrid = document.createElement("div");
-      dGrid.className = "drawer-grid";
-
-      const fName = document.createElement("div");
-      fName.className = "drawer-field";
-      const lName = document.createElement("label");
-      lName.textContent = "Scène-naam";
-      inpName = document.createElement("input");
-      inpName.type = "text";
-      inpName.className = "drawer-input";
-      inpName.value = sc.name || "";
-      fName.appendChild(lName);
-      fName.appendChild(inpName);
-      dGrid.appendChild(fName);
-
-      const fCol = document.createElement("div");
-      fCol.className = "drawer-field";
-      const lCol = document.createElement("label");
-      lCol.textContent = "Kleur";
-      inpCol = document.createElement("input");
-      inpCol.type = "color";
-      inpCol.className = "drawer-color";
-      inpCol.value = sc.color || "#22d3ee";
-      fCol.appendChild(lCol);
-      fCol.appendChild(inpCol);
-      dGrid.appendChild(fCol);
-
-      const fEng = document.createElement("div");
-      fEng.className = "drawer-field";
-      const lEng = document.createElement("label");
-      lEng.textContent = "Energie (1–10)";
-      const rWrap = document.createElement("div");
-      rWrap.className = "drawer-range-wrap";
-      inpEng = document.createElement("input");
-      inpEng.type = "range";
-      inpEng.min = "1";
-      inpEng.max = "10";
-      inpEng.value = String(sc.target_energy || 5);
-      const valEng = document.createElement("span");
-      valEng.className = "drawer-range-val";
-      valEng.textContent = inpEng.value;
-      inpEng.addEventListener("input", function() { valEng.textContent = inpEng.value; });
-      rWrap.appendChild(inpEng);
-      rWrap.appendChild(valEng);
-      fEng.appendChild(lEng);
-      fEng.appendChild(rWrap);
-      dGrid.appendChild(fEng);
-
-      const fTags = document.createElement("div");
-      fTags.className = "drawer-field";
-      const lTags = document.createElement("label");
-      lTags.textContent = "Sfeer-tags";
-      inpTags = document.createElement("input");
-      inpTags.type = "text";
-      inpTags.className = "drawer-input";
-      inpTags.placeholder = "mistig, neon...";
-      inpTags.value = sc.mood_tags || "";
-      fTags.appendChild(lTags);
-      fTags.appendChild(inpTags);
-      dGrid.appendChild(fTags);
-
-      drawer.appendChild(dGrid);
-
-      const fNotes = document.createElement("div");
-      fNotes.className = "drawer-field";
-      const lNotes = document.createElement("label");
-      lNotes.textContent = "AI Scène-Beschrijving";
-      taNotes = document.createElement("textarea");
-      taNotes.className = "drawer-textarea";
-      taNotes.placeholder = "Beschrijf personages, sfeer en camerawerk van deze scène...";
-      taNotes.value = sc.notes || "";
-      taNotes.addEventListener("keydown", function(e) {
-        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-          e.preventDefault();
-          sendSceneMeta();
-        }
-      });
-      fNotes.appendChild(lNotes);
-      fNotes.appendChild(taNotes);
-      drawer.appendChild(fNotes);
-
-      const dActs = document.createElement("div");
-      dActs.className = "drawer-actions";
-      const clsBtn = document.createElement("button");
-      clsBtn.type = "button";
-      clsBtn.className = "drawer-close-btn";
-      clsBtn.textContent = "Sluiten";
-      clsBtn.addEventListener("click", function(e) {
-        e.stopPropagation();
-        drawer.classList.remove("open");
-        descBtn.classList.remove("active");
-        requestAnimationFrame(sendHeight);
-      });
-      const savBtn = document.createElement("button");
-      savBtn.type = "button";
-      savBtn.className = "drawer-save-btn";
-      savBtn.textContent = "💾 Opslaan";
-      savBtn.addEventListener("click", function(e) {
-        e.stopPropagation();
-        savBtn.textContent = "⏳ Opslaan...";
-        sendSceneMeta();
-      });
-      dActs.appendChild(clsBtn);
-      dActs.appendChild(savBtn);
-      drawer.appendChild(dActs);
-
-      descBtn.addEventListener("click", function(e) {
-        e.stopPropagation();
-        const willOpen = !drawer.classList.contains("open");
-        Array.from(root.querySelectorAll(".scene-desc-drawer.open")).forEach(el => el.classList.remove("open"));
-        Array.from(root.querySelectorAll(".nle-desc-toggle.active")).forEach(el => el.classList.remove("active"));
-        if (willOpen) {
-          drawer.classList.add("open");
-          descBtn.classList.add("active");
-          setTimeout(function() {
-            if (taNotes && typeof taNotes.focus === "function") {
-              taNotes.focus();
-            }
-            if (typeof drawer.scrollIntoView === "function") {
-              drawer.scrollIntoView({ block: "nearest" });
-            }
-          }, 15);
-        }
-        requestAnimationFrame(sendHeight);
-      });
-    }
 
     head.appendChild(rightWrap);
 
@@ -4288,10 +4205,22 @@
     currentArgs = args || {};
     root.innerHTML = "";
     const tileSz = currentArgs.tile_size || "normal";
-    const minPx = tileSz === "compact" ? "118px" : (tileSz === "large" ? "196px" : "152px");
+    let tileCols = tileSz === "compact" || tileSz === "small" ? 4 : (tileSz === "large" ? 2 : 3);
+    if (currentArgs.cols_per_row !== undefined && currentArgs.cols_per_row !== null) {
+      const parsedCols = Number(currentArgs.cols_per_row);
+      if (Number.isFinite(parsedCols)) {
+        tileCols = Math.max(2, Math.min(4, Math.round(parsedCols)));
+      }
+    }
+    const minPx = tileCols >= 4 ? "104px" : (tileCols <= 2 ? "196px" : "148px");
+    const tileGap = tileCols >= 4 ? "6px" : (tileCols <= 2 ? "11px" : "9px");
+    const tilePad = tileCols >= 4 ? "6px" : (tileCols <= 2 ? "10px" : "8px");
     root.style.setProperty("--nle-tile-min", minPx);
+    root.style.setProperty("--nle-tile-cols", String(tileCols));
+    root.style.setProperty("--nle-tile-gap", tileGap);
+    root.style.setProperty("--nle-tile-pad", tilePad);
     root.style.setProperty("--tile-w", tileWidthPx(tileSz));
-    root.dataset.tileSize = tileSz;
+    root.dataset.tileSize = tileCols >= 4 ? "compact" : (tileCols <= 2 ? "large" : "normal");
     root.dataset.nleLayout = "1";
 
     const scenes = Array.isArray(currentArgs.scenes) ? currentArgs.scenes : [];
@@ -4538,14 +4467,40 @@
 
     const promptWrap = document.createElement("div");
     promptWrap.className = "nle-prompt-wrap";
+
+    const promptLbl = document.createElement("label");
+    promptLbl.className = "nle-field-label";
+    promptLbl.textContent = "Prompt (Kling / Flow)";
     const promptTa = document.createElement("textarea");
     promptTa.className = "nle-prompt-input";
     promptTa.placeholder = "Prompt / AI-beschrijving van deze clip...";
+
+    const noteLbl = document.createElement("label");
+    noteLbl.className = "nle-field-label";
+    noteLbl.textContent = "Werkelijke weergave / Notitie";
+    const noteTa = document.createElement("textarea");
+    noteTa.className = "nle-prompt-input";
+    noteTa.placeholder = "Beschrijf wat er écht te zien is als de oorspronkelijke AI-prompt afwijkt...";
+
+    const tagsLbl = document.createElement("label");
+    tagsLbl.className = "nle-field-label";
+    tagsLbl.textContent = "Clip-beschrijving / Tags";
+    const tagsInput = document.createElement("input");
+    tagsInput.type = "text";
+    tagsInput.className = "nle-tags-input";
+    tagsInput.placeholder = "Tags, personages, camerahoek...";
+
     const promptSaveBtn = document.createElement("button");
     promptSaveBtn.type = "button";
     promptSaveBtn.className = "nle-prompt-save";
-    promptSaveBtn.textContent = "💾 Prompt opslaan";
+    promptSaveBtn.textContent = "💾 Clipdetails opslaan";
+
+    promptWrap.appendChild(promptLbl);
     promptWrap.appendChild(promptTa);
+    promptWrap.appendChild(noteLbl);
+    promptWrap.appendChild(noteTa);
+    promptWrap.appendChild(tagsLbl);
+    promptWrap.appendChild(tagsInput);
     promptWrap.appendChild(promptSaveBtn);
     insp.appendChild(promptWrap);
 
@@ -4582,6 +4537,8 @@
     let nleSeqIdx = -1;
     let nleStillTimer = null;
     let savedPromptRef = "";
+    let savedNoteRef = "";
+    let savedTagsRef = "";
 
     function stopStillPlayback() {
       if (nleStillTimer) {
@@ -4652,9 +4609,10 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "nle-pill" + (sc.name === activeSceneName ? " active" : "");
+        btn.style.borderLeft = "3px solid " + (sc.color || "#22d3ee");
         btn.innerHTML =
           '<span class="nle-pill-dot" style="background:' + (sc.color || "#22d3ee") + ';"></span>' +
-          '<span>' + (idx + 1) + ". " + sc.name.slice(0, 22) + "</span>" +
+          '<span>' + (idx + 1) + ". " + sc.name.slice(0, 34) + "</span>" +
           '<span class="nle-pill-cnt">(' + actCnt + ")</span>";
         btn.addEventListener("click", function() {
           window.__nleActivateScene(sc.name);
@@ -4690,7 +4648,11 @@
         inspTitle.textContent = "Geen clip geselecteerd";
         inspMeta.innerHTML = "";
         promptTa.value = "";
+        noteTa.value = "";
+        tagsInput.value = "";
         savedPromptRef = "";
+        savedNoteRef = "";
+        savedTagsRef = "";
         promptSaveBtn.classList.remove("dirty");
         return;
       }
@@ -4725,10 +4687,17 @@
       inspSoloBtn.className = "console-solo-btn" + (isSolo ? " solo-active" : "");
 
       const curP = String(clip.prompt || "");
+      const curN = String(clip.actual_content_note || "");
+      const curT = String(clip.tags || "");
       promptTa.value = curP;
+      noteTa.value = curN;
+      tagsInput.value = curT;
       savedPromptRef = curP;
-      promptSaveBtn.textContent = "💾 Prompt opslaan";
+      savedNoteRef = curN;
+      savedTagsRef = curT;
+      promptSaveBtn.textContent = "💾 Clipdetails opslaan";
       promptSaveBtn.classList.remove("dirty");
+      requestAnimationFrame(sendHeight);
     }
 
     function updatePlayBtnState() {
@@ -4781,8 +4750,28 @@
       } else {
         stageVideo.pause();
         stageVideo.style.display = "none";
-        stageImg.style.display = "block";
-        stageImg.src = (isStill ? (clip.media_url || clip.thumb) : clip.thumb) || "";
+        const primaryImgSrc = (isStill ? (clip.media_url || clip.thumb) : clip.thumb) || "";
+        if (primaryImgSrc) {
+          stageImg.onerror = function() {
+            if (clip.thumb && stageImg.src !== clip.thumb) {
+              stageImg.src = clip.thumb;
+              return;
+            }
+            stageImg.style.display = "none";
+            stageEmpty.style.display = "flex";
+            stageEmpty.textContent = clip.missing_on_disk
+              ? "⚠️ Bronbestand ontbreekt op schijf"
+              : "⚠️ Afbeelding kon niet worden geladen";
+          };
+          stageImg.style.display = "block";
+          stageImg.src = primaryImgSrc;
+        } else {
+          stageImg.style.display = "none";
+          stageEmpty.style.display = "flex";
+          stageEmpty.textContent = clip.missing_on_disk
+            ? "⚠️ Bronbestand ontbreekt op schijf"
+            : "Geen preview beschikbaar";
+        }
         const sDur = effectiveDur(clip);
         scrub.max = String(sDur);
         scrub.value = "0";
@@ -5104,24 +5093,40 @@
       });
     });
 
-    promptTa.addEventListener("input", function() {
-      const isDirty = promptTa.value !== savedPromptRef;
+    function syncInspectorDirtyState() {
+      const isDirty = (
+        promptTa.value !== savedPromptRef
+        || noteTa.value !== savedNoteRef
+        || tagsInput.value !== savedTagsRef
+      );
       promptSaveBtn.classList.toggle("dirty", isDirty);
-      promptSaveBtn.textContent = isDirty ? "💾 Prompt opslaan *" : "💾 Prompt opslaan";
-    });
+      promptSaveBtn.textContent = isDirty ? "💾 Clipdetails opslaan *" : "💾 Clipdetails opslaan";
+    }
+
+    promptTa.addEventListener("input", syncInspectorDirtyState);
+    noteTa.addEventListener("input", syncInspectorDirtyState);
+    tagsInput.addEventListener("input", syncInspectorDirtyState);
     promptSaveBtn.addEventListener("click", function() {
       if (!activeFileId) return;
       const nextP = promptTa.value.trim();
+      const nextN = noteTa.value.trim();
+      const nextT = tagsInput.value.trim();
       if (nleClipById[activeFileId]) {
         nleClipById[activeFileId].prompt = nextP;
+        nleClipById[activeFileId].actual_content_note = nextN;
+        nleClipById[activeFileId].tags = nextT;
       }
       savedPromptRef = nextP;
+      savedNoteRef = nextN;
+      savedTagsRef = nextT;
       promptSaveBtn.classList.remove("dirty");
       promptSaveBtn.textContent = "⏳ Opslaan...";
       setValue({
         action: "save_clip_prompt",
         file_id: activeFileId,
         prompt: nextP,
+        actual_content_note: nextN,
+        tags: nextT,
         active_scene_name: activeSceneName
       });
     });

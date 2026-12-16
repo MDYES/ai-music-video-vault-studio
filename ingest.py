@@ -10,6 +10,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from PIL import Image
 
@@ -448,6 +449,84 @@ def run_ingest(
         "audio_moved": aud_i,
         "errors": all_errs,
     }
+
+
+def ingest_uploaded_media(
+    conn: Any,
+    uploaded_files: list[tuple[str, bytes]],
+    vault_dir: Path | None = None,
+    scene_label: str = "",
+    prompt_text: str = "",
+) -> dict[str, Any]:
+    """Ingest media files uploaded via the UI into the Vault & SQLite with dedup and motion/color analysis."""
+    v_dir = Path(vault_dir).expanduser().resolve() if vault_dir is not None else config.VAULT_DIR
+    for folder in (
+        "00_inbox",
+        "01_references/characters",
+        "01_references/environments",
+        "01_references/style_looks",
+        "02_stills_keyframes",
+        "03_video_clips/uncategorized_broll",
+        "04_audio_stems",
+        "05_exports",
+        "_catalog",
+    ):
+        (v_dir / folder).mkdir(parents=True, exist_ok=True)
+
+    stage_dir = v_dir / "00_inbox" / f"_ui_upload_{uuid4().hex[:8]}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    clean_prompt = str(prompt_text or "").strip()
+    clean_scene = str(scene_label or "").strip()
+    prep_errors: list[str] = []
+    staged_hashes: list[str] = []
+
+    try:
+        for idx, (raw_name, raw_bytes) in enumerate(uploaded_files or []):
+            base_name = Path(str(raw_name or f"upload_{idx}")).name
+            ext = Path(base_name).suffix.lower()
+            if ext not in VIDEO_EXTS and ext not in IMAGE_EXTS:
+                prep_errors.append(f"Niet-ondersteund bestandstype overgeslagen: {base_name}")
+                continue
+            if not raw_bytes:
+                prep_errors.append(f"Leeg bestand overgeslagen: {base_name}")
+                continue
+
+            dest = stage_dir / base_name
+            if dest.exists():
+                dest = stage_dir / f"{Path(base_name).stem}_{idx}{ext}"
+            dest.write_bytes(raw_bytes)
+            staged_hashes.append(hashlib.sha256(raw_bytes).hexdigest())
+            if clean_prompt:
+                dest.with_suffix(".txt").write_text(clean_prompt, encoding="utf-8")
+
+        if not staged_hashes:
+            return {"ingested": 0, "duplicates": 0, "errors": prep_errors}
+
+        ing, dups, _, proc_errors = _process_folder(
+            stage_dir,
+            conn,
+            vault_dir=v_dir,
+            filter_ai_only=False,
+            recursive=False,
+            is_archive_inbox=False,
+            notify_mac=False,
+        )
+
+        if clean_scene and ing > 0:
+            c = conn.cursor()
+            for fh in staged_hashes:
+                row = c.execute("SELECT file_id FROM media_assets WHERE file_hash = ?", (fh,)).fetchone()
+                if row and row[0]:
+                    db.assign_asset_scene(conn, str(row[0]), clean_scene)
+
+        return {
+            "ingested": int(ing),
+            "duplicates": int(dups),
+            "errors": [*prep_errors, *list(proc_errors or [])],
+        }
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def scan_vault_untracked_files(conn: Any, vault_dir: Path | None = None) -> dict[str, Any]:

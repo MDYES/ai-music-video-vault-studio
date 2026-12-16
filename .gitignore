@@ -20,3 +20,10 @@ agent_selection.json
 *.mp3
 *.flac
 *.fcpxml
+*.mlt
+.thumb_cache/
+.sync_profile/
+chrome_sync_profile/
+kling_browser_profile/
+cloud_sync_state.json
+gemini-code-*.py

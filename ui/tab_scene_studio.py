@@ -12,6 +12,7 @@ import config
 import db
 from drag_sorter import render_hyperframes_nle_studio
 from media_server import get_media_url
+from media_utils import get_media_thumbnail_b64, is_image_file, resolve_media_path
 from preview_renderer import (
     render_storyboard_preview,
     select_assets_for_preview,
@@ -20,8 +21,21 @@ from still_motion import STILL_MOTION_PROFILES
 from ui.state import (
     PREVIEW_RESOLUTIONS,
     cleanup_old_previews,
+    resolve_tile_size_metrics,
 )
-from video_analyzer import get_or_create_thumbnail_b64
+
+
+def _st_cache_data(**cache_kwargs: Any):
+    cache_dec = getattr(st, "cache_data", None)
+    if callable(cache_dec):
+        return cache_dec(**cache_kwargs)
+    return lambda fn: fn
+
+
+@_st_cache_data(show_spinner=False, max_entries=512)
+def _cached_scene_thumb_b64(resolved_path_str: str, mtime_ns: int, media_type: str) -> str:
+    _ = mtime_ns
+    return get_media_thumbnail_b64(resolved_path_str, media_type=media_type)
 
 
 def build_board_payload(
@@ -32,6 +46,7 @@ def build_board_payload(
     scene_names = {s["name"] for s in scenes}
     buckets: dict[str, list[dict[str, Any]]] = {s["name"]: [] for s in scenes}
     buckets[""] = []
+    vault_root = config.VAULT_DIR.expanduser().resolve()
 
     sorted_all = db.order_assets_by_scene_sorter(
         all_assets,
@@ -43,23 +58,42 @@ def build_board_payload(
     for a in sorted_all:
         lbl = (a.get("scene_label") or "").strip()
         target = lbl if lbl in scene_names else ""
-        full_p = config.VAULT_DIR / a["rel_path"]
-        thumb = get_or_create_thumbnail_b64(full_p, a.get("media_type") or "video", a["file_id"])
-        m_url = get_media_url(a["rel_path"], vault_dir=config.VAULT_DIR) if full_p.exists() else ""
+        raw_rel = str(a.get("rel_path") or "").strip()
+        full_p = resolve_media_path(raw_rel, vault_dir=vault_root)
+        exists_on_disk = full_p.is_file()
+        eff_mtype = "image" if is_image_file(full_p, media_type=str(a.get("media_type") or "")) else "video"
+        thumb = ""
+        if exists_on_disk:
+            try:
+                mtime_ns = int(full_p.stat().st_mtime_ns)
+            except OSError:
+                mtime_ns = 0
+            thumb = _cached_scene_thumb_b64(str(full_p), mtime_ns, eff_mtype)
+
+        rel_for_url = raw_rel
+        if exists_on_disk:
+            try:
+                rel_for_url = full_p.relative_to(vault_root).as_posix()
+            except ValueError:
+                rel_for_url = raw_rel
+        m_url = get_media_url(rel_for_url, vault_dir=vault_root) if exists_on_disk else ""
         tile = {
             "file_id": a["file_id"],
             "filename": a.get("filename") or a["file_id"],
-            "media_type": a.get("media_type") or "video",
+            "media_type": eff_mtype,
             "duration_sec": float(a.get("duration_sec") or 0.0),
             "dominant_color": a.get("dominant_color") or "",
             "prompt": str(a.get("prompt") or ""),
             "actual_content_note": str(a.get("actual_content_note") or ""),
+            "tags": str(a.get("tags") or ""),
             "platform": str(a.get("platform") or "vault"),
             "resolution": str(a.get("resolution") or ""),
             "auto_motion_energy": int(a.get("auto_motion_energy") or 0),
             "scene_label": target,
             "media_url": m_url,
+            "missing_on_disk": not exists_on_disk,
             "preview_muted": bool(a.get("preview_muted")),
+            "is_plot_clip": bool(a.get("is_plot_clip")),
             "thumb": thumb,
         }
         buckets[target].append(tile)
@@ -128,7 +162,6 @@ def render_tab_scene_studio(
     scenes: list[dict[str, Any]],
     cols_per_row: int = 3,
 ) -> None:
-    _ = cols_per_row
     scene_names = [sc["name"] for sc in scenes]
     active_sc = st.session_state.get("active_scene_name") or ""
     if scene_names and active_sc not in scene_names:
@@ -172,27 +205,72 @@ def render_tab_scene_studio(
             )
             st.rerun()
 
-    h_left, h_right = st.columns([2.2, 1.8])
-    h_left.markdown("### 🎭 Scène-Studio")
+    st.markdown("### 🎭 Scène-Studio")
     stored_studio = db.load_studio_settings(conn)
     cur_storyboard_arc = str(stored_studio.get("storyboard_arc") or "")
     if "storyboard_arc" not in st.session_state:
         st.session_state["storyboard_arc"] = cur_storyboard_arc
-    with st.expander("📖 Algemeen Storyboard / Verhaalboog", expanded=False):
-        sb_txt = st.text_area(
-            "Overkoepelende verhaallijn (setting, personages, tijdslijn & visuele stijl)",
-            value=str(st.session_state.get("storyboard_arc") or ""),
-            height=90,
-            key="sc_storyboard_arc_input",
-            placeholder="Bijv. 1970s neon-noir thriller. Tessa zoekt Mike in een regenachtige stad vol neonlicht...",
-        )
-        if st.button("💾 Storyboard Opslaan", key="btn_save_storyboard_arc", use_container_width=False):
-            latest_cfg = db.load_studio_settings(conn)
-            latest_cfg["storyboard_arc"] = sb_txt.strip()
-            st.session_state["storyboard_arc"] = sb_txt.strip()
-            db.save_studio_settings(conn, latest_cfg)
-            st.toast("💾 Algemeen Storyboard opgeslagen in studio_settings!")
-    with h_right.expander("➕ Nieuwe Scène Aanmaken", expanded=(len(scenes) == 0)):
+
+    # --- BLOK 1: STORYBOARD & VERHAALLIJN ---
+    with st.expander("📖 Storyboard & Verhaallijn", expanded=False):
+        with st.form("sc_storyboard_and_scenes_form"):
+            sb_txt = st.text_area(
+                "Algemene verhaallijn (setting, personages, tijdslijn & visuele stijl)",
+                value=str(st.session_state.get("storyboard_arc") or ""),
+                height=90,
+                key="sc_storyboard_arc_input",
+                placeholder="Bijv. 1970s neon-noir thriller. Tessa zoekt Mike in een regenachtige stad vol neonlicht...",
+            )
+            scene_inputs: dict[str, tuple[str, str]] = {}
+            if scenes:
+                st.markdown("**Verhaallijn per scène**")
+                for idx_sc, sc in enumerate(scenes, start=1):
+                    sid = str(sc["scene_id"])
+                    sc_col = str(sc.get("color") or "#8b5cf6")
+                    sc_c1, sc_c2, sc_c3 = st.columns([0.45, 1.55, 3.2])
+                    picked_col = sc_c1.color_picker(
+                        f"Kleur {idx_sc}",
+                        value=sc_col if sc_col.startswith("#") and len(sc_col) == 7 else "#8b5cf6",
+                        key=f"sc_sb_col_{sid}",
+                        label_visibility="collapsed",
+                    )
+                    sc_c2.markdown(
+                        f"<div style='display:flex;align-items:center;gap:8px;padding-top:6px;'>"
+                        f"<span style='display:inline-block;width:11px;height:11px;border-radius:50%;background:{escape(picked_col)};'></span>"
+                        f"<strong>{idx_sc}. {escape(str(sc['name']))}</strong></div>",
+                        unsafe_allow_html=True,
+                    )
+                    sc_note = sc_c3.text_area(
+                        f"Verhaallijn — {sc['name']}",
+                        value=str(sc.get("notes") or ""),
+                        height=64,
+                        key=f"sc_sb_notes_{sid}",
+                        placeholder="Beschrijf wat er in deze scène gebeurt en hoe deze aansluit op de verhaallijn...",
+                        label_visibility="collapsed",
+                    )
+                    scene_inputs[sid] = (picked_col, sc_note)
+
+            if st.form_submit_button("💾 Storyboard & Scène-verhaallijnen opslaan", type="primary"):
+                latest_cfg = db.load_studio_settings(conn)
+                latest_cfg["storyboard_arc"] = sb_txt.strip()
+                st.session_state["storyboard_arc"] = sb_txt.strip()
+                db.save_studio_settings(conn, latest_cfg)
+                for sc in scenes:
+                    sid = str(sc["scene_id"])
+                    if sid not in scene_inputs:
+                        continue
+                    new_col, new_notes = scene_inputs[sid]
+                    old_col = str(sc.get("color") or "#8b5cf6")
+                    old_notes = str(sc.get("notes") or "")
+                    if new_col != old_col or new_notes.strip() != old_notes.strip():
+                        db.update_scene_details(conn, sid, color=new_col, notes=new_notes.strip())
+                st.toast("💾 Storyboard & scène-verhaallijnen opgeslagen!")
+                st.rerun()
+
+    # --- BLOK 2: SCÈNE- & CLIP-INDELING ---
+    b2_left, b2_right = st.columns([2.2, 1.8])
+    b2_left.markdown("### 🎞️ Scène- & Clip-indeling")
+    with b2_right.expander("➕ Nieuwe Scène Aanmaken", expanded=(len(scenes) == 0)):
         with st.form("create_scene_form"):
             ns1, ns2, ns3, ns4 = st.columns([2.2, 0.7, 1.5, 1.4])
             ns_name = ns1.text_input("Naam nieuwe scène", placeholder="bijv. Scène 2 - Neon Regenwoud")
@@ -238,10 +316,16 @@ def render_tab_scene_studio(
     cur_still_sec = float(st.session_state.get("sc_preview_still_sec", st.session_state.get("preview_still_sec", 1.8)))
     cur_max_stills = int(st.session_state.get("preview_max_stills", 0))
 
+    _, resolved_cols, board_tile_sz = resolve_tile_size_metrics(
+        st.session_state.get("tile_size")
+        or st.session_state.get("board_tile_size")
+        or cols_per_row
+    )
     nle_ev = render_hyperframes_nle_studio(
         scenes_payload,
         clips_by_scene,
-        tile_size=st.session_state.get("board_tile_size", "large"),
+        tile_size=board_tile_sz,
+        cols_per_row=resolved_cols,
         active_scene_name=active_sc,
         active_file_id=active_fid,
         clip_sec=cur_clip_sec,
@@ -314,18 +398,24 @@ def render_tab_scene_studio(
             new_p = str(nle_ev.get("prompt") or "").strip()
             has_note = "actual_content_note" in nle_ev
             new_note = str(nle_ev.get("actual_content_note") or "").strip() if has_note else None
+            has_tags = "tags" in nle_ev
+            new_tags = str(nle_ev.get("tags") or "").strip() if has_tags else None
             if fid and fid in asset_by_id:
+                upd_fields: dict[str, Any] = {"prompt": new_p}
                 if new_note is not None:
-                    conn.execute(
-                        "UPDATE media_assets SET prompt = ?, actual_content_note = ? WHERE file_id = ?",
-                        (new_p, new_note, fid),
-                    )
-                else:
-                    conn.execute("UPDATE media_assets SET prompt = ? WHERE file_id = ?", (new_p, fid))
-                conn.commit()
-                db.sync_json_and_sidecar(conn, fid, new_p, str(asset_by_id[fid].get("rel_path") or ""))
+                    upd_fields["actual_content_note"] = new_note
+                if new_tags is not None:
+                    upd_fields["tags"] = new_tags
+                db.update_asset_fields(
+                    conn,
+                    fid,
+                    upd_fields,
+                    sync_json=True,
+                    new_prompt=new_p,
+                    rel_path=str(asset_by_id[fid].get("rel_path") or ""),
+                )
                 st.session_state["active_clip_id"] = fid
-                st.toast("💾 Prompt opgeslagen in DB & .txt sidecar!")
+                st.toast("💾 Clipdetails opgeslagen in DB & .txt sidecar!")
                 st.rerun()
         elif act == "select_scene":
             if ev_scene and ev_scene in scene_names:
@@ -351,49 +441,52 @@ def render_tab_scene_studio(
             st.toast(f"✅ Scène '{final_name}' opgeslagen!")
             st.rerun()
 
-    # --- CLIPDETAILS: PROMPT & WERKELIJKE INHOUD / NOTITIE ---
-    inspect_ids = scoped_ids if scoped_ids else [a["file_id"] for a in all_assets]
-    if inspect_ids:
-        with st.expander("📝 Clipdetails — Prompt & Werkelijke inhoud / Notitie", expanded=False):
-            default_fid = active_fid if active_fid in inspect_ids else inspect_ids[0]
-            sel_fid = st.selectbox(
-                "Clip selecteren",
-                inspect_ids,
-                index=inspect_ids.index(default_fid),
-                format_func=lambda fid: (
-                    f"{asset_by_id[fid].get('filename', fid)}"
-                    + (" 📝" if str(asset_by_id[fid].get("actual_content_note") or "").strip() else "")
-                ),
-                key="sc_clip_detail_pick",
+    # --- PLOT-CLIP BESCHERMING (CLIPLIJST VOOR ACTIEVE SCÈNE) ---
+    active_sc_assets = db.order_assets_by_scene_sorter(
+        all_assets,
+        scenes,
+        scope_scene=active_sc if active_sc else None,
+        include_unassigned=(not active_sc),
+        exclude_muted=False,
+    )
+    if active_sc_assets:
+        plot_cnt = sum(1 for a in active_sc_assets if a.get("is_plot_clip"))
+        with st.expander(
+            f"🎬 Plot-clip bescherming — {active_sc or 'Alle clips'} ({plot_cnt}/{len(active_sc_assets)} gemarkeerd)",
+            expanded=False,
+        ):
+            st.caption(
+                "Vink **Plot-clip** aan bij clips met belangrijke verhaalontwikkeling: de beat-matcher kapt deze "
+                "clips niet af op een enkele korte maat maar reserveert een langere minimale weergaveduur."
             )
-            sel_asset = asset_by_id.get(sel_fid, {})
-            with st.form(f"clip_note_form_{sel_fid}"):
-                cd1, cd2 = st.columns(2)
-                edit_prompt = cd1.text_area(
-                    "Prompt (Kling / Flow)",
-                    value=str(sel_asset.get("prompt") or ""),
-                    height=82,
-                    key=f"sc_clip_prompt_{sel_fid}",
-                )
-                edit_note = cd2.text_area(
-                    "Werkelijke inhoud / Notitie",
-                    value=str(sel_asset.get("actual_content_note") or ""),
-                    height=82,
-                    key=f"sc_clip_actual_note_{sel_fid}",
-                    placeholder="Beschrijf wat er écht te zien is als de oorspronkelijke AI-prompt afwijkt...",
-                )
-                if st.form_submit_button("💾 Clipdetails Opslaan", use_container_width=False):
-                    clean_p = edit_prompt.strip()
-                    clean_n = edit_note.strip()
-                    conn.execute(
-                        "UPDATE media_assets SET prompt = ?, actual_content_note = ? WHERE file_id = ?",
-                        (clean_p, clean_n, sel_fid),
+            p_cols = st.columns(3)
+            for p_idx, p_asset in enumerate(active_sc_assets):
+                p_fid = str(p_asset["file_id"])
+                cur_p_flag = bool(p_asset.get("is_plot_clip"))
+                dur_s = float(p_asset.get("duration_sec") or 0.0)
+                p_full = resolve_media_path(p_asset.get("rel_path") or "")
+                is_p_still = is_image_file(p_full, media_type=str(p_asset.get("media_type") or ""))
+                dur_txt = "STILL" if is_p_still else f"{dur_s:.1f}s"
+                lbl_txt = f"#{p_idx + 1} {p_asset.get('filename', p_fid)} ({dur_txt})"
+                with p_cols[p_idx % 3]:
+                    if p_full.is_file():
+                        try:
+                            p_mtime = int(p_full.stat().st_mtime_ns)
+                        except OSError:
+                            p_mtime = 0
+                        p_thumb = _cached_scene_thumb_b64(str(p_full), p_mtime, "image" if is_p_still else "video")
+                        if p_thumb:
+                            st.image(p_thumb, use_container_width=True)
+                    else:
+                        st.caption(f"⚠️ Bronbestand ontbreekt: `{p_asset.get('filename', p_fid)}`")
+                    upd_p_flag = st.checkbox(
+                        f"Plot-clip · {lbl_txt}",
+                        value=cur_p_flag,
+                        key=f"sc_plot_clip_{active_sc}_{p_fid}",
                     )
-                    conn.commit()
-                    db.sync_json_and_sidecar(conn, sel_fid, clean_p, str(sel_asset.get("rel_path") or ""))
-                    st.session_state["active_clip_id"] = sel_fid
-                    st.toast("💾 Prompt & Werkelijke inhoud opgeslagen in SQLite!")
-                    st.rerun()
+                    if upd_p_flag != cur_p_flag:
+                        db.set_asset_plot_clip(conn, p_fid, bool(upd_p_flag))
+                        st.rerun()
 
     # --- COMPACT RENDER & STILLS BAR ---
     with st.container(border=True):
@@ -475,7 +568,7 @@ def render_tab_scene_studio(
 
         clip_sec = float(
             pr3.slider(
-                "🎬 Video-duur (sec)",
+                "🎬 Max. duur per fragment (sec)",
                 0.6,
                 5.0,
                 float(st.session_state.get("sc_preview_clip_sec", st.session_state.get("preview_clip_sec", 1.8))),
@@ -542,13 +635,48 @@ def render_tab_scene_studio(
         st.session_state["preview_res_key"] = res_key
         res_wh = PREVIEW_RESOLUTIONS[res_key][1]
 
+        prev_dur_mode = str(st.session_state.get("total_video_duration_mode") or "follow_audio")
+        if prev_dur_mode not in ("follow_audio", "fixed_max"):
+            prev_dur_mode = "follow_audio"
+        prev_dur_max = max(10, min(600, int(st.session_state.get("total_video_max_sec", 60) or 60)))
+
+        td1, td2 = st.columns([1.8, 1.2])
+        chosen_dur_mode = td1.radio(
+            "⏱️ Totale videoduur",
+            ["follow_audio", "fixed_max"],
+            index=0 if prev_dur_mode == "follow_audio" else 1,
+            format_func=lambda k: "Volg volledige audiotrack" if k == "follow_audio" else "Vaste max. totaalduur (sec)",
+            horizontal=True,
+            key="sc_total_dur_mode_radio",
+        )
+        if chosen_dur_mode == "fixed_max":
+            chosen_dur_max = int(
+                td2.number_input(
+                    "Vaste max. totaalduur (sec)",
+                    min_value=10,
+                    max_value=600,
+                    value=prev_dur_max,
+                    step=5,
+                    key="sc_total_dur_max_inp",
+                )
+            )
+        else:
+            chosen_dur_max = prev_dur_max
+            td2.caption("Volgt de actieve audiotrack in Regisseur.")
+
+        st.session_state["total_video_duration_mode"] = chosen_dur_mode
+        st.session_state["total_video_max_sec"] = chosen_dur_max
+        if chosen_dur_mode != prev_dur_mode or chosen_dur_max != prev_dur_max:
+            dur_cfg = db.load_studio_settings(conn)
+            dur_cfg["total_video_duration_mode"] = chosen_dur_mode
+            dur_cfg["total_video_max_sec"] = chosen_dur_max
+            db.save_studio_settings(conn, dur_cfg)
+
         preview_pool = select_assets_for_preview(
             raw_ordered,
             exclude_muted=True,
             max_stills=chosen_max_stills,
         )
-        sc_pv_v = sum(1 for a in preview_pool[:48] if a.get("media_type") != "image")
-        sc_pv_i = sum(1 for a in preview_pool[:48] if a.get("media_type") == "image")
 
         def _eff_dur(a: dict[str, Any]) -> float:
             if a.get("media_type") == "image":
@@ -556,19 +684,37 @@ def render_tab_scene_studio(
             tot = float(a.get("duration_sec") or 0.0)
             return min(clip_sec, max(0.5, tot)) if tot > 0.0 else clip_sec
 
-        est_sec = round(sum(_eff_dur(a) for a in preview_pool[:48]), 1)
+        def _cap_pool_by_total_dur(pool: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            capped = pool[:48]
+            if chosen_dur_mode != "fixed_max" or not capped:
+                return capped
+            out: list[dict[str, Any]] = []
+            acc = 0.0
+            for item in capped:
+                d = _eff_dur(item)
+                if out and (acc + d) > float(chosen_dur_max):
+                    break
+                out.append(item)
+                acc += d
+            return out
+
+        render_pool = _cap_pool_by_total_dur(preview_pool)
+        sc_pv_v = sum(1 for a in render_pool if a.get("media_type") != "image")
+        sc_pv_i = sum(1 for a in render_pool if a.get("media_type") == "image")
+
+        est_sec = round(sum(_eff_dur(a) for a in render_pool), 1)
         sig_str = (
-            f"{chosen_scope}|{clip_sec:.2f}|{still_sec:.2f}|{chosen_max_stills}|{still_motion}|{res_key}|"
-            + ",".join(f"{a['file_id']}:{a.get('duration_sec') or 0}" for a in preview_pool[:48])
+            f"{chosen_scope}|{clip_sec:.2f}|{still_sec:.2f}|{chosen_max_stills}|{still_motion}|{res_key}|{chosen_dur_mode}:{chosen_dur_max}|"
+            + ",".join(f"{a['file_id']}:{a.get('duration_sec') or 0}" for a in render_pool)
         )
         preview_sig = hashlib.sha1(sig_str.encode("utf-8")).hexdigest()[:12]
 
         ab1, ab2 = st.columns([2.2, 2.0])
         if ab1.button(
-            f"▶ Render MP4 Preview ({len(preview_pool[:48])} clips · ~{est_sec:.1f}s)",
+            f"▶ Render MP4 Preview ({len(render_pool)} clips · ~{est_sec:.1f}s)",
             key="btn_preview_this_scene",
             type="primary",
-            disabled=(len(preview_pool) == 0),
+            disabled=(len(render_pool) == 0),
             use_container_width=True,
         ):
             fresh_assets = db.fetch_assets(conn)
@@ -578,24 +724,26 @@ def render_tab_scene_studio(
                 1 for a in fresh_raw if a.get("media_type") == "image" and not a.get("preview_muted")
             )
             fresh_max_s = min(chosen_max_stills, fresh_avail_stills)
-            fresh_pool = select_assets_for_preview(
-                fresh_raw,
-                exclude_muted=True,
-                max_stills=fresh_max_s,
+            fresh_pool = _cap_pool_by_total_dur(
+                select_assets_for_preview(
+                    fresh_raw,
+                    exclude_muted=True,
+                    max_stills=fresh_max_s,
+                )
             )
             if not fresh_pool:
                 st.warning("Geen actieve clips in dit bereik (unmute clips of verhoog 'Aantal stills').")
             else:
                 fresh_sig_str = (
-                    f"{chosen_scope}|{clip_sec:.2f}|{still_sec:.2f}|{fresh_max_s}|{still_motion}|{res_key}|"
-                    + ",".join(f"{a['file_id']}:{a.get('duration_sec') or 0}" for a in fresh_pool[:48])
+                    f"{chosen_scope}|{clip_sec:.2f}|{still_sec:.2f}|{fresh_max_s}|{still_motion}|{res_key}|{chosen_dur_mode}:{chosen_dur_max}|"
+                    + ",".join(f"{a['file_id']}:{a.get('duration_sec') or 0}" for a in fresh_pool)
                 )
                 fresh_sig = hashlib.sha1(fresh_sig_str.encode("utf-8")).hexdigest()[:12]
                 out_p = config.CACHE_DIR / f"scene_preview_{fresh_sig}.mp4"
                 cleanup_old_previews("scene_preview", out_p.name)
                 pbar = st.progress(0.0, text="MP4 Preview renderen...")
                 render_storyboard_preview(
-                    fresh_pool[:48],
+                    fresh_pool,
                     out_p,
                     clip_sec=clip_sec,
                     still_sec=still_sec,
@@ -609,11 +757,10 @@ def render_tab_scene_studio(
                 st.rerun()
 
         ab2.caption(
-            "⚡ **HyperFrames Studio** werkt vanuit de gemonteerde tijdlijn in **🌀 Montage-Regisseur** "
-            "(of **🎬 Export**), zodat Scène-Studio je Regisseur-montage nooit overschrijft."
+            "Snelle preview van de scènevolgorde. Voor volledige montage op muziek en HyperFrames: ga naar **🌀 Regisseur**."
         )
 
         prev_path = st.session_state.get("scene_preview_path")
         if prev_path and Path(prev_path).exists() and st.session_state.get("scene_preview_sig") == preview_sig:
-            st.caption(f"🟢 MP4 Preview ({res_wh[0]}×{res_wh[1]} · {len(preview_pool[:48])} clips: 🎬 {sc_pv_v} / 📷 {sc_pv_i} · ~{est_sec:.1f}s)")
+            st.caption(f"🟢 MP4 Preview ({res_wh[0]}×{res_wh[1]} · {len(render_pool)} clips: 🎬 {sc_pv_v} / 📷 {sc_pv_i} · ~{est_sec:.1f}s)")
             st.video(Path(prev_path).read_bytes(), format="video/mp4")

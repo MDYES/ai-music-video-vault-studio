@@ -1,14 +1,17 @@
-"""Dynamic music-driven montage engine with Alchemist Auto-Director, constraints & A/B/C takes."""
+"""Dynamic music-driven montage engine with Regisseur Auto-Director, constraints & A/B/C takes."""
 from __future__ import annotations
 
 import copy
 import math
 import random
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
+import config
 from audio_analyzer import get_section_at, sample_curve_at
 from still_motion import choose_cinematic_still_motion
+from timeline_state import TimelineState, normalize_clip_effects
 
 
 @dataclass
@@ -36,15 +39,23 @@ class EditSettings:
     enable_v3_flashes: bool = True
     allow_muted_as_flashes: bool = True
     include_story_gaps: bool = False
+    strict_story_lock: bool = False     # Hard lock: strictly preserve story_order, never reorder or splice atmosphere clips
+    plot_clip_min_sec: float = 4.0      # Minimum narrative hold reserved for assets marked is_plot_clip=True
     seed: int = 42
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "EditSettings":
+        valid = set(cls.__dataclass_fields__.keys())
+        data = {k: v for k, v in (raw or {}).items() if k in valid}
+        return cls(**data)
+
 
 PRESETS: dict[str, dict[str, Any]] = {
     "alchemist_auto": {
-        "label": "✨ Alchemist Auto-Director (Adaptief)",
+        "label": "✨ Regisseur Auto-Director (Adaptief)",
         "description": "Past zich slim aan het muzieknummer aan: strak ritmisch op beat-tracks, ademend cinematisch op projecties.",
         "overrides": {
             "mode": "alchemist_auto",
@@ -190,9 +201,151 @@ def _get_effective_energy(asset: dict[str, Any]) -> float:
     return 5.0
 
 
+def _resolve_asset_source_path(asset: dict[str, Any] | None, vault_dir: Path | None = None) -> str:
+    """Resolve full original non-destructive file path for an asset."""
+    if not isinstance(asset, dict):
+        return ""
+    for key in ("source_path", "abs_path", "path"):
+        raw = str(asset.get(key) or "").strip()
+        if raw:
+            return raw
+    rel = str(asset.get("rel_path") or "").strip()
+    if rel:
+        v_dir = Path(vault_dir) if vault_dir is not None else config.VAULT_DIR
+        try:
+            return str((v_dir / rel).expanduser().resolve())
+        except OSError:
+            return str(v_dir / rel)
+    return ""
+
+
+def _is_plot_clip_asset(asset: dict[str, Any] | None) -> bool:
+    """Return True when an asset is protected as a narrative Plot-clip."""
+    if not isinstance(asset, dict):
+        return False
+    return bool(asset.get("is_plot_clip"))
+
+
+def _compute_plot_clip_min_duration(
+    asset: dict[str, Any],
+    settings: EditSettings,
+    beat_sec: float,
+) -> float:
+    """Compute minimum beat-aligned hold duration reserved for a Plot-clip."""
+    base_min = max(2.0, float(getattr(settings, "plot_clip_min_sec", 4.0) or 4.0))
+    # Reserve at least 1 full 4-beat bar or plot_clip_min_sec (whichever is larger)
+    bar_min = max(base_min, beat_sec * 4.0)
+    if _is_still_asset(asset):
+        return round(bar_min, 4)
+    raw_dur = float(asset.get("duration_sec") or 0.0)
+    if raw_dur <= 0.0:
+        return round(bar_min, 4)
+    # Never ask for more than the clip's actual full duration (leave a tiny margin if usable window is slightly smaller)
+    return round(min(raw_dur, bar_min), 4)
+
+
+def _merge_consecutive_slots(slot_group: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge a contiguous slice of beat-grid slots into a single beat-aligned slot."""
+    first = dict(slot_group[0])
+    last = slot_group[-1]
+    s_t = float(first["start_sec"])
+    e_t = float(last["end_sec"])
+    dur = round(max(0.04, e_t - s_t), 6)
+    first["end_sec"] = e_t
+    first["duration_sec"] = dur
+    first["energy"] = round(sum(float(x.get("energy") or 5.0) for x in slot_group) / len(slot_group), 2)
+    first["percussive"] = round(sum(float(x.get("percussive") or 5.0) for x in slot_group) / len(slot_group), 2)
+    first["harmonic"] = round(sum(float(x.get("harmonic") or 5.0) for x in slot_group) / len(slot_group), 2)
+    first["is_strobe_burst"] = False
+    return first
+
+
 def is_asset_muted(asset: dict[str, Any]) -> bool:
-    """Return True if an asset (video or still) is muted via either preview_muted or is_muted."""
-    return bool(asset.get("preview_muted") or asset.get("is_muted"))
+    """Return True if an asset (video or still) is hard-muted in Scene-Studio."""
+    return bool(asset.get("preview_muted") or asset.get("is_muted") or asset.get("scene_muted"))
+
+
+def _is_hard_muted_asset(asset: dict[str, Any], hard_muted_ids: set[str] | None = None) -> bool:
+    """Return True if an asset is muted in Scene-Studio or in `hard_muted_ids`."""
+    fid = str(asset.get("file_id") or "").strip()
+    return is_asset_muted(asset) or bool(hard_muted_ids and fid and fid in hard_muted_ids)
+
+
+def summarize_mute_state(
+    scoped_assets: list[dict[str, Any]],
+    *,
+    story_analysis: dict[str, Any] | None = None,
+    manual_unmuted_ids: set[str] | None = None,
+    manual_muted_ids: set[str] | None = None,
+    hard_muted_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compute transparent breakdown of Scene-Studio hard mutes, story mutes, restorations, and active clips."""
+    hard_ids = {str(x).strip() for x in (hard_muted_ids or set()) if str(x or "").strip()}
+    unmuted = {str(x).strip() for x in (manual_unmuted_ids or set()) if str(x or "").strip()}
+    manual_muted = {str(x).strip() for x in (manual_muted_ids or set()) if str(x or "").strip()}
+
+    ai_muted_reasons: dict[str, str] = {}
+    if isinstance(story_analysis, dict):
+        for m in story_analysis.get("muted") or []:
+            if isinstance(m, dict):
+                fid = str(m.get("file_id") or "").strip()
+                if fid:
+                    ai_muted_reasons[fid] = str(m.get("reason") or "")
+
+    scene_studio_muted: list[dict[str, str]] = []
+    story_ai_muted: list[dict[str, str]] = []
+    story_restored: list[dict[str, str]] = []
+    story_manual_muted: list[dict[str, str]] = []
+    story_effective_muted: list[dict[str, str]] = []
+    active_assets: list[dict[str, str]] = []
+
+    for a in scoped_assets:
+        fid = str(a.get("file_id") or "").strip()
+        fname = str(a.get("filename") or fid or "").strip()
+        mtype = str(a.get("media_type") or "video")
+        entry: dict[str, Any] = {
+            "file_id": fid,
+            "filename": fname,
+            "media_type": mtype,
+            "rel_path": str(a.get("rel_path") or ""),
+            "source_path": _resolve_asset_source_path(a),
+            "duration_sec": float(a.get("duration_sec") or 0.0),
+        }
+        if _is_hard_muted_asset(a, hard_ids):
+            scene_studio_muted.append(entry)
+            continue
+
+        is_ai = fid in ai_muted_reasons
+        is_manual = fid in manual_muted
+        is_restored = is_ai and (fid in unmuted)
+        if is_ai:
+            ai_entry = {**entry, "reason": ai_muted_reasons[fid]}
+            story_ai_muted.append(ai_entry)
+            if is_restored:
+                story_restored.append(ai_entry)
+        if is_manual:
+            story_manual_muted.append(entry)
+
+        if (is_ai and not is_restored) or is_manual:
+            story_effective_muted.append({**entry, "reason": ai_muted_reasons.get(fid, "Handmatig gemute")})
+        else:
+            active_assets.append(entry)
+
+    return {
+        "total_scoped_count": len(scoped_assets),
+        "scene_studio_muted": scene_studio_muted,
+        "scene_studio_muted_count": len(scene_studio_muted),
+        "story_ai_muted": story_ai_muted,
+        "story_ai_muted_count": len(story_ai_muted),
+        "story_restored": story_restored,
+        "story_restored_count": len(story_restored),
+        "story_manual_muted": story_manual_muted,
+        "story_manual_muted_count": len(story_manual_muted),
+        "story_effective_muted": story_effective_muted,
+        "story_effective_muted_count": len(story_effective_muted),
+        "active_assets": active_assets,
+        "active_count": len(active_assets),
+    }
 
 
 def _extract_story_controls(
@@ -277,8 +430,11 @@ def select_director_pools(
     manual_unmuted_ids: set[str] | None = None,
     manual_muted_ids: set[str] | None = None,
     allow_muted_as_flashes: bool = True,
+    hard_muted_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Build consistent active montage pool + strobe still pool respecting scene scope, mute filter & story mutes."""
+    """Build consistent active montage pool + strobe still pool respecting scene scope, hard Scene-Studio mutes & story mutes."""
+    _ = exclude_muted  # Scene-Studio mutes are always hard-excluded from montage & render.
+    hard_ids = {str(x).strip() for x in (hard_muted_ids or set()) if str(x or "").strip()}
     eff_scoped = list(scoped_assets)
     if scope_mode == "scene" and (target_scene_name or "").strip():
         tgt_norm = target_scene_name.strip().lower()
@@ -294,13 +450,11 @@ def select_director_pools(
     )
     story_muted_ids: set[str] = story_ctrl["effective_muted_ids"]
 
-    muted_skipped = sum(1 for a in eff_scoped if is_asset_muted(a)) if exclude_muted else 0
-    muted_stills_skipped = (
-        sum(1 for a in eff_scoped if _is_still_asset(a) and is_asset_muted(a))
-        if exclude_muted
-        else 0
+    muted_skipped = sum(1 for a in eff_scoped if _is_hard_muted_asset(a, hard_ids))
+    muted_stills_skipped = sum(
+        1 for a in eff_scoped if _is_still_asset(a) and _is_hard_muted_asset(a, hard_ids)
     )
-    base_unmuted = [a for a in eff_scoped if not (exclude_muted and is_asset_muted(a))]
+    base_unmuted = [a for a in eff_scoped if not _is_hard_muted_asset(a, hard_ids)]
     active_pool = [a for a in base_unmuted if str(a.get("file_id") or "") not in story_muted_ids]
     story_muted_skipped = len(base_unmuted) - len(active_pool)
 
@@ -309,7 +463,9 @@ def select_director_pools(
         muted_flash_candidates = [
             a
             for a in base_unmuted
-            if str(a.get("file_id") or "") in story_muted_ids and _get_effective_energy(a) >= 6.0
+            if not _is_hard_muted_asset(a, hard_ids)
+            and str(a.get("file_id") or "") in story_muted_ids
+            and _get_effective_energy(a) >= 6.0
         ]
 
     scene_own_stills = [a for a in active_pool if _is_still_asset(a)]
@@ -319,11 +475,19 @@ def select_director_pools(
             a
             for a in all_assets
             if _is_still_asset(a)
-            and not (exclude_muted and is_asset_muted(a))
+            and not _is_hard_muted_asset(a, hard_ids)
             and str(a.get("file_id") or "") not in story_muted_ids
         ]
     else:
         strobe_stills = list(scene_own_stills)
+
+    mute_summary = summarize_mute_state(
+        eff_scoped,
+        story_analysis=story_analysis,
+        manual_unmuted_ids=manual_unmuted_ids,
+        manual_muted_ids=manual_muted_ids,
+        hard_muted_ids=hard_ids,
+    )
 
     return {
         "active_pool": active_pool,
@@ -334,6 +498,7 @@ def select_director_pools(
         "story_muted_skipped": story_muted_skipped,
         "muted_stills_skipped": muted_stills_skipped,
         "uses_cross_scene_stills": use_vault_stills and scope_mode != "vault",
+        "mute_summary": mute_summary,
     }
 
 
@@ -1085,7 +1250,8 @@ def _inject_v1_strobe_stills(
     """
     if not settings.enable_v3_flashes or not still_candidates or not populated_slots:
         return populated_slots, seed_flashes
-    if strict_story and int(settings.strobe_bpm_exploration or 0) <= 0:
+    if strict_story:
+        # Hard 100% story-order lock: NEVER splice extra atmosphere/strobe stills before or between plot scenes.
         return populated_slots, seed_flashes
 
     already_in_v1 = {
@@ -1137,15 +1303,20 @@ def _inject_v1_strobe_stills(
     unlocked_indices = [
         i for i, s in enumerate(populated_slots)
         if not s.get("locked")
+        and not s.get("v1_is_plot_clip")
+        and not s.get("is_plot_clip")
         and str(s.get("v1_media_type") or "").strip().lower() not in ("image", "still", "photo")
         and float(s["duration_sec"]) >= flash_dur + min_vid_rem
     ]
     if not unlocked_indices:
-        # Fallback: allow splitting any unlocked slot that is at least flash_dur + 2 frames
+        # Fallback: allow splitting any unlocked non-plot slot that is at least flash_dur + 2 frames
         min_vid_rem = _quantize_time(max(2.0 / fps, 0.08), fps)
         unlocked_indices = [
             i for i, s in enumerate(populated_slots)
-            if not s.get("locked") and float(s["duration_sec"]) >= flash_dur + min_vid_rem
+            if not s.get("locked")
+            and not s.get("v1_is_plot_clip")
+            and not s.get("is_plot_clip")
+            and float(s["duration_sec"]) >= flash_dur + min_vid_rem
         ]
     if not unlocked_indices:
         return populated_slots, seed_flashes
@@ -1240,6 +1411,14 @@ def _inject_v1_strobe_stills(
             piece["transition_dur"] = 0.0
             spd = float(orig.get("v1_speed") or 1.0)
             piece["v1_in_sec"] = round(float(orig.get("v1_in_sec") or 0.0) + (p_start - orig_start) * spd, 4)
+        spd_eff = float(piece.get("v1_speed") or 1.0)
+        src_dur = float(piece.get("v1_source_duration") or piece.get("source_duration") or 0.0)
+        v1_out = round(float(piece.get("v1_in_sec") or 0.0) + piece["duration_sec"] * spd_eff, 4)
+        if src_dur > 0.0 and str(piece.get("v1_media_type") or "").lower() not in ("image", "still", "photo"):
+            v1_out = min(src_dur, v1_out)
+        piece["in_point"] = piece.get("v1_in_sec", 0.0)
+        piece["v1_out_sec"] = v1_out
+        piece["out_point"] = v1_out
         return piece
 
     for idx, sl in enumerate(populated_slots):
@@ -1506,7 +1685,7 @@ def generate_timeline(
     settings: EditSettings,
     locked_slots: dict[int, dict[str, Any]] | None = None,
     project_stills: list[dict[str, Any]] | None = None,
-    exclude_muted: bool = False,
+    exclude_muted: bool = True,
     audio_start_sec: float = 0.0,
     audio_end_sec: float | None = None,
     story_analysis: dict[str, Any] | None = None,
@@ -1514,11 +1693,26 @@ def generate_timeline(
     manual_muted_ids: set[str] | None = None,
     allow_muted_as_flashes: bool | None = None,
     include_story_gaps: bool | None = None,
+    hard_muted_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Generate a complete multi-track (V1 + V2 Runner-Ups + V3 Flashes + A1 + Markers) montage timeline."""
-    base_working = [a for a in assets if not (exclude_muted and is_asset_muted(a))]
+    _ = exclude_muted  # Hard Scene-Studio mutes are ALWAYS excluded from V1, V2, and V3.
+    hard_ids = {str(x).strip() for x in (hard_muted_ids or set()) if str(x or "").strip()}
+    for a in assets:
+        if is_asset_muted(a):
+            fid_m = str(a.get("file_id") or "").strip()
+            if fid_m:
+                hard_ids.add(fid_m)
+    if project_stills:
+        for a in project_stills:
+            if is_asset_muted(a):
+                fid_m = str(a.get("file_id") or "").strip()
+                if fid_m:
+                    hard_ids.add(fid_m)
+
+    base_working = [a for a in assets if not _is_hard_muted_asset(a, hard_ids)]
     if not base_working:
-        raise ValueError("Geen media-clips beschikbaar in je selectie.")
+        raise ValueError("Geen actieve media-clips beschikbaar (alle clips in selectie zijn gemute in Scène-Studio).")
 
     story_ctrl = _extract_story_controls(
         story_analysis,
@@ -1563,7 +1757,9 @@ def generate_timeline(
         [
             a
             for a in base_working
-            if str(a.get("file_id") or "") in effective_muted_ids and _get_effective_energy(a) >= 6.0
+            if not _is_hard_muted_asset(a, hard_ids)
+            and str(a.get("file_id") or "") in effective_muted_ids
+            and _get_effective_energy(a) >= 6.0
         ]
         if eff_allow_muted_flashes and effective_muted_ids
         else []
@@ -1580,7 +1776,7 @@ def generate_timeline(
             a
             for a in project_stills
             if _is_still_asset(a)
-            and not (exclude_muted and is_asset_muted(a))
+            and not _is_hard_muted_asset(a, hard_ids)
             and str(a.get("file_id") or "") not in effective_muted_ids
         ]
         require_stills = True
@@ -1623,8 +1819,30 @@ def generate_timeline(
     }
 
     locked = locked_slots or {}
-    strict_story = settings.story_order_lock >= 95
+    strict_story = bool(getattr(settings, "strict_story_lock", False)) or int(settings.story_order_lock or 0) >= 100
     last_story_idx = -1
+    bpm = max(40.0, float(track.get("bpm") or 120.0))
+    beat_sec = 60.0 / bpm
+
+    # When 100% hard story lock is enabled, lock strictly to explicit story_order (chapter_order, scene_order)
+    if strict_story:
+        ordered_assets = sorted(
+            pool,
+            key=lambda a: (
+                a.get("chapter_order") if a.get("chapter_order") is not None else 999999,
+                a.get("story_order") if a.get("story_order") is not None else (a.get("scene_order") if a.get("scene_order") is not None else 999),
+                a.get("created_at") or "",
+                a.get("filename") or "",
+            ),
+        )
+        n_assets = len(ordered_assets)
+        rank_by_story = {
+            a["file_id"]: (i / max(1, n_assets - 1)) for i, a in enumerate(ordered_assets)
+        }
+    story_order_by_id = {
+        a["file_id"]: int(a.get("story_order") if a.get("story_order") is not None else (i + 1))
+        for i, a in enumerate(ordered_assets)
+    }
 
     usage_history: list[str] = []
     usage_counts: dict[str, int] = {}
@@ -1670,55 +1888,86 @@ def generate_timeline(
         keyed.sort(key=lambda pair: pair[0])
         return [pair[1] for pair in keyed]
 
-    for idx, slot in enumerate(slots):
+    grid_pos = 0
+    strict_asset_cursor = 0
+    while grid_pos < len(slots):
+        idx = grid_pos
+        slot = slots[grid_pos]
+        out_slot_idx = len(populated_slots)
+
         # Handle manually locked slot preservation
         if idx in locked and locked[idx].get("v1_file_id") in asset_map:
             lk = copy.deepcopy(locked[idx])
             v1_asset = asset_map[lk["v1_file_id"]]
+            v2_ok = bool(lk.get("v2_file_id") and lk.get("v2_file_id") in asset_map)
+            v1_src_path = str(lk.get("v1_source_path") or lk.get("source_path") or _resolve_asset_source_path(v1_asset))
+            v1_src_dur = float(lk.get("v1_source_duration") or lk.get("source_duration") or v1_asset.get("duration_sec") or 0.0)
+            v1_in_val = float(lk.get("v1_in_sec", 0.0) or 0.0)
+            v1_spd_val = float(lk.get("v1_speed", 1.0) or 1.0)
+            v1_out_val = round(v1_in_val + float(slot["duration_sec"]) * v1_spd_val, 4)
+            if v1_src_dur > 0.0 and not _is_still_asset(v1_asset):
+                v1_out_val = min(v1_src_dur, v1_out_val)
             slot_out = dict(slot)
             slot_out.update(
                 {
+                    "slot_idx": out_slot_idx,
+                    "segment_id": str(lk.get("segment_id") or f"seg_{out_slot_idx:03d}"),
                     "locked": True,
                     "v1_file_id": v1_asset["file_id"],
                     "v1_filename": v1_asset["filename"],
                     "v1_media_type": v1_asset["media_type"],
-                    "v1_in_sec": lk.get("v1_in_sec", 0.0),
-                    "v1_speed": lk.get("v1_speed", 1.0),
+                    "v1_source_path": v1_src_path,
+                    "source_path": v1_src_path,
+                    "v1_rel_path": str(v1_asset.get("rel_path") or ""),
+                    "v1_source_duration": v1_src_dur,
+                    "source_duration": v1_src_dur,
+                    "v1_in_sec": v1_in_val,
+                    "in_point": v1_in_val,
+                    "v1_out_sec": v1_out_val,
+                    "out_point": v1_out_val,
+                    "v1_speed": v1_spd_val,
                     "v1_still_motion": lk.get("v1_still_motion", "drift_push_in"),
                     "v1_still_subtlety": lk.get("v1_still_subtlety", settings.still_subtlety),
                     "v1_energy": _get_effective_energy(v1_asset),
                     "v1_color": v1_asset.get("dominant_color") or "#5b21b6",
-                    "v2_file_id": lk.get("v2_file_id"),
-                    "v2_filename": lk.get("v2_filename"),
-                    "v2_media_type": lk.get("v2_media_type"),
-                    "v2_in_sec": lk.get("v2_in_sec", 0.0),
-                    "v2_speed": lk.get("v2_speed", 1.0),
-                    "v2_still_motion": lk.get("v2_still_motion", "drift_pull_out"),
+                    "v1_scene_order": v1_asset.get("scene_order", 999),
+                    "story_order": story_order_by_id.get(v1_asset["file_id"], int(v1_asset.get("scene_order") or 999)),
+                    "v1_is_plot_clip": _is_plot_clip_asset(v1_asset),
+                    "is_plot_clip": _is_plot_clip_asset(v1_asset),
+                    "effects": [fx.to_dict() for fx in normalize_clip_effects(lk.get("effects"))],
+                    "v2_file_id": lk.get("v2_file_id") if v2_ok else None,
+                    "v2_filename": lk.get("v2_filename") if v2_ok else None,
+                    "v2_media_type": lk.get("v2_media_type") if v2_ok else None,
+                    "v2_in_sec": lk.get("v2_in_sec", 0.0) if v2_ok else 0.0,
+                    "v2_speed": lk.get("v2_speed", 1.0) if v2_ok else 1.0,
+                    "v2_still_motion": lk.get("v2_still_motion", "drift_pull_out") if v2_ok else "drift_pull_out",
                 }
             )
             populated_slots.append(slot_out)
-            fallback_by_slot[int(slot["slot_idx"])] = (v1_asset, float(lk.get("v1_in_sec", 0.0)))
+            fallback_by_slot[out_slot_idx] = (v1_asset, v1_in_val)
             usage_history.append(v1_asset["file_id"])
             usage_counts[v1_asset["file_id"]] = usage_counts.get(v1_asset["file_id"], 0) + 1
             prev_asset = v1_asset
             if v1_asset.get("media_type") == "image":
                 stills_count += 1
                 prev_still_profile = slot_out["v1_still_motion"]
+            grid_pos += 1
             continue
 
-        # Strict sequential story enforcement if story_order_lock >= 95
+        # Strict sequential story enforcement if 100% story_order_lock / strict_story_lock is active
         if strict_story:
-            cand_idx = min(
-                n_assets - 1,
-                max(last_story_idx, int(round((idx / max(1, total_slots - 1)) * (n_assets - 1)))),
-            )
-            # When slots > assets, advance smoothly without going backwards
-            if total_slots >= n_assets:
-                cand_idx = min(n_assets - 1, int(math.floor((idx * n_assets) / total_slots)))
-                cand_idx = max(last_story_idx, cand_idx)
+            remaining_grid = max(1, len(slots) - grid_pos)
+            remaining_assets = max(1, n_assets - strict_asset_cursor)
+            if remaining_grid <= remaining_assets:
+                cand_idx = min(n_assets - 1, strict_asset_cursor)
+            else:
+                # Advance smoothly in strict monotonic story_order without ever going backwards
+                prog_idx = int(math.floor((grid_pos * n_assets) / max(1, len(slots))))
+                cand_idx = min(n_assets - 1, max(last_story_idx, strict_asset_cursor if strict_asset_cursor < n_assets else last_story_idx, prog_idx))
             v1_asset = ordered_assets[cand_idx]
             last_story_idx = cand_idx
-            # Runner-up is next best scored clip excluding v1
+            if strict_asset_cursor <= cand_idx and strict_asset_cursor < n_assets - 1:
+                strict_asset_cursor = cand_idx + 1
             others = [a for a in pool if a["file_id"] != v1_asset["file_id"]]
             v2_asset = _rank_candidates(others, slot, idx)[0] if others else None
         else:
@@ -1730,7 +1979,7 @@ def generate_timeline(
                 primary_pool = pool
             else:
                 desired_still_share = max(0.05, min(0.5, stills_tgt * 0.005))
-                want_still = (stills_count + 0.5) < ((idx + 1) * desired_still_share)
+                want_still = (stills_count + 0.5) < ((out_slot_idx + 1) * desired_still_share)
                 primary_pool = still_pool if want_still else video_pool
                 # Always exhaust ALL unused allowed videos & stills (usage_count == 0) before repeating any file
                 prim_min = min(usage_counts.get(a["file_id"], 0) for a in primary_pool)
@@ -1744,13 +1993,35 @@ def generate_timeline(
             others_pool = [a for a in pool if a["file_id"] != v1_asset["file_id"]]
             v2_asset = _rank_candidates(others_pool, slot, idx)[0] if others_pool else None
 
+        # Plot-clip protection: reserve a longer beat-aligned window by merging consecutive short slots
+        consumed = 1
+        eff_slot = dict(slot)
+        v1_is_plot = _is_plot_clip_asset(v1_asset)
+        if v1_is_plot:
+            min_plot_dur = _compute_plot_clip_min_duration(v1_asset, settings, beat_sec)
+            if float(eff_slot["duration_sec"]) < min_plot_dur - 1e-4:
+                group = [slot]
+                cur_dur = float(slot["duration_sec"])
+                look_pos = grid_pos + 1
+                while look_pos < len(slots) and cur_dur < min_plot_dur - 1e-4:
+                    if look_pos in locked:
+                        break
+                    # In strict story mode, still keep at least 1 slot available for remaining ordered assets if possible
+                    if strict_story and (len(slots) - (look_pos + 1)) < max(0, (n_assets - 1) - last_story_idx):
+                        break
+                    group.append(slots[look_pos])
+                    cur_dur += float(slots[look_pos]["duration_sec"])
+                    look_pos += 1
+                eff_slot = _merge_consecutive_slots(group)
+                consumed = len(group)
+
         # Configure V1 timing & still motion (shift video in_point automatically on 2nd/3rd reuse)
         v1_occ_idx = usage_counts.get(v1_asset["file_id"], 0)
         if _is_still_asset(v1_asset):
             v1_in, v1_speed = 0.0, 1.0
             v1_still_motion = choose_cinematic_still_motion(
-                slot_energy=slot["energy"],
-                slot_duration=slot["duration_sec"],
+                slot_energy=eff_slot["energy"],
+                slot_duration=eff_slot["duration_sec"],
                 mode=settings.mode,
                 prev_profile=prev_still_profile,
                 asset_preset=v1_asset.get("still_motion_preset") or "auto",
@@ -1760,17 +2031,27 @@ def generate_timeline(
             stills_count += 1
         else:
             v1_in, v1_speed = _choose_video_in_point(
-                v1_asset, slot["duration_sec"], settings, occurrence_idx=v1_occ_idx
+                v1_asset, eff_slot["duration_sec"], settings, occurrence_idx=v1_occ_idx
             )
             v1_still_motion = "static_breath"
+
+        v1_src_path = _resolve_asset_source_path(v1_asset)
+        v1_src_dur = float(v1_asset.get("duration_sec") or 0.0)
+        if _is_still_asset(v1_asset):
+            v1_out = round(v1_in + float(eff_slot["duration_sec"]), 4)
+            v1_src_dur = max(v1_src_dur, v1_out)
+        else:
+            v1_out = round(v1_in + float(eff_slot["duration_sec"]) * float(v1_speed), 4)
+            if v1_src_dur > 0.0:
+                v1_out = round(min(v1_src_dur, max(v1_in + 0.04, v1_out)), 4)
 
         # Configure V2 runner-up
         if v2_asset and settings.enable_v2_runner_ups:
             if _is_still_asset(v2_asset):
                 v2_in, v2_speed = 0.0, 1.0
                 v2_still_motion = choose_cinematic_still_motion(
-                    slot_energy=slot["energy"],
-                    slot_duration=slot["duration_sec"],
+                    slot_energy=eff_slot["energy"],
+                    slot_duration=eff_slot["duration_sec"],
                     mode=settings.mode,
                     prev_profile=v1_still_motion,
                     asset_preset=v2_asset.get("still_motion_preset") or "auto",
@@ -1779,35 +2060,58 @@ def generate_timeline(
             else:
                 v2_occ_idx = usage_counts.get(v2_asset["file_id"], 0)
                 v2_in, v2_speed = _choose_video_in_point(
-                    v2_asset, slot["duration_sec"], settings, occurrence_idx=v2_occ_idx
+                    v2_asset, eff_slot["duration_sec"], settings, occurrence_idx=v2_occ_idx
                 )
                 v2_still_motion = "static_breath"
+            v2_src_path = _resolve_asset_source_path(v2_asset)
+            v2_src_dur = float(v2_asset.get("duration_sec") or 0.0)
+            v2_out = round(v2_in + float(eff_slot["duration_sec"]) * float(v2_speed), 4)
+            if v2_src_dur > 0.0 and not _is_still_asset(v2_asset):
+                v2_out = round(min(v2_src_dur, max(v2_in + 0.04, v2_out)), 4)
         else:
             v2_asset = None
             v2_in, v2_speed, v2_still_motion = 0.0, 1.0, "static_breath"
+            v2_src_path, v2_src_dur, v2_out = "", 0.0, 0.0
 
-        fallback_by_slot[int(slot["slot_idx"])] = (v2_asset or v1_asset, v2_in if v2_asset else v1_in)
+        fallback_by_slot[out_slot_idx] = (v2_asset or v1_asset, v2_in if v2_asset else v1_in)
 
-        slot_out = dict(slot)
+        slot_out = dict(eff_slot)
         slot_out.update(
             {
+                "slot_idx": out_slot_idx,
+                "segment_id": f"seg_{out_slot_idx:03d}",
                 "locked": False,
                 "v1_file_id": v1_asset["file_id"],
                 "v1_filename": v1_asset["filename"],
                 "v1_media_type": v1_asset["media_type"],
+                "v1_source_path": v1_src_path,
+                "source_path": v1_src_path,
+                "v1_rel_path": str(v1_asset.get("rel_path") or ""),
+                "v1_source_duration": round(v1_src_dur, 4),
+                "source_duration": round(v1_src_dur, 4),
                 "v1_in_sec": v1_in,
+                "in_point": v1_in,
+                "v1_out_sec": v1_out,
+                "out_point": v1_out,
                 "v1_speed": v1_speed,
                 "v1_still_motion": v1_still_motion,
                 "v1_still_subtlety": settings.still_subtlety,
                 "v1_energy": round(_get_effective_energy(v1_asset), 2),
                 "v1_color": v1_asset.get("dominant_color") or "#6d28d9",
                 "v1_scene_order": v1_asset.get("scene_order", 999),
+                "story_order": story_order_by_id.get(v1_asset["file_id"], int(v1_asset.get("scene_order") or 999)),
+                "v1_is_plot_clip": v1_is_plot,
+                "is_plot_clip": v1_is_plot,
+                "effects": [],
                 "v1_beat_idx": v1_asset.get("story_beat_idx"),
                 "v1_fit_score": v1_asset.get("story_fit_score"),
                 "v2_file_id": v2_asset["file_id"] if v2_asset else None,
                 "v2_filename": v2_asset["filename"] if v2_asset else None,
                 "v2_media_type": v2_asset["media_type"] if v2_asset else None,
+                "v2_source_path": v2_src_path,
+                "v2_source_duration": round(v2_src_dur, 4),
                 "v2_in_sec": v2_in,
+                "v2_out_sec": v2_out,
                 "v2_speed": v2_speed,
                 "v2_still_motion": v2_still_motion,
             }
@@ -1816,16 +2120,21 @@ def generate_timeline(
         usage_history.append(v1_asset["file_id"])
         usage_counts[v1_asset["file_id"]] = usage_counts.get(v1_asset["file_id"], 0) + 1
         prev_asset = v1_asset
+        grid_pos += consumed
 
-    v3_flashes = _generate_strobe_flashes(
-        populated_slots=populated_slots,
-        track=track,
-        settings=settings,
-        still_candidates=v3_flash_candidates,
-        fallback_by_slot=fallback_by_slot,
-        rng=rng,
-        require_stills=require_stills and not muted_flash_pool,
-        global_usage_counts=usage_counts,
+    v3_flashes = (
+        []
+        if strict_story
+        else _generate_strobe_flashes(
+            populated_slots=populated_slots,
+            track=track,
+            settings=settings,
+            still_candidates=v3_flash_candidates,
+            fallback_by_slot=fallback_by_slot,
+            rng=rng,
+            require_stills=require_stills and not muted_flash_pool,
+            global_usage_counts=usage_counts,
+        )
     )
 
     populated_slots, v3_flashes = _inject_v1_strobe_stills(
@@ -1885,15 +2194,18 @@ def generate_timeline(
         | {vf["file_id"] for vf in v3_flashes if _is_still_asset(vf)}
     )
 
-    return {
+    result_tl = {
         "track_id": track.get("track_id", ""),
         "track_filename": track.get("filename", ""),
+        "audio_path": str(track.get("abs_path") or ""),
         "audio_start_sec": eff_start,
         "audio_end_sec": eff_end,
         "track_duration_sec": round(float(track.get("duration_sec") or eff_end), 4),
         "duration_sec": round(sum(s["duration_sec"] for s in populated_slots), 4),
         "fps": settings.fps,
+        "bpm": round(bpm, 2),
         "mode": settings.mode,
+        "strict_story_lock": bool(strict_story),
         "settings": settings.to_dict(),
         "slots": populated_slots,
         "v3_flashes": v3_flashes,
@@ -1914,9 +2226,18 @@ def generate_timeline(
                 {s["v1_file_id"] for s in populated_slots if not s.get("is_gap_placeholder")}
                 | {vf["file_id"] for vf in v3_flashes}
             ),
+            "plot_clip_slots": sum(1 for s in populated_slots if s.get("is_plot_clip")),
             "story_gap_count": sum(1 for s in populated_slots if s.get("is_gap_placeholder")),
         },
     }
+    tl_state = TimelineState.from_director_timeline(
+        result_tl,
+        track=track,
+        assets_by_id=asset_map,
+        fps=float(settings.fps or 24.0),
+    )
+    result_tl["timeline_state"] = tl_state.to_dict()
+    return result_tl
 
 
 def generate_abc_takes(
@@ -1925,7 +2246,7 @@ def generate_abc_takes(
     base_settings: EditSettings,
     locked_slots: dict[int, dict[str, Any]] | None = None,
     project_stills: list[dict[str, Any]] | None = None,
-    exclude_muted: bool = False,
+    exclude_muted: bool = True,
     audio_start_sec: float = 0.0,
     audio_end_sec: float | None = None,
     story_analysis: dict[str, Any] | None = None,
@@ -1933,6 +2254,7 @@ def generate_abc_takes(
     manual_muted_ids: set[str] | None = None,
     allow_muted_as_flashes: bool | None = None,
     include_story_gaps: bool | None = None,
+    hard_muted_ids: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Generate 3 curated creative takes (A: Current, B: Alt Rhythm/Seed, C: Bold Contrast)."""
     s_a = copy.deepcopy(base_settings)
@@ -1944,7 +2266,9 @@ def generate_abc_takes(
     s_c = copy.deepcopy(base_settings)
     s_c.seed = int(base_settings.seed) + 73
     s_c.color_flow_mode = "psychedelic_contrast" if base_settings.color_flow_mode == "smooth" else "smooth"
-    s_c.story_order_lock = max(0, base_settings.story_order_lock - 25)
+    is_hard_locked = bool(getattr(base_settings, "strict_story_lock", False)) or int(base_settings.story_order_lock or 0) >= 100
+    if not is_hard_locked:
+        s_c.story_order_lock = max(0, base_settings.story_order_lock - 25)
 
     story_kwargs = {
         "story_analysis": story_analysis,
@@ -1952,6 +2276,7 @@ def generate_abc_takes(
         "manual_muted_ids": manual_muted_ids,
         "allow_muted_as_flashes": allow_muted_as_flashes,
         "include_story_gaps": include_story_gaps,
+        "hard_muted_ids": hard_muted_ids,
     }
 
     return {
@@ -2011,24 +2336,43 @@ def override_slot_clip(
 ) -> dict[str, Any]:
     """Manually replace V1 clip in a slot and lock it."""
     tl = copy.deepcopy(timeline)
-    settings = EditSettings(**tl["settings"])
+    settings = EditSettings.from_dict(tl.get("settings") or {})
     for s in tl["slots"]:
         if s["slot_idx"] == slot_idx:
             # Push old V1 to V2 for easy undo
-            for suffix in ("file_id", "filename", "media_type", "in_sec", "speed", "still_motion"):
-                s[f"v2_{suffix}"] = s[f"v1_{suffix}"]
+            for suffix in ("file_id", "filename", "media_type", "in_sec", "speed", "still_motion", "source_path", "source_duration", "out_sec"):
+                if f"v1_{suffix}" in s:
+                    s[f"v2_{suffix}"] = s[f"v1_{suffix}"]
+            v_src = _resolve_asset_source_path(asset)
+            v_src_dur = float(asset.get("duration_sec") or 0.0)
             s["v1_file_id"] = asset["file_id"]
             s["v1_filename"] = asset["filename"]
             s["v1_media_type"] = asset["media_type"]
+            s["v1_source_path"] = v_src
+            s["source_path"] = v_src
+            s["v1_rel_path"] = str(asset.get("rel_path") or "")
+            s["v1_source_duration"] = round(v_src_dur, 4)
+            s["source_duration"] = round(v_src_dur, 4)
+            s["v1_is_plot_clip"] = _is_plot_clip_asset(asset)
+            s["is_plot_clip"] = _is_plot_clip_asset(asset)
             s["v1_energy"] = round(_get_effective_energy(asset), 2)
             s["v1_color"] = asset.get("dominant_color") or "#6d28d9"
             if asset["media_type"] == "image":
                 s["v1_in_sec"] = 0.0
+                s["in_point"] = 0.0
+                s["v1_out_sec"] = round(float(s["duration_sec"]), 4)
+                s["out_point"] = s["v1_out_sec"]
                 s["v1_speed"] = 1.0
                 s["v1_still_motion"] = still_motion or s.get("v1_still_motion") or "drift_push_in"
             else:
                 v_in, v_spd = _choose_video_in_point(asset, s["duration_sec"], settings)
+                v_out = round(v_in + float(s["duration_sec"]) * float(v_spd), 4)
+                if v_src_dur > 0.0:
+                    v_out = round(min(v_src_dur, max(v_in + 0.04, v_out)), 4)
                 s["v1_in_sec"] = v_in
+                s["in_point"] = v_in
+                s["v1_out_sec"] = v_out
+                s["out_point"] = v_out
                 s["v1_speed"] = v_spd
                 s["v1_still_motion"] = "static_breath"
             s["locked"] = True

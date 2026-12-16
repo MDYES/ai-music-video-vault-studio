@@ -53,6 +53,7 @@ def plot_music_dynamics(track: dict[str, Any]) -> Any:
                 line=dict(color="#c084fc", width=2.8),
                 fill="tozeroy",
                 fillcolor="rgba(192, 132, 252, 0.12)",
+                hovertemplate="%{y:.1f}",
             )
         )
     if p_curve:
@@ -62,6 +63,7 @@ def plot_music_dynamics(track: dict[str, Any]) -> Any:
                 y=[p["v"] for p in p_curve],
                 name="Percussie / Beats",
                 line=dict(color="#22d3ee", width=1.6),
+                hovertemplate="%{y:.1f}",
             )
         )
     if h_curve:
@@ -71,6 +73,7 @@ def plot_music_dynamics(track: dict[str, Any]) -> Any:
                 y=[p["v"] for p in h_curve],
                 name="Harmonisch / Sfeer",
                 line=dict(color="#f472b6", width=1.6, dash="dot"),
+                hovertemplate="%{y:.1f}",
             )
         )
 
@@ -84,12 +87,22 @@ def plot_music_dynamics(track: dict[str, Any]) -> Any:
                 mode="markers",
                 name="Maten (Downbeats)",
                 marker=dict(symbol="line-ns", size=11, line=dict(width=1.5, color="#22d3ee")),
+                hoverinfo="skip",
             )
         )
 
     fig.update_xaxes(title_text="Tijd (sec)")
     fig.update_yaxes(title_text="Dynamiek (0–10)", range=[0, 10.8])
-    return style_psychedelic_figure(fig, title=f"Muziekdynamiek — {track.get('filename', '')}", height=330)
+    styled = style_psychedelic_figure(fig, title=f"Muziekdynamiek — {track.get('filename', '')}", height=330)
+    styled.update_layout(
+        hovermode="x unified",
+        hoverlabel=dict(
+            bgcolor="rgba(18, 18, 22, 0.90)",
+            bordercolor="#33333b",
+            font=dict(size=11, color="#e5e5e5"),
+        ),
+    )
+    return styled
 
 
 def sync_local_music_files(conn) -> list[dict[str, Any]]:
@@ -176,7 +189,7 @@ def render_tab_music(conn, all_assets: list[dict[str, Any]], tracks: list[dict[s
 
     fig_music = plot_music_dynamics(track)
     if fig_music is not None:
-        st.plotly_chart(fig_music, use_container_width=True)
+        st.plotly_chart(fig_music, use_container_width=True, config={"displayModeBar": False})
     else:
         st.warning("Grafiek vereist 'plotly'. Start via Open_Video-Vault.command of draai: ~/setup_ai_video_vault_mac.sh --reinstall-pip")
 
@@ -215,7 +228,7 @@ def render_tab_music(conn, all_assets: list[dict[str, Any]], tracks: list[dict[s
                 "Koppel aan Scène / Sfeer",
                 opts,
                 index=opts.index(cur_tgt),
-                format_func=lambda x: "✨ Vrij (Alchemist kiest)" if not x else x,
+                format_func=lambda x: "✨ Vrij (Regisseur kiest)" if not x else x,
                 key=f"sec_tgt_{track['track_id']}_{idx}",
             )
             edited_sections.append(

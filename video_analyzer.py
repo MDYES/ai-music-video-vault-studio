@@ -309,161 +309,18 @@ def get_or_create_thumbnail_b64(
     thumbs_dir: Path | None = None,
     size: tuple[int, int] = (160, 90),
 ) -> str:
-    """Return a cached 16:9 JPEG data-URI thumbnail using FFmpeg, OpenCV, PyAV, and macOS QuickLook."""
-    import base64
-    import tempfile
-    from PIL import ImageOps
-    import config
+    """Return a cached 16:9 JPEG data-URI thumbnail using media_utils (PIL for stills; cv2/FFmpeg/PyAV/QL for video)."""
+    from media_utils import get_media_thumbnail_b64, is_image_file, resolve_media_path
 
-    t_dir = Path(thumbs_dir) if thumbs_dir is not None else config.THUMBS_CACHE_DIR
-    safe_id = "".join(ch for ch in str(file_id) if ch.isalnum() or ch in ("_", "-")) or "clip"
-    thumb_path = t_dir / f"{safe_id}.jpg"
-    src = Path(abs_path)
-
-    src_mtime = 0.0
-    try:
-        if src.exists():
-            src_mtime = float(src.stat().st_mtime)
-    except OSError:
-        src_mtime = 0.0
-
-    mem_key = f"{thumb_path.resolve()}::{size[0]}x{size[1]}"
-    cached_mem = _THUMB_MEM_CACHE.get(mem_key)
-    if cached_mem is not None and cached_mem[0] == src_mtime and cached_mem[1]:
-        return cached_mem[1]
-
-    try:
-        if thumb_path.exists() and thumb_path.stat().st_size > 100:
-            raw = thumb_path.read_bytes()
-            uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
-            _THUMB_MEM_CACHE[mem_key] = (src_mtime, uri)
-            return uri
-    except OSError:
-        pass
-
-    if not src.exists():
-        return ""
-
-    if media_type != "image":
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if not ffmpeg_bin:
-            for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
-                if Path(cand).exists():
-                    ffmpeg_bin = cand
-                    break
-        if ffmpeg_bin:
-            t_dir.mkdir(parents=True, exist_ok=True)
-            for ss_val in ("0.35", "0.0"):
-                try:
-                    subprocess.run(
-                        [
-                            ffmpeg_bin,
-                            "-y",
-                            "-hide_banner",
-                            "-loglevel",
-                            "error",
-                            "-ss",
-                            ss_val,
-                            "-i",
-                            str(src),
-                            "-frames:v",
-                            "1",
-                            "-vf",
-                            f"scale={size[0]}:{size[1]}:force_original_aspect_ratio=increase,crop={size[0]}:{size[1]}",
-                            "-q:v",
-                            "4",
-                            str(thumb_path),
-                        ],
-                        capture_output=True,
-                        timeout=10,
-                        check=False,
-                    )
-                    if thumb_path.exists() and thumb_path.stat().st_size > 100:
-                        raw = thumb_path.read_bytes()
-                        uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
-                        _THUMB_MEM_CACHE[mem_key] = (src_mtime, uri)
-                        return uri
-                except Exception:
-                    pass
-                try:
-                    if thumb_path.exists() and thumb_path.stat().st_size <= 100:
-                        thumb_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-    pil_frame: Image.Image | None = None
-    if media_type == "image":
-        try:
-            with Image.open(src) as img:
-                pil_frame = img.convert("RGB")
-        except Exception:
-            pil_frame = None
-    else:
-        if pil_frame is None and HAS_CV2:
-            try:
-                cap = cv2.VideoCapture(str(src))
-                try:
-                    if cap.isOpened():
-                        last_bgr = None
-                        for _ in range(6):
-                            ok, frame = cap.read()
-                            if not ok or frame is None:
-                                break
-                            last_bgr = frame
-                        if last_bgr is not None:
-                            rgb_arr = np.ascontiguousarray(last_bgr[:, :, ::-1])
-                            pil_frame = Image.fromarray(rgb_arr)
-                finally:
-                    cap.release()
-            except Exception:
-                pil_frame = None
-
-        if pil_frame is None and HAS_PYAV:
-            try:
-                with av.open(str(src)) as container:
-                    vstream = next((s for s in container.streams if s.type == "video"), None)
-                    if vstream is not None:
-                        last_img: Image.Image | None = None
-                        for idx, frame in enumerate(container.decode(vstream)):
-                            last_img = frame.to_image()
-                            if idx >= 6:
-                                break
-                        pil_frame = last_img
-            except Exception:
-                pil_frame = None
-
-        if pil_frame is None and Path("/usr/bin/qlmanage").exists():
-            try:
-                with tempfile.TemporaryDirectory() as tmp_d:
-                    subprocess.run(
-                        ["/usr/bin/qlmanage", "-t", "-s", "240", "-o", tmp_d, str(src)],
-                        capture_output=True,
-                        timeout=10,
-                        check=False,
-                    )
-                    pngs = list(Path(tmp_d).glob("*.png"))
-                    if pngs:
-                        with Image.open(pngs[0]) as ql_img:
-                            pil_frame = ql_img.convert("RGB")
-            except Exception:
-                pil_frame = None
-
-    if pil_frame is None:
-        return ""
-
-    try:
-        fitted = ImageOps.fit(pil_frame.convert("RGB"), size, method=Image.Resampling.BILINEAR)
-        t_dir.mkdir(parents=True, exist_ok=True)
-        fitted.save(thumb_path, format="JPEG", quality=74)
-        if not thumb_path.exists() or thumb_path.stat().st_size <= 100:
-            thumb_path.unlink(missing_ok=True)
-            return ""
-        raw = thumb_path.read_bytes()
-        uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
-        _THUMB_MEM_CACHE[mem_key] = (src_mtime, uri)
-        return uri
-    except Exception:
-        return ""
+    _ = file_id
+    resolved = resolve_media_path(abs_path)
+    eff_type = "image" if is_image_file(resolved, media_type=media_type) else "video"
+    return get_media_thumbnail_b64(
+        resolved,
+        cache_dir=thumbs_dir,
+        size=size,
+        media_type=eff_type,
+    )
 
 
 def get_or_create_mini_preview_b64(

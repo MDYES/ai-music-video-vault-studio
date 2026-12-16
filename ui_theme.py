@@ -168,15 +168,38 @@ input:focus, textarea:focus,
     color: #ffffff !important;
 }
 
-/* Uniform 16:9 media heights inside Storyboard grid cards only */
-[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-video) [data-testid="stImage"] img,
-[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-still) [data-testid="stImage"] img,
-[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-video) video,
-[data-testid="stVerticalBlockBorderWrapper"]:has(.media-marker-still) video {
-    height: 196px !important;
+/* Full-width, crisp media rendering inside Storyboard grid cards (Streamlit 1.50+ st-key & legacy wrappers) */
+div[class*="st-key-sb_card_"] [data-testid="stFullScreenFrame"],
+div[class*="st-key-sb_card_"] [data-testid="stImage"],
+div[class*="st-key-sb_card_"] [data-testid="stImageContainer"],
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .vault-card-marker) [data-testid="stFullScreenFrame"],
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .vault-card-marker) [data-testid="stImage"],
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .vault-card-marker) [data-testid="stImageContainer"] {
     width: 100% !important;
+    max-width: 100% !important;
+}
+
+div[class*="st-key-sb_card_"] [data-testid="stImage"] img,
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .vault-card-marker) [data-testid="stImage"] img {
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: 240px !important;
     object-fit: cover !important;
-    border-radius: 6px;
+    border-radius: 8px !important;
+    display: block !important;
+    background-color: #050505;
+    border: 1px solid var(--border-subtle);
+}
+
+div[class*="st-key-sb_card_"] [data-testid="stVideo"],
+div[class*="st-key-sb_card_"] [data-testid="stVideo"] video,
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .vault-card-marker) [data-testid="stVideo"],
+[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .vault-card-marker) [data-testid="stVideo"] video {
+    width: 100% !important;
+    max-height: 240px !important;
+    object-fit: cover;
+    border-radius: 8px !important;
     background-color: #050505;
     border: 1px solid var(--border-subtle);
 }
@@ -938,13 +961,20 @@ button[kind="primary"]:hover {
 
 .vault-prompt-snippet {
     font-size: 0.76rem;
-    line-height: 1.38;
+    line-height: 1.45em;
+    min-height: 1.45em;
+    max-height: 1.45em;
+    height: 1.45em;
     color: var(--text-secondary) !important;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
+    white-space: nowrap;
     overflow: hidden;
-    margin: 5px 0 4px 0;
+    text-overflow: ellipsis;
+    margin: 4px 0;
+}
+
+div[class*="st-key-sb_card_"] [data-testid="stAlert"] {
+    width: 100%;
+    border-radius: 8px;
 }
 </style>
 """

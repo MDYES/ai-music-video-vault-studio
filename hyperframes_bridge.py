@@ -23,6 +23,7 @@ import zlib
 import config
 import db
 from still_motion import STILL_MOTION_PROFILES, compute_still_keyframes
+from timeline_state import TimelineState
 
 
 _STILL_MEDIA_TYPES = frozenset({"image", "still", "photo"})
@@ -2327,11 +2328,25 @@ def export_hyperframes_project(
     norm_fx = normalize_effect_studio(effect_studio) if effect_studio is not None else None
     active_fx_keys = get_active_effect_studio_keys(norm_fx) if norm_fx is not None else []
     timeline_dict: dict[str, Any] | None = None
-    if isinstance(clips, dict):
-        timeline_dict = clips
+    if isinstance(clips, TimelineState):
+        timeline_dict = clips.to_director_timeline()
+        raw_slots = list(timeline_dict.get("slots") or [])
+    elif isinstance(timeline, TimelineState):
+        timeline_dict = timeline.to_director_timeline()
+        raw_slots = list(clips) if isinstance(clips, list) else list(timeline_dict.get("slots") or [])
+    elif isinstance(clips, dict):
+        timeline_dict = (
+            TimelineState.from_dict(clips).to_director_timeline()
+            if ("segments" in clips and "slots" not in clips)
+            else clips
+        )
         raw_slots = list(timeline_dict.get("slots") or [])
     elif isinstance(timeline, dict):
-        timeline_dict = timeline
+        timeline_dict = (
+            TimelineState.from_dict(timeline).to_director_timeline()
+            if ("segments" in timeline and "slots" not in timeline)
+            else timeline
+        )
         raw_slots = list(clips) if clips is not None else list(timeline_dict.get("slots") or [])
     else:
         raw_slots = list(clips or [])

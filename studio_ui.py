@@ -1,4 +1,4 @@
-"""AI Video Vault — Alchemist Montage Studio (Storyboard + Dynamic Music Edit + DaVinci Resolve 4K)."""
+"""AI Video Vault — Regisseur Montage Studio (Storyboard + Dynamic Music Edit + DaVinci Resolve 4K)."""
 from __future__ import annotations
 
 import streamlit as st
@@ -38,6 +38,7 @@ from ui.tab_music import (
     render_tab_music as _render_tab_music,
     sync_local_music_files as _sync_local_music_files,
 )
+from ui.tab_renders import render_tab_renders as _render_tab_renders
 from ui.tab_scene_studio import (
     build_board_payload as _build_board_payload,
     render_preview_queue_html as _render_preview_queue_html,
@@ -49,15 +50,39 @@ from ui.tab_storyboard import (
     render_scene_toggle_widget as _render_scene_toggle_widget,
     render_tab_storyboard as _render_tab_storyboard,
 )
+from ui.theme import apply_studio_theme, render_hardware_status_bar
 from ui_theme import inject_theme
 
 st.set_page_config(
-    page_title="AI Video Vault — Alchemist Montage Studio",
+    page_title="AI Video Vault — Regisseur Montage Studio",
     page_icon="🌀",
     layout="wide",
 )
 inject_theme(st)
+apply_studio_theme(st)
 config.ensure_dirs()
+
+
+@st.cache_data(show_spinner=False, ttl=30)
+def _fetch_assets_cached(db_path_str: str, db_ver: int) -> list[dict]:
+    """Cache media_assets query per (db_path, mutation_version) for instant UI reruns."""
+    _ = db_ver
+    c = db.get_conn(db_path_str)
+    try:
+        return db.fetch_assets(c)
+    finally:
+        c.close()
+
+
+@st.cache_data(show_spinner=False, ttl=30)
+def _list_scenes_cached(db_path_str: str, db_ver: int) -> list[dict]:
+    """Cache ordered scenes list per (db_path, mutation_version) for instant UI reruns."""
+    _ = db_ver
+    c = db.get_conn(db_path_str)
+    try:
+        return db.list_scenes(c)
+    finally:
+        c.close()
 
 
 def main() -> None:
@@ -85,9 +110,28 @@ def main() -> None:
                     bg_conn.close()
 
             threading.Thread(target=_bg_cloud_sync, daemon=True).start()
-        all_assets = db.fetch_assets(conn)
-        scenes = db.list_scenes(conn)
+        db_key = str(db.resolve_db_path())
+        db_ver = db.get_db_version()
+        all_assets = _fetch_assets_cached(db_key, db_ver)
+        scenes = _list_scenes_cached(db_key, db_ver)
         tracks = _sync_local_music_files(conn)
+
+        active_track = None
+        if tracks:
+            tid = st.session_state.get("active_track_id") or tracks[0]["track_id"]
+            active_track = next((t for t in tracks if t["track_id"] == tid), tracks[0])
+
+        active_takes = st.session_state.get("takes") or {}
+        active_tk_key = str(st.session_state.get("active_take_key") or "") if isinstance(active_takes, dict) and active_takes else ""
+        st.markdown(
+            render_hardware_status_bar(
+                str(st.session_state.get("project_name") or "AI_Music_Video_01"),
+                active_track,
+                all_assets,
+                active_take_key=active_tk_key,
+            ),
+            unsafe_allow_html=True,
+        )
 
         active_page = st.session_state.get("active_page", "vault")
         if active_page not in VALID_PAGE_KEYS:
@@ -103,14 +147,6 @@ def main() -> None:
 
         filtered, sort_option, cols_per_row = _render_sidebar(conn, active_page, all_assets, scenes, tracks)
 
-        if active_page not in ("vault", "scene_studio"):
-            _render_cloud_sync_feedback(key_prefix="main")
-
-        active_track = None
-        if tracks:
-            tid = st.session_state.get("active_track_id") or tracks[0]["track_id"]
-            active_track = next((t for t in tracks if t["track_id"] == tid), tracks[0])
-
         if active_page == "vault":
             _render_tab_storyboard(conn, filtered, all_assets, scenes, sort_option, cols_per_row)
         elif active_page == "scene_studio":
@@ -119,8 +155,10 @@ def main() -> None:
             active_track = _render_tab_music(conn, all_assets, tracks) or active_track
         elif active_page == "director":
             _render_tab_director(conn, filtered, all_assets, active_track, scenes=scenes)
+        elif active_page == "renders":
+            _render_tab_renders(conn, all_assets, scenes=scenes)
         else:
-            _render_tab_export(all_assets, active_track)
+            _render_tab_export(all_assets, active_track, conn=conn, filtered=filtered, scenes=scenes)
     finally:
         conn.close()
 

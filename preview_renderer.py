@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 
 import config
 from still_motion import STILL_MOTION_PROFILES, build_ffmpeg_still_filter, build_zoompan_args
+from timeline_state import TimelineState
 
 try:
     import av
@@ -45,7 +46,11 @@ def _render_slot_ffmpeg(
 ) -> Path:
     # Uniform timescale across all segments so concat -c copy plays/seeks cleanly.
     ts = max(1000, int(round(float(fps) * 1000)))
-    src_path = vault_dir / asset["rel_path"]
+    raw_slot_src = str(slot.get("v1_source_path") or slot.get("source_path") or "").strip()
+    if raw_slot_src and Path(raw_slot_src).exists():
+        src_path = Path(raw_slot_src)
+    else:
+        src_path = vault_dir / asset["rel_path"]
     dur = max(0.08, float(slot["duration_sec"]))
     is_still = slot.get("v1_media_type") == "image"
 
@@ -129,6 +134,9 @@ def _render_timeline_ffmpeg(
         if progress_cb:
             progress_cb(i / max(1, n + 1), f"Renderen clip {i + 1}/{n}: {s.get('v1_filename', '')}")
         asset = assets_by_id.get(s["v1_file_id"])
+        raw_slot_src = str(s.get("v1_source_path") or s.get("source_path") or "").strip()
+        if not asset and raw_slot_src and Path(raw_slot_src).exists():
+            asset = {"rel_path": raw_slot_src, "media_type": s.get("v1_media_type") or "video"}
         if not asset:
             continue
         key_str = (
@@ -145,7 +153,7 @@ def _render_timeline_ffmpeg(
 
     concat_list = output_path.with_suffix(".concat.txt")
     concat_list.write_text(
-        "\n".join(f"file '{str(p.resolve())}'" for p in seg_files),
+        "\n".join(f"file '{str(p.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in seg_files),
         encoding="utf-8",
     )
 
@@ -353,6 +361,9 @@ def _render_timeline_pyav(
         if progress_cb:
             progress_cb(i / max(1, n + 1), f"Renderen clip {i + 1}/{n}: {s.get('v1_filename', '')}")
         asset = assets_by_id.get(s["v1_file_id"])
+        raw_slot_src = str(s.get("v1_source_path") or s.get("source_path") or "").strip()
+        if not asset and raw_slot_src and Path(raw_slot_src).exists():
+            asset = {"rel_path": raw_slot_src, "media_type": s.get("v1_media_type") or "video"}
         if not asset:
             continue
         src_path = vault_dir / asset["rel_path"]
@@ -438,6 +449,11 @@ def render_timeline_preview(
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> Path:
     """Render a timeline preview (or master MP4) using FFmpeg CLI or PyAV fallback."""
+    if isinstance(timeline, TimelineState):
+        timeline = timeline.to_director_timeline()
+    elif isinstance(timeline, dict) and "segments" in timeline and "slots" not in timeline:
+        timeline = TimelineState.from_dict(timeline).to_director_timeline()
+
     v_dir = Path(vault_dir) if vault_dir is not None else config.VAULT_DIR
     slots = timeline.get("slots") or []
     audio_path = Path(track["abs_path"]) if (track and track.get("abs_path")) else None

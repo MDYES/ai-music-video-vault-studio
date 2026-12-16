@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import shutil
 import sqlite3
+import threading
 import time
 import urllib.parse
 import uuid
@@ -13,8 +16,32 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 import config
+from media_utils import (
+    get_media_thumbnail_b64,
+    get_media_thumbnail_path,
+    is_icloud_documents_path,
+    resolve_media_path,
+)
 
 _T = TypeVar("_T")
+_DB_WRITE_LOCK = threading.RLock()
+_DB_MUTATION_VERSION: int = 0
+_SQLITE_TIMEOUT_SEC = 30.0
+_SQLITE_MAX_RETRIES = 5
+_LOCAL_SAFE_DB_DIR = Path.home() / ".ai_music_video_vault"
+_LOCAL_SAFE_DB_PATH = _LOCAL_SAFE_DB_DIR / "catalog.db"
+
+
+def get_db_version() -> int:
+    """Return a monotonic counter incremented after every committed SQLite write."""
+    return _DB_MUTATION_VERSION
+
+
+def _bump_db_version() -> int:
+    global _DB_MUTATION_VERSION
+    with _DB_WRITE_LOCK:
+        _DB_MUTATION_VERSION += 1
+        return _DB_MUTATION_VERSION
 
 MEDIA_EXTRA_COLUMNS: dict[str, str] = {
     # Marc's ingest & original storyboard columns
@@ -39,6 +66,7 @@ MEDIA_EXTRA_COLUMNS: dict[str, str] = {
     "source_url": "TEXT DEFAULT ''",
     "asset_origin": "TEXT DEFAULT ''",
     "actual_content_note": "TEXT DEFAULT ''",
+    "is_plot_clip": "INTEGER DEFAULT 0",
 }
 
 SCENE_EXTRA_COLUMNS: dict[str, str] = {
@@ -97,14 +125,96 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _cleanup_wal_sidecars(db_file: Path) -> None:
+    """Remove leftover -wal/-shm sidecars that trigger iCloud Drive disk I/O errors on macOS."""
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_file}{suffix}")
+        try:
+            if sidecar.exists():
+                sidecar.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _migrate_db_to_local_if_needed(src_db: Path, local_db: Path) -> None:
+    """One-time atomic migration of catalog.db from iCloud-synced Documents to ~/.ai_music_video_vault/catalog.db."""
+    with _DB_WRITE_LOCK:
+        try:
+            if local_db.exists() and local_db.stat().st_size > 0:
+                return
+        except OSError:
+            pass
+        try:
+            if not src_db.exists() or src_db.stat().st_size <= 0:
+                return
+        except OSError:
+            return
+
+        local_db.parent.mkdir(parents=True, exist_ok=True)
+        tmp_db = local_db.with_suffix(".db.migrating")
+        migrated = False
+        src_conn: sqlite3.Connection | None = None
+        dst_conn: sqlite3.Connection | None = None
+        try:
+            src_conn = sqlite3.connect(str(src_db), timeout=_SQLITE_TIMEOUT_SEC, check_same_thread=False)
+            dst_conn = sqlite3.connect(str(tmp_db), timeout=_SQLITE_TIMEOUT_SEC, check_same_thread=False)
+            src_conn.backup(dst_conn)
+            dst_conn.commit()
+            migrated = True
+        except Exception:
+            migrated = False
+        finally:
+            if dst_conn is not None:
+                try:
+                    dst_conn.close()
+                except Exception:
+                    pass
+            if src_conn is not None:
+                try:
+                    src_conn.close()
+                except Exception:
+                    pass
+
+        if not migrated:
+            try:
+                shutil.copy2(src_db, tmp_db)
+                migrated = True
+            except OSError:
+                migrated = False
+
+        if migrated and tmp_db.exists() and tmp_db.stat().st_size > 0:
+            os.replace(tmp_db, local_db)
+            _cleanup_wal_sidecars(local_db)
+        else:
+            try:
+                tmp_db.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def resolve_db_path(db_path: Path | None = None) -> Path:
+    """Resolve the active SQLite file path, migrating out of iCloud-synced Documents automatically."""
+    if db_path is not None:
+        return Path(db_path)
+    env_db = os.environ.get("AI_VAULT_DB_PATH", "").strip()
+    if env_db:
+        return Path(env_db).expanduser().resolve()
+    if os.environ.get("AI_VAULT_DIR", "").strip():
+        return config.DB_PATH
+    if is_icloud_documents_path(config.DB_PATH):
+        _migrate_db_to_local_if_needed(config.DB_PATH, _LOCAL_SAFE_DB_PATH)
+        return _LOCAL_SAFE_DB_PATH
+    return config.DB_PATH
+
+
 def _configure_conn(conn: sqlite3.Connection) -> None:
-    """Apply iCloud-Drive / macOS safe PRAGMAs to prevent disk I/O and temp-sort errors."""
+    """Apply macOS / iCloud-safe PRAGMAs (DELETE journal mode avoids -wal/-shm sync conflicts)."""
     conn.row_factory = sqlite3.Row
     for pragma in (
-        "PRAGMA busy_timeout = 15000",
-        "PRAGMA temp_store = MEMORY",
-        "PRAGMA journal_mode = MEMORY",
+        "PRAGMA busy_timeout = 30000",
+        "PRAGMA journal_mode = DELETE",
         "PRAGMA synchronous = NORMAL",
+        "PRAGMA temp_store = MEMORY",
     ):
         try:
             conn.execute(pragma)
@@ -123,209 +233,247 @@ def _conn_db_file(conn: sqlite3.Connection) -> Path | None:
     return None
 
 
-def _run_with_io_retry(conn: sqlite3.Connection, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-    """Execute a DB operation with automatic retry & fresh connection fallback on transient disk I/O errors."""
-    last_exc: Exception | None = None
-    active_conn = conn
-    opened_fresh: sqlite3.Connection | None = None
-    try:
-        for attempt in range(4):
-            try:
-                return fn(active_conn)
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "disk i/o" not in msg and "locked" not in msg and "busy" not in msg:
-                    raise
-                last_exc = exc
-                time.sleep(0.08 * (attempt + 1))
-                db_file = _conn_db_file(active_conn) or config.DB_PATH
-                if opened_fresh is not None:
+def _is_retryable_sqlite_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("disk i/o", "locked", "busy", "ioerr", "protocol", "cantopen", "readonly")
+    )
+
+
+def _run_with_io_retry(
+    conn: sqlite3.Connection,
+    fn: Callable[[sqlite3.Connection], _T],
+    *,
+    is_write: bool = False,
+) -> _T:
+    """Execute a DB operation under a threading.RLock with up to 5 retries & fresh connection fallback."""
+    with _DB_WRITE_LOCK:
+        last_exc: Exception | None = None
+        active_conn = conn
+        opened_fresh: sqlite3.Connection | None = None
+        try:
+            for attempt in range(_SQLITE_MAX_RETRIES):
+                try:
+                    res = fn(active_conn)
+                    if is_write:
+                        if active_conn.in_transaction:
+                            active_conn.commit()
+                        _bump_db_version()
+                    return res
+                except sqlite3.OperationalError as exc:
+                    if not _is_retryable_sqlite_error(exc):
+                        raise
+                    last_exc = exc
                     try:
-                        opened_fresh.close()
-                    except Exception:
+                        if active_conn.in_transaction:
+                            active_conn.rollback()
+                    except sqlite3.Error:
                         pass
-                opened_fresh = sqlite3.connect(str(db_file), timeout=30.0, check_same_thread=False)
-                _configure_conn(opened_fresh)
-                active_conn = opened_fresh
-        assert last_exc is not None
-        raise last_exc
-    finally:
-        if opened_fresh is not None:
-            try:
-                opened_fresh.close()
-            except Exception:
-                pass
+                    if attempt + 1 >= _SQLITE_MAX_RETRIES:
+                        break
+                    time.sleep(0.08 * (attempt + 1))
+                    db_file = _conn_db_file(active_conn) or resolve_db_path()
+                    if opened_fresh is not None:
+                        try:
+                            opened_fresh.close()
+                        except Exception:
+                            pass
+                    opened_fresh = sqlite3.connect(
+                        str(db_file),
+                        timeout=_SQLITE_TIMEOUT_SEC,
+                        check_same_thread=False,
+                    )
+                    _configure_conn(opened_fresh)
+                    active_conn = opened_fresh
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            if opened_fresh is not None:
+                try:
+                    if opened_fresh.in_transaction:
+                        opened_fresh.rollback()
+                except sqlite3.Error:
+                    pass
+                try:
+                    opened_fresh.close()
+                except Exception:
+                    pass
 
 
 def get_conn(db_path: Path | None = None) -> sqlite3.Connection:
-    """Open SQLite connection with iCloud-safe PRAGMAs and safely apply schema migrations."""
-    target = Path(db_path) if db_path is not None else config.DB_PATH
+    """Open SQLite connection with macOS/iCloud-safe PRAGMAs and safely apply schema migrations."""
+    target = resolve_db_path(db_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), timeout=30.0, check_same_thread=False)
-    _configure_conn(conn)
-    c = conn.cursor()
+    with _DB_WRITE_LOCK:
+        conn = sqlite3.connect(str(target), timeout=_SQLITE_TIMEOUT_SEC, check_same_thread=False)
+        _configure_conn(conn)
 
-    existing_tables = {
-        r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    }
-    did_ddl = False
+        def _init_schema(cn: sqlite3.Connection) -> None:
+            c = cn.cursor()
+            existing_tables = {
+                r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            did_ddl = False
 
-    # Core media_assets table (matches Marc's original + ingest.py schema)
-    if "media_assets" not in existing_tables:
-        c.execute(
-            """
-            CREATE TABLE IF NOT EXISTS media_assets (
-                file_id TEXT PRIMARY KEY,
-                file_hash TEXT,
-                filename TEXT,
-                rel_path TEXT,
-                media_type TEXT,
-                platform TEXT DEFAULT 'vault',
-                prompt TEXT DEFAULT '',
-                parent_id TEXT,
-                duration_sec REAL DEFAULT 0.0,
-                fps REAL DEFAULT 24.0,
-                resolution TEXT DEFAULT '',
-                motion_energy INTEGER DEFAULT 5,
-                camera_move TEXT DEFAULT 'unknown',
-                tags TEXT DEFAULT '',
-                rating INTEGER DEFAULT 3,
-                created_at TEXT DEFAULT '',
-                scene_order INTEGER DEFAULT 999,
-                scene_label TEXT DEFAULT '',
-                shot_type TEXT DEFAULT 'unknown',
-                mood TEXT DEFAULT ''
-            )
-            """
-        )
-        did_ddl = True
+            # Core media_assets table (matches Marc's original + ingest.py schema)
+            if "media_assets" not in existing_tables:
+                c.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS media_assets (
+                        file_id TEXT PRIMARY KEY,
+                        file_hash TEXT,
+                        filename TEXT,
+                        rel_path TEXT,
+                        media_type TEXT,
+                        platform TEXT DEFAULT 'vault',
+                        prompt TEXT DEFAULT '',
+                        parent_id TEXT,
+                        duration_sec REAL DEFAULT 0.0,
+                        fps REAL DEFAULT 24.0,
+                        resolution TEXT DEFAULT '',
+                        motion_energy INTEGER DEFAULT 5,
+                        camera_move TEXT DEFAULT 'unknown',
+                        tags TEXT DEFAULT '',
+                        rating INTEGER DEFAULT 3,
+                        created_at TEXT DEFAULT '',
+                        scene_order INTEGER DEFAULT 999,
+                        scene_label TEXT DEFAULT '',
+                        shot_type TEXT DEFAULT 'unknown',
+                        mood TEXT DEFAULT ''
+                    )
+                    """
+                )
+                did_ddl = True
 
-    existing_cols = {row[1] for row in c.execute("PRAGMA table_info(media_assets)").fetchall()}
-    for col_name, col_def in MEDIA_EXTRA_COLUMNS.items():
-        if col_name not in existing_cols:
-            c.execute(f"ALTER TABLE media_assets ADD COLUMN {col_name} {col_def}")
-            did_ddl = True
+            existing_cols = {row[1] for row in c.execute("PRAGMA table_info(media_assets)").fetchall()}
+            for col_name, col_def in MEDIA_EXTRA_COLUMNS.items():
+                if col_name not in existing_cols:
+                    c.execute(f"ALTER TABLE media_assets ADD COLUMN {col_name} {col_def}")
+                    did_ddl = True
 
-    existing_indexes = {
-        r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
-    }
-    if "idx_media_assets_file_hash" not in existing_indexes:
-        c.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_file_hash
-            ON media_assets(file_hash)
-            WHERE file_hash IS NOT NULL
-            """
-        )
-        did_ddl = True
-    if "idx_media_assets_source_id" not in existing_indexes:
-        c.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_media_assets_source_id
-            ON media_assets(source_id)
-            WHERE source_id IS NOT NULL AND source_id != ''
-            """
-        )
-        did_ddl = True
+            existing_indexes = {
+                r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            if "idx_media_assets_file_hash" not in existing_indexes:
+                c.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_file_hash
+                    ON media_assets(file_hash)
+                    WHERE file_hash IS NOT NULL
+                    """
+                )
+                did_ddl = True
+            if "idx_media_assets_source_id" not in existing_indexes:
+                c.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_media_assets_source_id
+                    ON media_assets(source_id)
+                    WHERE source_id IS NOT NULL AND source_id != ''
+                    """
+                )
+                did_ddl = True
 
-    if "music_tracks" not in existing_tables:
-        c.execute(
-            """
-            CREATE TABLE IF NOT EXISTS music_tracks (
-                track_id TEXT PRIMARY KEY,
-                filename TEXT,
-                abs_path TEXT,
-                duration_sec REAL,
-                bpm REAL,
-                is_beat_driven INTEGER DEFAULT 1,
-                beat_clarity REAL DEFAULT 0.5,
-                beats_json TEXT DEFAULT '[]',
-                downbeats_json TEXT DEFAULT '[]',
-                phrases_json TEXT DEFAULT '[]',
-                energy_curve_json TEXT DEFAULT '[]',
-                percussive_curve_json TEXT DEFAULT '[]',
-                harmonic_curve_json TEXT DEFAULT '[]',
-                sections_json TEXT DEFAULT '[]',
-                analyzed_at TEXT DEFAULT ''
-            )
-            """
-        )
-        did_ddl = True
+            if "music_tracks" not in existing_tables:
+                c.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS music_tracks (
+                        track_id TEXT PRIMARY KEY,
+                        filename TEXT,
+                        abs_path TEXT,
+                        duration_sec REAL,
+                        bpm REAL,
+                        is_beat_driven INTEGER DEFAULT 1,
+                        beat_clarity REAL DEFAULT 0.5,
+                        beats_json TEXT DEFAULT '[]',
+                        downbeats_json TEXT DEFAULT '[]',
+                        phrases_json TEXT DEFAULT '[]',
+                        energy_curve_json TEXT DEFAULT '[]',
+                        percussive_curve_json TEXT DEFAULT '[]',
+                        harmonic_curve_json TEXT DEFAULT '[]',
+                        sections_json TEXT DEFAULT '[]',
+                        analyzed_at TEXT DEFAULT ''
+                    )
+                    """
+                )
+                did_ddl = True
 
-    if "edit_projects" not in existing_tables:
-        c.execute(
-            """
-            CREATE TABLE IF NOT EXISTS edit_projects (
-                project_id TEXT PRIMARY KEY,
-                name TEXT,
-                track_id TEXT,
-                fps REAL DEFAULT 24.0,
-                width INTEGER DEFAULT 3840,
-                height INTEGER DEFAULT 2160,
-                settings_json TEXT DEFAULT '{}',
-                timeline_json TEXT DEFAULT '{}',
-                takes_json TEXT DEFAULT '{}',
-                created_at TEXT DEFAULT '',
-                updated_at TEXT DEFAULT ''
-            )
-            """
-        )
-        did_ddl = True
+            if "edit_projects" not in existing_tables:
+                c.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS edit_projects (
+                        project_id TEXT PRIMARY KEY,
+                        name TEXT,
+                        track_id TEXT,
+                        fps REAL DEFAULT 24.0,
+                        width INTEGER DEFAULT 3840,
+                        height INTEGER DEFAULT 2160,
+                        settings_json TEXT DEFAULT '{}',
+                        timeline_json TEXT DEFAULT '{}',
+                        takes_json TEXT DEFAULT '{}',
+                        created_at TEXT DEFAULT '',
+                        updated_at TEXT DEFAULT ''
+                    )
+                    """
+                )
+                did_ddl = True
 
-    if "scenes" not in existing_tables:
-        c.execute(
-            """
-            CREATE TABLE IF NOT EXISTS scenes (
-                scene_id TEXT PRIMARY KEY,
-                name TEXT UNIQUE NOT NULL,
-                sort_order INTEGER DEFAULT 10,
-                color TEXT DEFAULT '#8b5cf6',
-                notes TEXT DEFAULT '',
-                mood_tags TEXT DEFAULT '',
-                target_energy INTEGER DEFAULT 5,
-                created_at TEXT DEFAULT '',
-                updated_at TEXT DEFAULT ''
-            )
-            """
-        )
-        did_ddl = True
+            if "scenes" not in existing_tables:
+                c.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS scenes (
+                        scene_id TEXT PRIMARY KEY,
+                        name TEXT UNIQUE NOT NULL,
+                        sort_order INTEGER DEFAULT 10,
+                        color TEXT DEFAULT '#8b5cf6',
+                        notes TEXT DEFAULT '',
+                        mood_tags TEXT DEFAULT '',
+                        target_energy INTEGER DEFAULT 5,
+                        created_at TEXT DEFAULT '',
+                        updated_at TEXT DEFAULT ''
+                    )
+                    """
+                )
+                did_ddl = True
 
-    scene_cols = {row[1] for row in c.execute("PRAGMA table_info(scenes)").fetchall()}
-    for col_name, col_def in SCENE_EXTRA_COLUMNS.items():
-        if col_name not in scene_cols:
-            c.execute(f"ALTER TABLE scenes ADD COLUMN {col_name} {col_def}")
-            did_ddl = True
+            scene_cols = {row[1] for row in c.execute("PRAGMA table_info(scenes)").fetchall()}
+            for col_name, col_def in SCENE_EXTRA_COLUMNS.items():
+                if col_name not in scene_cols:
+                    c.execute(f"ALTER TABLE scenes ADD COLUMN {col_name} {col_def}")
+                    did_ddl = True
 
-    if "studio_settings" not in existing_tables:
-        c.execute(
-            """
-            CREATE TABLE IF NOT EXISTS studio_settings (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                updated_at TEXT DEFAULT ''
-            )
-            """
-        )
-        did_ddl = True
+            if "studio_settings" not in existing_tables:
+                c.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS studio_settings (
+                        key TEXT PRIMARY KEY,
+                        value_json TEXT NOT NULL,
+                        updated_at TEXT DEFAULT ''
+                    )
+                    """
+                )
+                did_ddl = True
 
-    if "ignored_remote_assets" not in existing_tables:
-        c.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ignored_remote_assets (
-                remote_key TEXT PRIMARY KEY,
-                source TEXT DEFAULT '',
-                created_at TEXT DEFAULT ''
-            )
-            """
-        )
-        did_ddl = True
+            if "ignored_remote_assets" not in existing_tables:
+                c.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ignored_remote_assets (
+                        remote_key TEXT PRIMARY KEY,
+                        source TEXT DEFAULT '',
+                        created_at TEXT DEFAULT ''
+                    )
+                    """
+                )
+                did_ddl = True
 
-    if _ensure_scene_story_analysis_table(conn):
-        did_ddl = True
+            if _ensure_scene_story_analysis_table(cn):
+                did_ddl = True
 
-    if did_ddl:
-        conn.commit()
-    return conn
+            if did_ddl or cn.in_transaction:
+                cn.commit()
+
+        _run_with_io_retry(conn, _init_schema)
+        return conn
 
 
 SCENE_COLORS = [
@@ -348,16 +496,35 @@ def _make_scene_id(name: str) -> str:
     return f"sc_{slug}_{short_hash}"
 
 
+def _atomic_write_json(target: Path, payload: Any) -> None:
+    """Write JSON atomically via temp file so iCloud sync or concurrent readers never observe partial JSON."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(f"{target.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, target)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        # Fallback direct write (non-fatal if iCloud transiently locks the JSON mirror)
+        try:
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+        except OSError:
+            pass
+
+
 def sync_scenes_json(conn: sqlite3.Connection, scenes_path: Path | None = None) -> None:
     """Export the ordered scenes collection with AI descriptions to _catalog/scenes.json."""
     target = Path(scenes_path) if scenes_path is not None else config.SCENES_JSON_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
     rows = _run_with_io_retry(
         conn,
         lambda cn: cn.execute("SELECT * FROM scenes ORDER BY sort_order ASC, name ASC").fetchall(),
     )
-    with open(target, "w", encoding="utf-8") as f:
-        json.dump([dict(r) for r in rows], f, indent=2, ensure_ascii=False)
+    _atomic_write_json(target, [dict(r) for r in rows])
 
 
 def sync_scenes_from_assets(conn: sqlite3.Connection) -> None:
@@ -399,7 +566,7 @@ def sync_scenes_from_assets(conn: sqlite3.Connection) -> None:
             cn.commit()
         return inserted
 
-    if _run_with_io_retry(conn, _do):
+    if _run_with_io_retry(conn, _do, is_write=True):
         sync_scenes_json(conn)
 
 
@@ -629,7 +796,7 @@ def restore_scenes_from_backups(conn: sqlite3.Connection, catalog_dir: Path | No
             cn.commit()
         return res_scenes, res_assigns
 
-    restored_scenes, restored_assigns = _run_with_io_retry(conn, _do)
+    restored_scenes, restored_assigns = _run_with_io_retry(conn, _do, is_write=True)
     if restored_scenes or restored_assigns:
         scenes_out = (cat_dir / "scenes.json") if catalog_dir is not None else config.SCENES_JSON_PATH
         json_out = (cat_dir / "catalog.json") if catalog_dir is not None else config.JSON_PATH
@@ -682,29 +849,32 @@ def create_scene(
     if not clean:
         raise ValueError("Scène-naam mag niet leeg zijn.")
     sync_scenes_from_assets(conn)
-    existing = _run_with_io_retry(
-        conn,
-        lambda cn: cn.execute("SELECT * FROM scenes WHERE name = ?", (clean,)).fetchone(),
-    )
-    if existing:
-        return dict(existing)
 
-    rows = conn.execute("SELECT sort_order FROM scenes").fetchall()
-    max_order = max((int(r["sort_order"] or 0) for r in rows), default=0)
-    chosen_color = color if (color and color.startswith("#")) else SCENE_COLORS[len(rows) % len(SCENE_COLORS)]
-    scene_id = _make_scene_id(clean)
-    now = utc_now_iso()
-    conn.execute(
-        """
-        INSERT INTO scenes (scene_id, name, sort_order, color, notes, mood_tags, target_energy, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (scene_id, clean, max_order + 1, chosen_color, notes.strip(), mood_tags.strip(), int(target_energy), now, now),
-    )
-    conn.commit()
-    sync_scenes_json(conn)
-    row = conn.execute("SELECT * FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
-    return dict(row)
+    def _do(cn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
+        existing = cn.execute("SELECT * FROM scenes WHERE name = ?", (clean,)).fetchone()
+        if existing:
+            return dict(existing), False
+
+        rows = cn.execute("SELECT sort_order FROM scenes").fetchall()
+        max_order = max((int(r["sort_order"] or 0) for r in rows), default=0)
+        chosen_color = color if (color and color.startswith("#")) else SCENE_COLORS[len(rows) % len(SCENE_COLORS)]
+        scene_id = _make_scene_id(clean)
+        now = utc_now_iso()
+        cn.execute(
+            """
+            INSERT OR IGNORE INTO scenes (scene_id, name, sort_order, color, notes, mood_tags, target_energy, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (scene_id, clean, max_order + 1, chosen_color, notes.strip(), mood_tags.strip(), int(target_energy), now, now),
+        )
+        cn.commit()
+        row = cn.execute("SELECT * FROM scenes WHERE name = ?", (clean,)).fetchone()
+        return (dict(row) if row else {"scene_id": scene_id, "name": clean}), True
+
+    result, created = _run_with_io_retry(conn, _do, is_write=True)
+    if created:
+        sync_scenes_json(conn)
+    return result
 
 
 def update_scene_details(
@@ -718,43 +888,49 @@ def update_scene_details(
     target_energy: int | None = None,
 ) -> None:
     """Update a scene's AI description, mood tags, target energy, color, sort order, or name atomically."""
-    row = conn.execute("SELECT * FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
-    if not row:
-        return
-    old_name = row["name"]
-    new_name = (name if name is not None else old_name).strip() or old_name
-    merged_into_existing = False
+    def _do(cn: sqlite3.Connection) -> tuple[bool, bool]:
+        row = cn.execute("SELECT * FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
+        if not row:
+            return False, False
+        old_name = row["name"]
+        new_name = (name if name is not None else old_name).strip() or old_name
+        merged_into_existing = False
+        target_sid = scene_id
 
-    if new_name != old_name:
-        clash = conn.execute("SELECT scene_id FROM scenes WHERE name = ? AND scene_id != ?", (new_name, scene_id)).fetchone()
-        if clash:
-            conn.execute("UPDATE media_assets SET scene_label = ? WHERE TRIM(scene_label) = ?", (new_name, old_name))
-            conn.execute("DELETE FROM scenes WHERE scene_id = ?", (scene_id,))
-            scene_id = clash["scene_id"]
-            merged_into_existing = True
-        else:
-            conn.execute("UPDATE media_assets SET scene_label = ? WHERE TRIM(scene_label) = ?", (new_name, old_name))
+        if new_name != old_name:
+            clash = cn.execute("SELECT scene_id FROM scenes WHERE name = ? AND scene_id != ?", (new_name, scene_id)).fetchone()
+            if clash:
+                cn.execute("UPDATE media_assets SET scene_label = ? WHERE TRIM(scene_label) = ?", (new_name, old_name))
+                cn.execute("DELETE FROM scenes WHERE scene_id = ?", (scene_id,))
+                target_sid = clash["scene_id"]
+                merged_into_existing = True
+            else:
+                cn.execute("UPDATE media_assets SET scene_label = ? WHERE TRIM(scene_label) = ?", (new_name, old_name))
 
-    fields: dict[str, Any] = {"updated_at": utc_now_iso()}
-    if not merged_into_existing:
-        fields["name"] = new_name
-    if sort_order is not None:
-        fields["sort_order"] = int(sort_order)
-    if color is not None and color.startswith("#"):
-        fields["color"] = color
-    if notes is not None:
-        fields["notes"] = notes.strip()
-    if mood_tags is not None:
-        fields["mood_tags"] = mood_tags.strip()
-    if target_energy is not None:
-        fields["target_energy"] = max(1, min(10, int(target_energy)))
+        fields: dict[str, Any] = {"updated_at": utc_now_iso()}
+        if not merged_into_existing:
+            fields["name"] = new_name
+        if sort_order is not None:
+            fields["sort_order"] = int(sort_order)
+        if color is not None and color.startswith("#"):
+            fields["color"] = color
+        if notes is not None:
+            fields["notes"] = notes.strip()
+        if mood_tags is not None:
+            fields["mood_tags"] = mood_tags.strip()
+        if target_energy is not None:
+            fields["target_energy"] = max(1, min(10, int(target_energy)))
 
-    assignments = ", ".join(f"{k} = ?" for k in fields)
-    conn.execute(f"UPDATE scenes SET {assignments} WHERE scene_id = ?", list(fields.values()) + [scene_id])
-    conn.commit()
-    sync_scenes_json(conn)
-    if new_name != old_name:
-        sync_json_and_sidecar(conn)
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        cn.execute(f"UPDATE scenes SET {assignments} WHERE scene_id = ?", list(fields.values()) + [target_sid])
+        cn.commit()
+        return True, (new_name != old_name)
+
+    updated, renamed = _run_with_io_retry(conn, _do, is_write=True)
+    if updated:
+        sync_scenes_json(conn)
+        if renamed:
+            sync_json_and_sidecar(conn)
 
 
 def reorder_scenes(conn: sqlite3.Connection, ordered_scene_ids: list[str]) -> None:
@@ -768,7 +944,7 @@ def reorder_scenes(conn: sqlite3.Connection, ordered_scene_ids: list[str]) -> No
             )
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
     sync_scenes_json(conn)
 
 
@@ -803,7 +979,7 @@ def apply_board_layout(
                     )
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
     sync_scenes_json(conn)
     sync_json_and_sidecar(conn)
 
@@ -811,10 +987,24 @@ def apply_board_layout(
 def set_asset_preview_muted(conn: sqlite3.Connection, file_id: str, muted: bool) -> None:
     """Persist mute-for-preview toggle for a single asset."""
     val = 1 if muted else 0
-    _run_with_io_retry(
-        conn,
-        lambda cn: (cn.execute("UPDATE media_assets SET preview_muted = ? WHERE file_id = ?", (val, file_id)), cn.commit()),
-    )
+
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute("UPDATE media_assets SET preview_muted = ? WHERE file_id = ?", (val, file_id))
+        cn.commit()
+
+    _run_with_io_retry(conn, _do, is_write=True)
+    sync_json_and_sidecar(conn)
+
+
+def set_asset_plot_clip(conn: sqlite3.Connection, file_id: str, is_plot_clip: bool) -> None:
+    """Persist Plot-clip protection flag for a single asset so beat-matcher keeps longer narrative duration."""
+    val = 1 if is_plot_clip else 0
+
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute("UPDATE media_assets SET is_plot_clip = ? WHERE file_id = ?", (val, file_id))
+        cn.commit()
+
+    _run_with_io_retry(conn, _do, is_write=True)
     sync_json_and_sidecar(conn)
 
 
@@ -829,16 +1019,19 @@ def set_assets_preview_muted_batch(conn: sqlite3.Connection, file_ids: list[str]
             cn.execute("UPDATE media_assets SET preview_muted = ? WHERE file_id = ?", (val, fid))
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
     sync_json_and_sidecar(conn)
 
 
 def update_scene_sort_order(conn: sqlite3.Connection, scene_id: str, new_order: int) -> None:
-    conn.execute(
-        "UPDATE scenes SET sort_order = ?, updated_at = ? WHERE scene_id = ?",
-        (int(new_order), utc_now_iso(), scene_id),
-    )
-    conn.commit()
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute(
+            "UPDATE scenes SET sort_order = ?, updated_at = ? WHERE scene_id = ?",
+            (int(new_order), utc_now_iso(), scene_id),
+        )
+        cn.commit()
+
+    _run_with_io_retry(conn, _do, is_write=True)
     sync_scenes_json(conn)
 
 
@@ -853,27 +1046,110 @@ def rename_scene(conn: sqlite3.Connection, scene_id: str, new_name: str) -> None
 
 def delete_scene(conn: sqlite3.Connection, scene_id: str, clear_assets: bool = False) -> None:
     """Remove a scene from the collection (optionally clearing scene_label on its clips)."""
-    row = conn.execute("SELECT name FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
-    if not row:
-        return
-    old_name = row["name"]
-    conn.execute("DELETE FROM scenes WHERE scene_id = ?", (scene_id,))
-    if clear_assets:
-        conn.execute("UPDATE media_assets SET scene_label = '' WHERE TRIM(scene_label) = ?", (old_name,))
-    conn.commit()
-    sync_scenes_json(conn)
-    if clear_assets:
-        sync_json_and_sidecar(conn)
+    def _do(cn: sqlite3.Connection) -> bool:
+        row = cn.execute("SELECT name FROM scenes WHERE scene_id = ?", (scene_id,)).fetchone()
+        if not row:
+            return False
+        old_name = row["name"]
+        cn.execute("DELETE FROM scenes WHERE scene_id = ?", (scene_id,))
+        if clear_assets:
+            cn.execute("UPDATE media_assets SET scene_label = '' WHERE TRIM(scene_label) = ?", (old_name,))
+        cn.commit()
+        return True
+
+    if _run_with_io_retry(conn, _do, is_write=True):
+        sync_scenes_json(conn)
+        if clear_assets:
+            sync_json_and_sidecar(conn)
 
 
 def assign_asset_scene(conn: sqlite3.Connection, file_id: str, scene_label: str) -> None:
-    """Assign an asset to a scene (auto-registering new scene if non-empty) and sync catalog.json."""
+    """Atomically assign an asset to a scene (creating it if needed), commit immediately, and sync JSON."""
     clean = (scene_label or "").strip()
-    if clean:
-        create_scene(conn, clean)
-    conn.execute("UPDATE media_assets SET scene_label = ? WHERE file_id = ?", (clean, file_id))
-    conn.commit()
+
+    def _do(cn: sqlite3.Connection) -> bool:
+        created_scene = False
+        if clean:
+            existing = cn.execute("SELECT scene_id FROM scenes WHERE name = ?", (clean,)).fetchone()
+            if not existing:
+                rows = cn.execute("SELECT sort_order FROM scenes").fetchall()
+                max_order = max((int(r["sort_order"] or 0) for r in rows), default=0)
+                chosen_color = SCENE_COLORS[len(rows) % len(SCENE_COLORS)]
+                now = utc_now_iso()
+                cn.execute(
+                    """
+                    INSERT OR IGNORE INTO scenes (scene_id, name, sort_order, color, notes, mood_tags, target_energy, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, '', '', 5, ?, ?)
+                    """,
+                    (_make_scene_id(clean), clean, max_order + 1, chosen_color, now, now),
+                )
+                created_scene = True
+        cn.execute("UPDATE media_assets SET scene_label = ? WHERE file_id = ?", (clean, file_id))
+        cn.commit()
+        return created_scene
+
+    created_new = _run_with_io_retry(conn, _do, is_write=True)
+    if created_new:
+        sync_scenes_json(conn)
     sync_json_and_sidecar(conn)
+
+
+def update_asset_fields(
+    conn: sqlite3.Connection,
+    file_id: str,
+    fields: dict[str, Any],
+    *,
+    sync_json: bool = True,
+    new_prompt: str | None = None,
+    rel_path: str | None = None,
+) -> None:
+    """Safely update one or more columns on a single media_assets row with lock + retry + commit."""
+    if not file_id or not fields:
+        return
+    allowed_cols = {
+        "prompt",
+        "scene_order",
+        "scene_label",
+        "shot_type",
+        "camera_move",
+        "rating",
+        "motion_energy",
+        "mood",
+        "tags",
+        "still_motion_preset",
+        "is_plot_clip",
+        "preview_muted",
+        "actual_content_note",
+    }
+    clean_fields = {k: v for k, v in fields.items() if k in allowed_cols}
+    if not clean_fields:
+        return
+
+    assignments = ", ".join(f"{k} = ?" for k in clean_fields)
+    values = list(clean_fields.values()) + [file_id]
+
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute(f"UPDATE media_assets SET {assignments} WHERE file_id = ?", values)
+        cn.commit()
+
+    _run_with_io_retry(conn, _do, is_write=True)
+    if sync_json:
+        sync_json_and_sidecar(conn, file_id=file_id if new_prompt is not None else None, new_prompt=new_prompt, rel_path=rel_path)
+
+
+def delete_media_asset(conn: sqlite3.Connection, file_id: str) -> bool:
+    """Safely delete a single asset record from media_assets by file_id."""
+    clean_id = (file_id or "").strip()
+    if not clean_id:
+        return False
+    _ensure_busy_timeout(conn)
+
+    def _do(cn: sqlite3.Connection) -> bool:
+        cur = cn.execute("DELETE FROM media_assets WHERE file_id = ?", (clean_id,))
+        cn.commit()
+        return int(cur.rowcount or 0) > 0
+
+    return bool(_run_with_io_retry(conn, _do, is_write=True))
 
 
 def sync_json_and_sidecar(
@@ -887,19 +1163,20 @@ def sync_json_and_sidecar(
     """Sync catalog.json and optional .txt sidecar file (100% compatible with original studio_ui)."""
     v_dir = Path(vault_dir) if vault_dir is not None else config.VAULT_DIR
     j_path = Path(json_path) if json_path is not None else config.JSON_PATH
-    j_path.parent.mkdir(parents=True, exist_ok=True)
 
     rows = _run_with_io_retry(
         conn,
         lambda cn: cn.execute("SELECT * FROM media_assets ORDER BY scene_order ASC, created_at DESC").fetchall(),
     )
-    with open(j_path, "w", encoding="utf-8") as f:
-        json.dump([dict(r) for r in rows], f, indent=2, ensure_ascii=False)
+    _atomic_write_json(j_path, [dict(r) for r in rows])
 
     if file_id and rel_path and new_prompt is not None:
-        sidecar = (v_dir / rel_path).with_suffix(".txt")
-        sidecar.parent.mkdir(parents=True, exist_ok=True)
-        sidecar.write_text(new_prompt.strip(), encoding="utf-8")
+        try:
+            sidecar = (v_dir / rel_path).with_suffix(".txt")
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_text(new_prompt.strip(), encoding="utf-8")
+        except OSError:
+            pass
 
 
 def _decode_asset_row(
@@ -930,6 +1207,7 @@ def _decode_asset_row(
     d["scene_mood_tags"] = (sc.get("mood_tags") or "") if sc else ""
     d["scene_target_energy"] = int(sc["target_energy"]) if sc and sc.get("target_energy") is not None else 5
     d["preview_muted"] = bool(int(d.get("preview_muted") or 0))
+    d["is_plot_clip"] = bool(int(d.get("is_plot_clip") or 0))
     d["actual_content_note"] = str(d.get("actual_content_note") or "")
     return d
 
@@ -971,7 +1249,7 @@ def update_asset_analysis(conn: sqlite3.Connection, file_id: str, analysis: dict
         cn.execute(f"UPDATE media_assets SET {assignments} WHERE file_id = ?", values)
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
 
 
 def find_asset_by_source_or_hash(
@@ -1071,7 +1349,7 @@ def enrich_asset_prompt_if_better(
         cn.execute(f"UPDATE media_assets SET {assignments} WHERE file_id = ?", values)
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
     sync_json_and_sidecar(
         conn,
         file_id=file_id if prompt_enriched else None,
@@ -1093,7 +1371,7 @@ def update_asset_order_batch(conn: sqlite3.Connection, ordered_file_ids: list[st
             )
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
     sync_json_and_sidecar(conn)
 
 
@@ -1118,48 +1396,53 @@ def _decode_track_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
 
 def save_music_track(conn: sqlite3.Connection, track: dict[str, Any]) -> str:
     track_id = track.get("track_id") or str(uuid.uuid4())[:12]
-    conn.execute(
-        """
-        INSERT INTO music_tracks (
-            track_id, filename, abs_path, duration_sec, bpm, is_beat_driven, beat_clarity,
-            beats_json, downbeats_json, phrases_json, energy_curve_json,
-            percussive_curve_json, harmonic_curve_json, sections_json, analyzed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(track_id) DO UPDATE SET
-            filename=excluded.filename,
-            abs_path=excluded.abs_path,
-            duration_sec=excluded.duration_sec,
-            bpm=excluded.bpm,
-            is_beat_driven=excluded.is_beat_driven,
-            beat_clarity=excluded.beat_clarity,
-            beats_json=excluded.beats_json,
-            downbeats_json=excluded.downbeats_json,
-            phrases_json=excluded.phrases_json,
-            energy_curve_json=excluded.energy_curve_json,
-            percussive_curve_json=excluded.percussive_curve_json,
-            harmonic_curve_json=excluded.harmonic_curve_json,
-            sections_json=excluded.sections_json,
-            analyzed_at=excluded.analyzed_at
-        """,
-        (
-            track_id,
-            track["filename"],
-            track["abs_path"],
-            float(track["duration_sec"]),
-            float(track["bpm"]),
-            1 if track.get("is_beat_driven", True) else 0,
-            float(track.get("beat_clarity", 0.5)),
-            json.dumps(track.get("beats", [])),
-            json.dumps(track.get("downbeats", [])),
-            json.dumps(track.get("phrases", [])),
-            json.dumps(track.get("energy_curve", [])),
-            json.dumps(track.get("percussive_curve", [])),
-            json.dumps(track.get("harmonic_curve", [])),
-            json.dumps(track.get("sections", [])),
-            track.get("analyzed_at") or utc_now_iso(),
-        ),
+    params = (
+        track_id,
+        track["filename"],
+        track["abs_path"],
+        float(track["duration_sec"]),
+        float(track["bpm"]),
+        1 if track.get("is_beat_driven", True) else 0,
+        float(track.get("beat_clarity", 0.5)),
+        json.dumps(track.get("beats", [])),
+        json.dumps(track.get("downbeats", [])),
+        json.dumps(track.get("phrases", [])),
+        json.dumps(track.get("energy_curve", [])),
+        json.dumps(track.get("percussive_curve", [])),
+        json.dumps(track.get("harmonic_curve", [])),
+        json.dumps(track.get("sections", [])),
+        track.get("analyzed_at") or utc_now_iso(),
     )
-    conn.commit()
+
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute(
+            """
+            INSERT INTO music_tracks (
+                track_id, filename, abs_path, duration_sec, bpm, is_beat_driven, beat_clarity,
+                beats_json, downbeats_json, phrases_json, energy_curve_json,
+                percussive_curve_json, harmonic_curve_json, sections_json, analyzed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(track_id) DO UPDATE SET
+                filename=excluded.filename,
+                abs_path=excluded.abs_path,
+                duration_sec=excluded.duration_sec,
+                bpm=excluded.bpm,
+                is_beat_driven=excluded.is_beat_driven,
+                beat_clarity=excluded.beat_clarity,
+                beats_json=excluded.beats_json,
+                downbeats_json=excluded.downbeats_json,
+                phrases_json=excluded.phrases_json,
+                energy_curve_json=excluded.energy_curve_json,
+                percussive_curve_json=excluded.percussive_curve_json,
+                harmonic_curve_json=excluded.harmonic_curve_json,
+                sections_json=excluded.sections_json,
+                analyzed_at=excluded.analyzed_at
+            """,
+            params,
+        )
+        cn.commit()
+
+    _run_with_io_retry(conn, _do, is_write=True)
     return track_id
 
 
@@ -1182,11 +1465,16 @@ def get_music_track(conn: sqlite3.Connection, track_id: str) -> dict[str, Any] |
 
 
 def update_track_sections(conn: sqlite3.Connection, track_id: str, sections: list[dict[str, Any]]) -> None:
-    conn.execute(
-        "UPDATE music_tracks SET sections_json = ? WHERE track_id = ?",
-        (json.dumps(sections, ensure_ascii=False), track_id),
-    )
-    conn.commit()
+    payload = json.dumps(sections, ensure_ascii=False)
+
+    def _do(cn: sqlite3.Connection) -> None:
+        cn.execute(
+            "UPDATE music_tracks SET sections_json = ? WHERE track_id = ?",
+            (payload, track_id),
+        )
+        cn.commit()
+
+    _run_with_io_retry(conn, _do, is_write=True)
 
 
 def _json_sanitize_keys(value: Any) -> Any:
@@ -1258,7 +1546,7 @@ def _safe_int(value: Any, default: int) -> int:
         return int(default)
 
 
-def _ensure_busy_timeout(conn: sqlite3.Connection, min_ms: int = 5000) -> None:
+def _ensure_busy_timeout(conn: sqlite3.Connection, min_ms: int = 30000) -> None:
     """Ensure connection has at least ``min_ms`` SQLite busy_timeout without acquiring DB locks."""
     try:
         row = conn.execute("PRAGMA busy_timeout").fetchone()
@@ -1347,23 +1635,23 @@ def save_edit_project(
     )
 
     own_conn: sqlite3.Connection | None = None
-    retry_conn: sqlite3.Connection | None = None
     try:
         if conn is None:
-            target = Path(db_path) if db_path is not None else config.DB_PATH
+            target = resolve_db_path(db_path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            own_conn = sqlite3.connect(str(target), timeout=15.0, check_same_thread=False)
-            own_conn.row_factory = sqlite3.Row
-            try:
-                own_conn.execute("PRAGMA busy_timeout = 5000")
-                own_conn.execute("PRAGMA temp_store = MEMORY")
-            except sqlite3.OperationalError:
-                pass
-            has_table = own_conn.execute(
+            own_conn = sqlite3.connect(str(target), timeout=_SQLITE_TIMEOUT_SEC, check_same_thread=False)
+            _configure_conn(own_conn)
+            active_conn = own_conn
+        else:
+            active_conn = conn
+            _ensure_busy_timeout(active_conn, min_ms=30000)
+
+        def _do_save_project(cn: sqlite3.Connection) -> str:
+            has_table = cn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='edit_projects'"
             ).fetchone()
             if not has_table:
-                own_conn.execute(
+                cn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS edit_projects (
                         project_id TEXT PRIMARY KEY,
@@ -1380,52 +1668,12 @@ def save_edit_project(
                     )
                     """
                 )
-            active_conn = own_conn
-        else:
-            active_conn = conn
-            _ensure_busy_timeout(active_conn, min_ms=5000)
+            cn.execute(sql, params)
+            cn.commit()
+            return project_id
 
-        last_exc: Exception | None = None
-        for attempt in range(4):
-            try:
-                active_conn.execute(sql, params)
-                active_conn.commit()
-                return project_id
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "locked" not in msg and "busy" not in msg and "disk i/o" not in msg:
-                    raise
-                last_exc = exc
-                try:
-                    if active_conn.in_transaction:
-                        active_conn.rollback()
-                except sqlite3.Error:
-                    pass
-                time.sleep(0.08 * (attempt + 1))
-                if "disk i/o" in msg:
-                    db_file = _conn_db_file(active_conn)
-                    if db_file is not None:
-                        if retry_conn is not None:
-                            try:
-                                retry_conn.close()
-                            except Exception:
-                                pass
-                        retry_conn = sqlite3.connect(str(db_file), timeout=15.0, check_same_thread=False)
-                        retry_conn.row_factory = sqlite3.Row
-                        try:
-                            retry_conn.execute("PRAGMA busy_timeout = 5000")
-                            retry_conn.execute("PRAGMA temp_store = MEMORY")
-                        except sqlite3.OperationalError:
-                            pass
-                        active_conn = retry_conn
-        assert last_exc is not None
-        raise last_exc
+        return _run_with_io_retry(active_conn, _do_save_project, is_write=True)
     finally:
-        if retry_conn is not None:
-            try:
-                retry_conn.close()
-            except Exception:
-                pass
         if own_conn is not None:
             try:
                 own_conn.close()
@@ -1503,12 +1751,10 @@ def save_studio_settings(
             )
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
 
     j_path = Path(settings_path) if settings_path is not None else config.SETTINGS_JSON_PATH
-    j_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(j_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
+    _atomic_write_json(j_path, payload)
 
     return local_stamp
 
@@ -1631,7 +1877,7 @@ def save_scene_story_analysis(
         cn.execute(sql, params)
         cn.commit()
 
-    _run_with_io_retry(conn, _do)
+    _run_with_io_retry(conn, _do, is_write=True)
     return scene_key
 
 
@@ -2011,7 +2257,7 @@ def add_ignored_remote_assets(
         cn.commit()
         return added
 
-    return _run_with_io_retry(conn, _do)
+    return _run_with_io_retry(conn, _do, is_write=True)
 
 
 def load_ignored_remote_keys(conn: sqlite3.Connection) -> set[str]:
@@ -2116,7 +2362,7 @@ def cleanup_uncategorized_cloud_sync_assets(
                 cn.execute("DELETE FROM media_assets WHERE file_id = ? AND (scene_label IS NULL OR TRIM(scene_label) = '')", (fid,))
             cn.commit()
 
-        _run_with_io_retry(conn, _delete_rows)
+        _run_with_io_retry(conn, _delete_rows, is_write=True)
 
         for r in to_remove:
             rel_p = str(r.get("rel_path") or "").strip()
